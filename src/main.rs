@@ -1,10 +1,13 @@
 mod agent;
 mod chat;
+mod drafts;
 #[cfg(target_os = "macos")]
 mod macos;
 mod model;
 mod platform;
+mod projects;
 mod sources;
+mod storage;
 use axum::{
     Json, Router,
     body::Body,
@@ -31,6 +34,7 @@ fn upstream(s: &'static str) -> Error {
 }
 #[derive(Clone)]
 struct App {
+    db: Arc<storage::Store>,
     demo: Arc<Mutex<Data>>,
     live: Arc<Mutex<Data>>,
     dir: PathBuf,
@@ -47,52 +51,16 @@ impl App {
             _ => Err(invalid("Неверный режим")),
         }
     }
-    fn load(dir: &std::path::Path, name: &str) -> io::Result<Data> {
-        match fs::read(dir.join(format!("{name}.json"))) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(if name == "demo" {
-                Data::demo(today())
-            } else {
-                Data {
-                    owner: "local".into(),
-                    ..Default::default()
-                }
-            }),
-            Err(e) => Err(e),
-        }
-    }
-    // Reload the journal before merging a late reply.
-    // Do not hold it during potentially long MCP or CLI calls.
     fn refresh(&self, mode: &str, current: &mut Data) -> Result<()> {
-        if mode == "live" {
-            let latest =
-                Self::load(&self.dir, mode).map_err(|_| upstream("Рабочий журнал недоступен"))?;
-            if latest.rev < current.rev {
-                return Err(upstream(
-                    "Версия журнала изменилась. Проверьте файл данных.",
-                ));
-            }
-            *current = latest;
+        let failure = || upstream("Журнал SQLite недоступен.");
+        let rev = self.db.revision(mode).map_err(|_| failure())?;
+        if rev < current.rev {
+            return Err(failure());
+        }
+        if rev != current.rev {
+            *current = self.db.load(mode).map_err(|_| failure())?;
         }
         Ok(())
-    }
-    fn save(&self, mode: &str, data: &Data) -> io::Result<()> {
-        let _lock = if mode == "live" {
-            // Windows cannot lock an append-only handle.
-            let file = platform::private_file()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(self.dir.join(".live.lock"))?;
-            file.lock()?;
-            if Self::load(&self.dir, mode)?.rev.checked_add(1) != Some(data.rev) {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            Some(file)
-        } else {
-            None
-        };
-        platform::save_json(&self.dir.join(format!("{mode}.json")), data)
     }
 }
 async fn protect(State(app): State<App>, req: Request<Body>, next: Next) -> Response {
@@ -123,22 +91,23 @@ async fn protect(State(app): State<App>, req: Request<Body>, next: Next) -> Resp
 fn response(data: &Data, msg: &str) -> Json<Value> {
     Json(json!({"data":data,"today":today().to_string(),"message":msg}))
 }
+fn journal_key(app: &App) -> String {
+    // Browser storage belongs to the port. A fresh installation can reuse it
+    // even when its journal is in another directory (including WKWebView).
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    app.dir.canonicalize().ok().hash(&mut key);
+    fs::metadata(&app.dir)
+        .and_then(|m| m.created())
+        .ok()
+        .hash(&mut key);
+    format!("{:016x}", key.finish())
+}
 async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<Value>> {
     let mut data = app.data(&mode)?.lock().await;
     app.refresh(&mode, &mut data)?;
     let mut result = response(&data, "");
-    // Browser storage belongs to the port. A fresh installation can reuse it
-    // even when its journal is in another directory (including WKWebView).
-    {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut key = DefaultHasher::new();
-        app.dir.canonicalize().ok().hash(&mut key);
-        fs::metadata(&app.dir)
-            .and_then(|m| m.created())
-            .ok()
-            .hash(&mut key);
-        result.0["journal_key"] = json!(format!("{:016x}", key.finish()));
-    }
+    result.0["journal_key"] = json!(journal_key(&app));
     result.0["chat_selection"] = json!(&*app.chat_selection.lock().unwrap());
     result.0["agent"] = json!({"settings":app.agent.settings()});
     let active = app.chats.active(&mode);
@@ -161,6 +130,7 @@ struct Change {
     access: Option<agent::Access>,
     provider: Option<agent::Provider>,
     selection_version: Option<u64>,
+    project_version: Option<u64>,
     rev: u64,
     #[serde(flatten)]
     action: Action,
@@ -182,6 +152,7 @@ enum Action {
         routes: Vec<chat::routing::Route>,
         #[serde(default = "default_reviewer")]
         reviewer: bool,
+        reviewer_harness: Option<chat::selection::Harness>,
         #[serde(default)]
         autopilot: bool,
     },
@@ -202,6 +173,7 @@ enum Action {
         status: u8,
         tag: String,
         details: Option<Box<model::Details>>,
+        project_id: Option<String>,
     },
     Move {
         id: String,
@@ -322,6 +294,16 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             ));
         }
     }
+    if mode == "live"
+        && matches!(req.action, Action::Route { .. } | Action::Edit { .. })
+        && let Some(version) = req.project_version
+        && version != projects::version(&app)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Реестр проектов изменился. Обновите выбор.",
+        ));
+    }
     if cur.rev != req.rev
         && !chat_id.is_some_and(|id| app.chats.only_other_replies(&mode, id, req.rev, cur.rev))
     {
@@ -345,6 +327,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
         Action::Route {
             routes,
             reviewer,
+            reviewer_harness,
             autopilot,
         } => {
             let selection = app
@@ -367,6 +350,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                 routes,
                 chat::workflow::Options {
                     reviewer,
+                    reviewer_harness,
                     autopilot,
                 },
                 selection,
@@ -462,6 +446,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             status,
             tag,
             details,
+            project_id,
         } => {
             if title.trim().is_empty()
                 || title.len() > 1024
@@ -497,6 +482,33 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             } else {
                 d.task(&id).map_err(invalid)?
             };
+            if let Some(project) = project_id
+                && project != t.project_id
+            {
+                if mode != "live" || app.agent.read_only() {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Привязка проекта доступна только в рабочем режиме действий.",
+                    ));
+                }
+                if app.chats.busy(&mode, t)
+                    || !t.thread.is_empty()
+                    || !t.reports.is_empty()
+                    || projects::has_workspace(&app, t)?
+                    || app
+                        .chats
+                        .interrupted(&mode, &cur)
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|r| r["id"] == t.id))
+                {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "Для другого проекта создайте новое дело.",
+                    ));
+                }
+                projects::validate(&app, &project)?;
+                t.project_id = project;
+            }
             t.title = title.trim().into();
             t.step = step.trim().into();
             t.tag = tag;
@@ -570,7 +582,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
 
             let options = timeout(
                 Duration::from_secs(150),
-                sources::options(t, &app.dir, &selection),
+                sources::options(t, &app, &selection),
             )
             .await
             .map_err(|_| upstream("Время ожидания агента истекло"))?
@@ -619,7 +631,18 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
     commit(&app, &mode, &mut cur, d)?;
     Ok(response(&cur, &msg))
 }
-fn commit(app: &App, mode: &str, cur: &mut Data, mut d: Data) -> Result<()> {
+fn commit(app: &App, mode: &str, cur: &mut Data, d: Data) -> Result<()> {
+    commit_with(app, mode, cur, d, &[], None)
+}
+
+fn commit_with(
+    app: &App,
+    mode: &str,
+    cur: &mut Data,
+    mut d: Data,
+    requests: &[chat::recovery::Request],
+    finished: Option<i64>,
+) -> Result<()> {
     for task in d
         .tasks
         .iter()
@@ -633,18 +656,20 @@ fn commit(app: &App, mode: &str, cur: &mut Data, mut d: Data) -> Result<()> {
         }
     }
     d.rev += 1;
-    app.save(mode, &d).map_err(|err| {
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            return (
-                StatusCode::CONFLICT,
-                "Фоновое задание обновило журнал. Обновите страницу и повторите изменение.",
-            );
-        }
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Не удалось записать журнал",
-        )
-    })?;
+    app.db
+        .save(mode, cur, &d, requests, finished)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return (
+                    StatusCode::CONFLICT,
+                    "Фоновое задание обновило журнал. Обновите страницу и повторите изменение.",
+                );
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Не удалось записать журнал",
+            )
+        })?;
     *cur = d;
     Ok(())
 }
@@ -667,7 +692,7 @@ async fn serve() -> io::Result<()> {
             .expect("Неверный порт")
     );
     let listener = tokio::net::TcpListener::bind(&host).await?;
-    let dir = platform::data_dir()?;
+    let dir = platform::data_dir()?.canonicalize()?;
     let lock_path = dir.join("dispatcher.lock");
     let lock = platform::private_file()
         .write(true)
@@ -676,15 +701,14 @@ async fn serve() -> io::Result<()> {
         .open(&lock_path)?;
     lock.try_lock()
         .map_err(|_| io::Error::other("Журнал уже открыт другим процессом"))?;
+    let db = Arc::new(storage::Store::open(&dir)?);
     let app = App {
-        demo: Arc::new(Mutex::new(App::load(&dir, "demo")?)),
-        live: Arc::new(Mutex::new(App::load(&dir, "live")?)),
-        agent: Arc::new(agent::Agent::load(&dir)?),
-
-        chat_selection: Arc::new(std::sync::Mutex::new(chat::selection::Preference::load(
-            &dir,
-        )?)),
-        chats: Arc::new(chat::Registry::load(&dir)?),
+        demo: Arc::new(Mutex::new(db.load("demo")?)),
+        live: Arc::new(Mutex::new(db.load("live")?)),
+        agent: Arc::new(agent::Agent::load(&db)?),
+        chat_selection: Arc::new(std::sync::Mutex::new(db.preference("chat-selection")?)),
+        chats: Arc::new(chat::Registry::load(&db)?),
+        db,
         dir,
         host: host.clone(),
     };
@@ -713,6 +737,9 @@ async fn serve() -> io::Result<()> {
 
         .route("/health",get(||async {Json(json!({"app":"dispatcher","pid":std::process::id(),"build":env!("DISPATCHER_BUILD")}))}))
         .route("/api/chat-selection",get(chat::selection::read).post(chat::selection::update))
+        .route("/api/{mode}/drafts",get(drafts::list).post(drafts::save))
+        .route("/api/projects",get(projects::list).post(projects::save))
+        .route("/api/route-preview",post(chat::preview::preview))
         .route("/api/agent",get(agent::state).post(agent::configure))
         .route("/api/{mode}/chat/{run}/{stage}", get(chat::progress))
         .route(

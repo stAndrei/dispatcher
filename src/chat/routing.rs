@@ -1,7 +1,7 @@
 //! Dispatch only the routes the user confirmed. All destinations are reserved
 //! before the journal revision changes, including when no new card is needed.
 use super::{Selection, recovery::Request, workflow::Options};
-use crate::{App, Data, Result, Task, commit, invalid, response};
+use crate::{App, Data, Result, Task, commit_with, invalid, response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,6 +14,8 @@ pub struct Route {
     id: String,
     title: String,
     tag: String,
+    #[serde(default)]
+    project_id: String,
     text: String,
 }
 
@@ -38,12 +40,13 @@ pub async fn start(
             return Err(invalid("Введите поручение длиной до 3000 символов."));
         }
         let task = if route.id.is_empty() {
+            crate::projects::validate(&app, &route.project_id)?;
             let title = route.title.trim();
             let tag = route.tag.trim();
             if title.is_empty() || title.chars().count() > 240 || tag.len() > 96 {
                 return Err(invalid("Проверьте название дела и проект."));
             }
-            if !new_cards.insert((title, tag, route.text.trim())) {
+            if !new_cards.insert((title, tag, &route.project_id, route.text.trim())) {
                 return Err(invalid("Уберите повтор нового поручения."));
             }
             let id = format!("local-{}-{}", data.rev + 1, index + 1);
@@ -54,6 +57,7 @@ pub async fn start(
                 id,
                 title: title.into(),
                 tag: tag.into(),
+                project_id: route.project_id.clone(),
                 author: "Я".into(),
                 ..Default::default()
             };
@@ -63,7 +67,11 @@ pub async fn start(
             added += 1;
             &data.tasks[added - 1]
         } else {
-            if !route.title.is_empty() || !route.tag.is_empty() || !ids.insert(&route.id) {
+            if !route.project_id.is_empty()
+                || !route.title.is_empty()
+                || !route.tag.is_empty()
+                || !ids.insert(&route.id)
+            {
                 return Err(invalid(
                     "Выберите каждое существующее дело только один раз.",
                 ));
@@ -90,12 +98,8 @@ pub async fn start(
     }
     // Even an all-existing batch consumes its revision. Retrying the same
     // POST after a lost response cannot launch a second set of workers.
-    app.chats.stage_routes(&app.dir, &data, requests)?;
-    if let Err(error) = commit(&app, "live", &mut current, data) {
-        let runs: Vec<_> = launches.iter().map(|(guard, _)| guard.run).collect();
-        app.chats.rollback_routes(&app.dir, &runs);
-        return Err(error);
-    }
+    commit_with(&app, "live", &mut current, data, &requests, None)?;
+    app.chats.committed_routes(&current, requests);
     let snapshot = current.clone();
     drop(current);
 

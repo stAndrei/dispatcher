@@ -3566,3 +3566,21 @@ body.busy button {
   color: var(--key);
 }
 .settings-model [data-picker]:hover { background: var(--tint); color: var(--ink) }
+#git-projects .row {
+  margin: 0;
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+#git-projects .row div { min-width: 0; overflow-wrap: anywhere }
+#git-projects .row button { flex: none }
+#git-projects small { display: block; margin-top: 3px }
+.route-review { align-items: center; margin: 15px 0 6px }
+.route-bound { color: var(--soft); overflow-wrap: anywhere }
+#route-error:empty { display: none }
+.work-plan details summary { cursor: pointer; color: var(--key); padding-block: 5px }
+.work-plan details p { margin: 4px 0 }
+.git-workspace { margin-block: 8px; font-size: .88rem; overflow-wrap: anywhere }
+.git-workspace summary { cursor: pointer; color: var(--key) }
+.git-workspace summary .ic { margin-right: 4px; vertical-align: middle }
+#task-workspace { padding-top: 6px; color: var(--soft) }
+#task-workspace code { display: block; margin: 3px 0 8px; color: var(--ink); user-select: all }

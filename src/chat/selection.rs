@@ -1,7 +1,6 @@
-use crate::{App, Result, agent::Provider, invalid, platform, upstream};
+use crate::{App, Result, agent::Provider, invalid, upstream};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,14 +34,6 @@ pub struct Preference {
 }
 
 impl Preference {
-    pub fn load(dir: &Path) -> io::Result<Self> {
-        match fs::read(dir.join("chat-selection.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn snapshot(&self, version: Option<u64>) -> Result<Selection> {
         if version.is_some_and(|v| v != self.version) {
             return Err((
@@ -91,7 +82,8 @@ pub async fn update(
     let mut current = app.chat_selection.lock().unwrap();
     current.snapshot(Some(next.version))?;
     next.version += 1;
-    platform::save_json(&app.dir.join("chat-selection.json"), &next)
+    app.db
+        .set_preference("chat-selection", &next)
         .map_err(|_| upstream("Не удалось сохранить модель чата."))?;
     *current = next.clone();
     Ok(Json(next))

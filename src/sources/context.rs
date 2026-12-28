@@ -55,7 +55,7 @@ fn fields(t: &Task) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-pub(super) fn card(t: &Task) -> Value {
+pub(crate) fn card(t: &Task) -> Value {
     let d = &t.details;
     let mut confirmed = json!({});
     for (key, name) in [
@@ -85,7 +85,7 @@ pub(super) fn card(t: &Task) -> Value {
     card
 }
 
-pub(super) fn direct(t: &Task, facts: &Value) -> Value {
+pub(crate) fn direct(t: &Task, facts: &Value) -> Value {
     let mut value = card(t);
     let recent = &t.messages[t.messages.len().saturating_sub(4)..];
     let history: Vec<_> = recent

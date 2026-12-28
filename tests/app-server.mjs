@@ -13,8 +13,13 @@ if (process.argv[2] === "exec") {
   }
   let prompt = "";
   for await (const chunk of process.stdin) prompt += chunk;
+  if (prompt.startsWith("Независимо проверь результат") && prompt.includes("Отмена рецензии")) await new Promise(resolve => setTimeout(resolve,30000));
   if (prompt.includes("Ошибка проверки")) process.exit(1);
-  const text = prompt.includes("Независимо проверь") ? "Проверил ответ независимо" : "Консультация";
+  const text = prompt.startsWith("Предложи короткий план") ? "План исполнителя" :
+    prompt.startsWith("Независимо проверь план") ? "Проверь крайний случай" :
+    prompt.startsWith("Независимо проверь результат") ? "Проверил ответ независимо" : "Консультация";
+  if (text === "Проверь крайний случай") assert.match(prompt,/План исполнителя/);
+  if (text === "Проверил ответ независимо") appendFileSync(join(process.env.DISPATCHER_DATA,"evidence"),prompt);
   send({type:"thread.started", thread_id:randomUUID()});
   send({type:"item.completed", item:{type:"agent_message", text}});
 } else {
@@ -33,6 +38,7 @@ if (process.argv[2] === "exec") {
     if (method === "initialized") continue;
     if (method === "thread/start" || method === "thread/resume") {
       assert.equal(params.sandbox,"workspace-write");
+      appendFileSync(join(process.env.DISPATCHER_DATA, "test-cwd"), params.cwd + "\n");
       assert.equal(params.approvalPolicy,"on-request");
       threadId = params.threadId || randomUUID();
       reply({thread:{id:threadId}, approvalsReviewer:"user", approvalPolicy:"on-request", sandbox:{type:"workspaceWrite",networkAccess:false}});
@@ -42,6 +48,13 @@ if (process.argv[2] === "exec") {
     assert.equal(params.threadId,threadId);
     assert.equal(params.sandboxPolicy.type,"workspaceWrite");
     const question = params.input[0].text.split("\nВопрос: ").at(-1);
+    if (question === "План") assert.match(params.input[0].text,/Проверь крайний случай/);
+    if (question === "Исправь текст") {
+      const {writeFileSync} = await import("node:fs");
+      writeFileSync(join(params.cwd,"note.txt"),"visible_change");
+      writeFileSync(join(params.cwd,"hidden.txt"),"password" + "=private_marker");
+      writeFileSync(join(params.cwd,"other.txt"),"untracked_marker");
+    }
     if (question === "Ошибка CLI") process.exit(1);
     const turnId = randomUUID(), itemId = randomUUID();
     const event = {threadId, turnId, itemId};

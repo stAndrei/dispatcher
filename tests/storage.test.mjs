@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { journal } from "./request-fixture.mjs";
+
+test("Первый запуск переносит все пять JSON, второй читает только SQLite", async t => {
+  const selection = {provider:"codex", model:"", effort:"", harness:"o3_codex"};
+  const request = {run:123, id:"review",index:1,text:"Сверить",chat_selection:selection};
+  const data = {
+    owner:"actor", rev:14,
+    tasks:[{id:"review",title:"Проверить", messages:[["Вопрос","Ответ"]], reports:{0:{review:"Рецензия"}}},
+      {id:"older", title:"Вторая"}],
+    meetings:[{id:"one",title:"Синхронизация", notes:"Итог"}],
+  };
+  const legacy = { agent:{access:"actions",browser:"lowkey",version:2},
+    "chat-selection":{...selection,version:3}, "chat-recovery":[{mode:"live",owner:"actor",rev:14,request}] };
+  const {dir,sqlite,api,read,save,start,stop}=await journal(t,{data,legacy});
+  const initial=await api();
+  assert.deepEqual(initial.data.tasks.map(t=>t.id),["review","older"]);
+  assert.equal(initial.data.tasks[0].reports[0].review,"Рецензия");
+  assert.deepEqual(initial.data.tasks[0].messages,[["Вопрос","Ответ"]]);
+  assert.equal(initial.data.meetings[0].notes,"Итог");
+  assert.deepEqual(initial.interrupted,[request]);
+  assert.equal(initial.agent.settings.browser,"lowkey");
+  assert.equal(initial.chat_selection.harness,"o3_codex");
+  assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
+  assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,1);
+  if (process.platform!=="win32") assert.equal((await stat(join(dir,"dispatcher.sqlite3"))).mode & 0o777,0o600);
+  await api("agent",{...initial.agent.settings,browser:"chrome"});
+  await api("chat-selection",{...initial.chat_selection,harness:"codex"});
+  await api("live",{action:"move",rev:14,id:"review",status:2});
+  await api("live/chat/123/dismiss",{},204);
+  await stop();
+  for(const [key, value] of Object.entries({...legacy,live:data,demo:data})){
+    assert.equal(await read(key+".json"),JSON.stringify(value));
+    await save(key+".json","damaged");
+  }
+  await start();
+  const state=await api();
+  assert.equal(state.data.rev,15);
+  assert.equal(state.data.tasks[0].status,2);
+  assert.equal(state.agent.settings.browser,"chrome");
+  assert.equal(state.chat_selection.harness??"codex","codex");
+  assert.deepEqual(state.interrupted,[]);
+  assert.equal((await api("demo")).data.rev,14);
+  assert.equal(sqlite("SELECT count(*) AS n FROM messages")[0].n,2);
+});
+
+test("Ошибка импорта откатывает все таблицы и сохраняет оригинал", async t => {
+  const dir=await mkdtemp(join(tmpdir(),"dispatcher-import-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const data=JSON.stringify({owner:"actor",tasks:[{id:"only",title:"Пример"}]});
+  await writeFile(join(dir,"live.json"),data);
+  await writeFile(join(dir,"chat-recovery.json"),"bad");
+  const result=spawnSync(resolve("target/debug/dispatcher"),[],{timeout:4000,
+    env:{HOME:dir,PATH:process.env.PATH,DISPATCHER_DATA:dir,DISPATCHER_PORT:"0"}});
+  assert.equal(result.status,1);
+  assert.match(String(result.stderr),/chat-recovery/);
+  const db=new DatabaseSync(join(dir,"dispatcher.sqlite3"),{readOnly:true});
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version,0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master").get().n,0);
+  } finally { db.close(); }
+  assert.equal(await readFile(join(dir,"live.json"),"utf8"),data);
+});
+
+test("Черновики SQLite переживают перезапуск, разделены по журналам и закрыты в режиме чтения",async t=>{
+  const { api,stop,start,sqlite }=await journal(t);
+  const draft={owner:"actor",journal_key:(await api()).journal_key,expected:"",key:"comment:1",value:"Заметка"};
+  await api("live/drafts",draft,204);
+  await api("live/drafts",{...draft,key:"task:2",value:"Другое"},204);
+  await api("live/drafts",{...draft,owner:"unknown"},409);
+  await api("live/drafts",{...draft,journal_key:"other"},409);
+  await api("live/drafts",{...draft,key:"x".repeat(513)},400);
+  await api("live/drafts",{...draft,value:"x".repeat(65537)},400);
+  await stop(); await start();
+  assert.deepEqual((await api("live/drafts")).drafts,{"comment:1":"Заметка","task:2":"Другое"});
+  assert.deepEqual((await api("demo/drafts")).drafts,{});
+  await api("live/drafts",{...draft,value:""},409);
+  await api("live/drafts",{...draft,value:"устаревшая запись"},409);
+  await api("live/drafts",{...draft,expected:"Заметка",value:""},204);
+  await api("agent",{...(await api()).agent.settings,access:"read"});
+  await api("live/drafts",undefined,403);
+  await api("live/drafts",draft,403);
+  assert.equal(sqlite("SELECT count(*) AS n FROM drafts")[0].n,1);
+  assert.equal((await api()).data.rev,0);
+});

@@ -4,12 +4,11 @@ use super::{
     Job, Progress, Selection,
     recovery::{Queue, Request},
 };
-use crate::{Data, Result, Task};
+use crate::{Data, Result, Task, storage::Store};
 use axum::http::StatusCode;
 use chrono::Utc;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Semaphore, watch};
@@ -101,10 +100,10 @@ impl State {
 }
 
 impl Registry {
-    pub fn load(dir: &Path) -> std::io::Result<Self> {
+    pub fn load(db: &Store) -> std::io::Result<Self> {
         let mut registry = Self::default();
         let state = registry.state.get_mut().unwrap();
-        state.recovery = Queue::load(dir)?;
+        state.recovery = Queue::load(db)?;
         state.last_run = state.recovery.last_run();
         Ok(registry)
     }
@@ -173,27 +172,14 @@ impl Registry {
         })
     }
 
-    pub(super) fn stage_routes(
-        &self,
-        dir: &Path,
-        data: &Data,
-        requests: Vec<Request>,
-    ) -> Result<()> {
-        self.state.lock().unwrap().recovery.remember(
-            dir,
-            "live",
-            &data.owner,
-            data.rev + 1,
-            requests,
-        )
-    }
-
-    pub(super) fn rollback_routes(&self, dir: &Path, runs: &[i64]) {
+    pub(super) fn committed_routes(&self, data: &Data, requests: Vec<Request>) {
         let mut state = self.state.lock().unwrap();
-        let _ = state.recovery.remove(dir, runs);
+        for request in requests {
+            state.recovery.add("live", &data.owner, data.rev, request);
+        }
     }
 
-    pub(super) fn register(&self, job: Job, dir: &Path, data: &Data) -> Result<Progress> {
+    pub(super) fn register(&self, job: Job, db: &Store, data: &Data) -> Result<Progress> {
         let mut state = self.state.lock().unwrap();
         let run = job.run;
         if !job.read_only && !state.recovery.contains(run) {
@@ -206,7 +192,7 @@ impl Registry {
             };
             state
                 .recovery
-                .remember(dir, &job.mode, &data.owner, data.rev, vec![request])?;
+                .remember(db, &job.mode, &data.owner, data.rev, request)?;
         }
         let progress = watch::channel(job).0;
         state.runs.insert(run, progress.clone());
@@ -214,7 +200,7 @@ impl Registry {
         Ok(progress)
     }
 
-    pub(super) fn finish(&self, run: i64, dir: &Path) {
+    pub(super) fn finish(&self, run: i64, db: &Store) {
         let mut state = self.state.lock().unwrap();
         if state.runs.get(&run).is_some_and(|p| {
             let job = p.borrow();
@@ -222,7 +208,7 @@ impl Registry {
         }) {
             // A successful reply is already durable. Its journal entry also
             // resolves the request after a crash or failed cleanup.
-            let _ = state.recovery.remove(dir, &[run]);
+            let _ = state.recovery.remove(db, run);
         }
         state.finished.push_back(run);
         state.activity_version += 1;
@@ -238,7 +224,7 @@ impl Registry {
         serde_json::json!(state.interrupted(mode, data).collect::<Vec<_>>())
     }
 
-    pub(super) fn dismiss(&self, dir: &Path, mode: &str, data: &Data, run: i64) -> Result<()> {
+    pub(super) fn dismiss(&self, db: &Store, mode: &str, data: &Data, run: i64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if !state.interrupted(mode, data).any(|r| r.run == run) {
             return Err((
@@ -246,7 +232,7 @@ impl Registry {
                 "Поручение изменилось. Обновите журнал.",
             ));
         }
-        state.recovery.remove(dir, &[run])?;
+        state.recovery.remove(db, run)?;
         state.activity_version += 1;
         Ok(())
     }

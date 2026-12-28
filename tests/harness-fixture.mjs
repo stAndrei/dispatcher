@@ -5,10 +5,12 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-const native = process.argv[2] === "app-server";
+const native = ["app-server","exec"].includes(process.argv[2]);
 const agent = native ? "codex" : process.argv[3];
 const args = process.argv.slice(native ? 2 : 4);
-if (!native) {
+if (native) {
+  assert.ok(!process.env.CODEX_HOME?.includes(".o3-cli"));
+} else {
   assert.equal(process.argv[2], "agent");
   assert.equal(process.env.O3_NONINTERACTIVE, "true");
   assert.equal(process.env.BROWSER, "false");
@@ -25,9 +27,11 @@ if (agent === "codex") {
     assert.ok(!args.includes("resume"));
     let prompt = "";
     for await (const chunk of process.stdin) prompt += chunk;
-    assert.match(prompt, /Независимо проверь/);
+    assert.match(prompt, /^(Предложи короткий план|Независимо проверь)/);
+    const text = prompt.startsWith("Предложи короткий план") ? "План Codex" :
+      prompt.startsWith("Независимо проверь план") ? "Критика Codex" : "Проверено в O3 Codex";
     send({ type: "thread.started", thread_id: randomUUID() });
-    send({ type: "item.completed", item: { type: "agent_message", text: "Проверено в O3 Codex" } });
+    send({ type: "item.completed", item: { type: "agent_message", text } });
   } else {
     assert.equal(args[0], "app-server");
     const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
@@ -51,6 +55,7 @@ if (agent === "codex") {
       assert.match(prompt, /переписка до переключения/);
       assert.doesNotMatch(prompt, /hidden_key/);
     }
+    if (prompt.includes("Сравнить")) assert.match(prompt, /Критика Claude/);
     const turnId = randomUUID();
     send({ id: turn.id, result: { turn: { id: turnId, status: "inProgress" } } });
     const plan = status => send({ method: "turn/plan/updated", params: {
@@ -71,7 +76,7 @@ if (agent === "codex") {
   assert.equal(value("--permission-prompt-tool"), "stdio");
   assert.equal(value("--input-format"), "stream-json");
   assert.equal(value("--output-format"), "stream-json");
-  assert.equal(value("--model"), "sonnet");
+  if (!args.includes("--no-session-persistence")) assert.equal(value("--model"), "sonnet");
   const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
   const read = async () => JSON.parse((await lines.next()).value);
   const event = await read();
@@ -90,8 +95,13 @@ if (agent === "codex") {
   const command = { command: "cargo test" };
   const review = args.includes("--no-session-persistence");
   if (review) {
-    record("claude review");
-    assert.match(input, /Независимо проверь/);
+    record(input.startsWith("Предложи короткий план") ? "claude draft" :
+      input.startsWith("Независимо проверь план") ? "claude critique" : "claude review");
+    assert.match(input, /^(Предложи короткий план|Независимо проверь)/);
+    if (input.includes("Сравнить")) {
+      assert.equal(value("--model"), null);
+      assert.match(input, /План Codex/);
+    }
     assert.equal(value("--tools"), "");
     assert.ok(args.includes("--strict-mcp-config"));
     assert.ok(!args.includes("--resume"));
@@ -127,5 +137,7 @@ if (agent === "codex") {
     todo("completed");
   }
   send({ type: "result", subtype: "success", is_error: false, session_id,
-    result: review ? "Проверено в Claude Code" : "Ответ Claude Code" });
+    result: !review ? "Ответ Claude Code" :
+      input.startsWith("Предложи короткий план") ? "План Claude" :
+      input.startsWith("Независимо проверь план") ? "Критика Claude" : "Проверено в Claude Code" });
 }

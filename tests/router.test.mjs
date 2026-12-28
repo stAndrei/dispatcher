@@ -47,8 +47,19 @@ test("Новый проект не перенаправляет поручени
   assert.doesNotMatch(route("Проверь https://github.com/example/repo?q=1").title, /example/);
 });
 
+test("Зарегистрированный репозиторий важнее совпадения метки. Конфликт номера требует выбора", () => {
+  const text = "[Портал] Проверить сборку модуля";
+  const assign = (text, cards = tasks) => routeRequests(text, cards, key, ["Портал"])[0];
+  assert.equal(assign(text).id, "");
+  assert.equal(assign(text).project_id, "Портал");
+  assert.equal(assign(text + " № 3").id, null);
+  const bound = { ...tasks[2], project_id: "Портал", project: "Осень" };
+  assert.equal(assign(text, [bound]).id, bound.id);
+  assert.equal(assign(text, [{ ...bound, project_id: "Витрина" }]).id, "");
+});
+
 test("Подтверждения никогда не получают автоматически выбранного адресата", () => {
-  for (const text of ["да", "ОК!", "и запушь", "запушь № 101", "№ 101, подтверждаю", "[Осень] сливай"]) {
+  for (const text of ["да", "ОК!", "и запушь", "запушь № 101", "№ 101, подтверждаю", "[Осень] сливай", "Please push №3", "И пожалуйста, отправь"]) {
     const r = route(text);
     assert.equal(r.id, null);
     const html = routeItem(r, tasks, key);
@@ -157,7 +168,7 @@ test("Форма отклоняет подмену адресата и повт�
       ".route-target": { value, reportValidity: () => true },
       ".route-title": { value: "Новый отчёт" },
       ".route-tag": { value: "Зима" },
-      ".route-new": {},
+      ".route-new": {}, ".route-bound": {},
     };
     return { querySelector: name => fields[name] };
   });
@@ -184,10 +195,10 @@ test("Форма отклоняет подмену адресата и повт�
     assert.equal(cards[0].querySelector(".route-new").hidden, false);
     await submit();
     assert.deepEqual(sent, [
-      { id: "", text: "Сверить отчёт", title: "Новый отчёт", tag: "Зима" },
-      { id: "archive", text: "Повторить № 102", title: "", tag: "" },
+      { id: "", text: "Сверить отчёт", title: "Новый отчёт", tag: "Зима", project_id: "" },
+      { id: "archive", text: "Повторить № 102", title: "", tag: "", project_id: "" },
     ]);
-    assert.deepEqual(options, { harness: "codex", reviewer: true, autopilot: false });
+    assert.deepEqual(options, { harness: "codex", reviewer: true, reviewer_harness: null, autopilot: false });
   } finally {
     delete globalThis.document;
   }
@@ -211,7 +222,7 @@ test("Подбор только сохраняет черновик. Запус�
     });
     assert.match(body, /id="route-harness"/);
     assert.match(body, /value="o3_claude" selected/);
-    elements["#route-harness"] = { value: "o3_codex" };
+    elements["#route-harness"].value = "o3_codex";
     elements["#route-text"].value = "Сверь № 102";
     elements["#route-text"].oninput();
     assert.equal(draft, "Сверь № 102");
@@ -232,9 +243,111 @@ test("Подбор только сохраняет черновик. Запус�
     elements["#route-harness"].value = "o3_claude";
     const launch = elements["#route-submit"].onclick;
     await Promise.all([launch(), launch()]);
-    assert.deepEqual(sent, { routes: [{ id: "archive", title: "", tag: "", text: draft }],
-      options: { harness: "o3_claude", reviewer: false, autopilot: true } });
+    assert.deepEqual(sent, { routes: [{ id: "archive", title: "", tag: "", project_id: "", text: draft }],
+      options: { harness: "o3_claude", reviewer: false, reviewer_harness: null, autopilot: true } });
   } finally {
     delete globalThis.document;
+  }
+});
+
+function mockRouting(t) {
+  const fields = {
+    "#route-text": { value: "Собери релиз", isConnected: true },
+    "#route-harness": { value: "o3_codex" }, "#route-reviewer": { checked: true },
+    "#route-reviewer-harness": { value: "o3_claude" }, "#route-autopilot": { checked: false },
+    ".route-target": { value: "new", reportValidity: () => true },
+    ".route-title": { value: "Сборка" }, ".route-tag": { value: "Осень" },
+    ".route-project": { value: "Портал" },
+  };
+  const querySelector = name => fields[name] ??= {};
+  fields["#modal"] = { open: true, querySelector, querySelectorAll: () => [{ querySelector }] };
+  globalThis.document = { getElementById: id => querySelector("#" + id) };
+  t.after(() => { delete globalThis.document; });
+  return fields;
+}
+
+test("ИИ только предлагает назначения. Пользователь подтверждает проект и выбирает проверяющего", async t => {
+  const fields = mockRouting(t);
+  const calls = [];
+  const source = fields["#route-text"].value;
+  let html, sent;
+  const cards = tasks.map(task => ({...task, project_id: "Сайт"}));
+  routeDialog(source, cards, {
+    key, projects: ["Портал", "Сайт"], modal: (_, body) => { html = body; },
+    preview: async (text, harness) => {
+      calls.push([text, harness]);
+      return { routes: [{ text, id: "", project_id: "Портал", title: "<script>", tag: "Осень", reason: "<img>" }] };
+    },
+    send: async (routes, options) => { sent = { routes, options }; },
+  });
+  assert.deepEqual(calls, []);
+  const ai = fields["#route-ai"];
+  await Promise.all([ai.onclick(), ai.onclick()]);
+  assert.deepEqual(calls, [[source,"o3_codex"]]);
+  assert.equal(sent, undefined);
+  assert.match(html, /value="Портал" selected/);
+  assert.doesNotMatch(html, /<img>|<script>/);
+  fields[".route-project"].value = "Другой";
+  await fields["#route-submit"].onclick();
+  assert.equal(sent, undefined);
+  assert.match(fields["#route-error"].textContent, /репозиторий/);
+  fields[".route-project"].value = "Портал";
+  await fields["#route-submit"].onclick();
+  assert.deepEqual(sent.routes, [{ text: source, id: "", title: "Сборка", tag: "Осень", project_id: "Портал" }]);
+  assert.equal(sent.options.reviewer_harness, "o3_claude");
+  const select = fields[".route-target"];
+  select.value = "task:report";
+  select.onchange();
+  assert.equal(fields[".route-bound"].textContent, "Git · Сайт");
+  fields["#route-reviewer"].checked = false;
+  fields["#route-reviewer"].onchange();
+  assert.ok(fields["#route-reviewer-harness"].disabled);
+  await fields["#route-submit"].onclick();
+  assert.deepEqual(sent.routes, [{ text: source, id: "report", title: "", tag: "", project_id: "" }]);
+  assert.equal(sent.options.reviewer_harness, null);
+});
+
+test("После ошибки ИИ пользователь может продолжить локально с тем же текстом", async t => {
+  const fields = mockRouting(t);
+  const text = "[Портал] Собери релиз";
+  fields["#route-text"].value = text;
+  let html, calls = 0;
+  routeDialog(text, [], {
+    key, projects: ["Портал"], modal: (_, body) => { html = body; },
+    preview: async () => { calls++; throw Error("Время ожидания истекло"); },
+    send: () => assert.fail("Запуск не подтверждён"),
+  });
+  await fields["#route-ai"].onclick();
+  assert.equal(fields["#route-text"].value, text);
+  assert.equal(fields["#route-find"].disabled, false);
+  assert.match(fields["#route-error"].textContent, /истекло/);
+  fields["#route-find"].onclick();
+  assert.equal(calls, 1);
+  assert.match(html, /value="Портал" selected/);
+});
+
+test("Запоздавший ответ ИИ не открывает закрытый диалог", async t => {
+  const fields = mockRouting(t);
+  let seen = 0;
+  routeDialog("", tasks, {
+    key, modal: () => { seen++; }, preview: async text => ({ routes: [{ text, id: "report" }] }),
+  });
+  const preview = fields["#route-ai"].onclick();
+  fields["#modal"].open = false;
+  await preview;
+  assert.equal(seen, 1);
+});
+
+test("ИИ не может подменить текст, проект и карточку", async t => {
+  const fields = mockRouting(t);
+  const text = fields["#route-text"].value;
+  let result;
+  routeDialog("", tasks, {
+    key, modal: () => {}, projects: ["Портал"], preview: async () => ({ routes: [result] }),
+  });
+  for (result of [{ text, id: "missing" }, { text: "лишняя команда", id: "report" }, { text, id: "", project_id: "Другой" }]) {
+    await fields["#route-ai"].onclick();
+    assert.match(fields["#route-error"].textContent, /Не удалось/);
+    assert.equal(fields["#route-submit"], undefined);
   }
 });

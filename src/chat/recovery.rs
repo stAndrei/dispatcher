@@ -1,18 +1,16 @@
 //! Save only the original request before handing it to the worker. A pending
 //! record is evidence for the user, never an instruction to replay a turn.
 use super::Selection;
-use crate::{App, Data, Result, platform, upstream};
+use crate::{App, Data, Result, storage::Store, upstream};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path as Dir};
-
-const FILE: &str = "chat-recovery.json";
+use std::io;
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Request {
+pub(crate) struct Request {
     pub run: i64,
     pub id: String,
     pub index: usize,
@@ -21,25 +19,20 @@ pub(super) struct Request {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Pending {
-    mode: String,
-    owner: String,
-    rev: u64,
-    request: Request,
+pub(crate) struct Pending {
+    pub mode: String,
+    pub owner: String,
+    pub rev: u64,
+    pub request: Request,
 }
 
 #[derive(Default)]
 pub(super) struct Queue(Vec<Pending>);
 
 impl Queue {
-    pub fn load(dir: &Dir) -> io::Result<Self> {
-        match fs::read(dir.join(FILE)) {
-            Ok(bytes) => Ok(Self(serde_json::from_slice(&bytes)?)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
-        }
+    pub fn load(db: &Store) -> io::Result<Self> {
+        Ok(Self(db.pending()?))
     }
-
     pub fn last_run(&self) -> i64 {
         self.0
             .iter()
@@ -48,40 +41,38 @@ impl Queue {
             .unwrap_or_default()
     }
 
-    pub fn remember(
-        &mut self,
-        dir: &Dir,
-        mode: &str,
-        owner: &str,
-        rev: u64,
-        requests: Vec<Request>,
-    ) -> Result<()> {
-        let checkpoint = self.0.len();
-        self.0.extend(requests.into_iter().map(|request| Pending {
+    pub fn add(&mut self, mode: &str, owner: &str, rev: u64, request: Request) {
+        self.0.push(Pending {
             mode: mode.to_owned(),
             owner: owner.to_owned(),
             rev,
             request,
-        }));
-        platform::save_json(&dir.join(FILE), &self.0).map_err(|_| {
-            self.0.truncate(checkpoint);
-            upstream("Не удалось сохранить поручение. Агент не запущен.")
-        })
+        });
+    }
+    pub fn remember(
+        &mut self,
+        db: &Store,
+        mode: &str,
+        owner: &str,
+        rev: u64,
+        request: Request,
+    ) -> Result<()> {
+        db.remember(mode, owner, rev, &request)
+            .map_err(|_| upstream("Не удалось сохранить поручение. Агент не запущен."))?;
+        self.add(mode, owner, rev, request);
+        Ok(())
     }
 
     pub fn contains(&self, run: i64) -> bool {
         self.0.iter().any(|entry| entry.request.run == run)
     }
 
-    pub fn remove(&mut self, dir: &Dir, runs: &[i64]) -> Result<()> {
-        let keep = |entry: &Pending| !runs.contains(&entry.request.run);
-        let next: Vec<_> = self.0.iter().filter(|entry| keep(entry)).collect();
-        platform::save_json(&dir.join(FILE), &next)
+    pub fn remove(&mut self, db: &Store, run: i64) -> Result<()> {
+        db.forget(run)
             .map_err(|_| upstream("Не удалось убрать прерванное поручение."))?;
-        self.0.retain(keep);
+        self.0.retain(|p| p.request.run != run);
         Ok(())
     }
-
     pub fn interrupted(&self, mode: &str, data: &Data) -> impl Iterator<Item = &Request> {
         self.0.iter().rev().filter_map(move |entry| {
             if entry.mode != mode || entry.owner != data.owner || entry.rev > data.rev {
@@ -115,6 +106,6 @@ pub async fn dismiss(
         ));
     }
     app.refresh(&mode, &mut data)?;
-    app.chats.dismiss(&app.dir, &mode, &data, run)?;
+    app.chats.dismiss(&app.db, &mode, &data, run)?;
     Ok(StatusCode::NO_CONTENT)
 }

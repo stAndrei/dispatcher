@@ -1,6 +1,5 @@
 use std::{
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -40,21 +39,6 @@ pub(crate) fn private_file() -> fs::OpenOptions {
     }
     #[cfg(not(unix))]
     fs::OpenOptions::new()
-}
-
-// Callers serialize changes to each file. Close the handle before replacing
-// the destination so Windows can move the completed file into place.
-pub(crate) fn save_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut file = private_file()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)?;
-    file.write_all(&serde_json::to_vec(value)?)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, path)
 }
 
 pub(crate) fn command_path() -> std::ffi::OsString {
@@ -126,7 +110,15 @@ pub(crate) fn codex() -> tokio::process::Command {
     let path = env::var_os("DISPATCHER_CODEX").map(PathBuf::from);
     #[cfg(windows)]
     let path = path.or_else(|| windows_tool("codex", "@openai/codex/bin/codex.js"));
-    command(&path.unwrap_or_else(|| PathBuf::from("codex")))
+    let mut cmd = command(&path.unwrap_or_else(|| PathBuf::from("codex")));
+    // When launched inside the optional O3 wrapper its inherited profile
+    // would silently route native Codex to the other provider.
+    if let Some(home) = env::var_os("CODEX_HOME")
+        && Path::new(&home).iter().any(|p| p == ".o3-cli")
+    {
+        cmd.env_remove("CODEX_HOME");
+    }
+    cmd
 }
 
 pub(crate) fn command(path: &Path) -> tokio::process::Command {

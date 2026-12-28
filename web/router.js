@@ -1,5 +1,5 @@
 import { b, esc } from "./actions.js";
-import { harnessOptions } from "./workflow.js";
+import { harnessOptions, reviewerOptions } from "./workflow.js";
 
 // Match only the user's request and visible card metadata. Never append a
 // suggested title, a source excerpt or another conversation to the prompt.
@@ -22,7 +22,7 @@ function splitRequests(text) {
   return text.trim() ? [text.trim()] : [];
 }
 
-function suggest(text, tasks, key) {
+function suggest(text, tasks, key, registered) {
   const links = new Set((text.match(urls) || []).map(normalizeLink));
   const plain = text.replace(urls, " ");
   const ids = new Set(Array.from(plain.matchAll(numbers), m => m[1].replace(/^0+(?=\d)/, "")));
@@ -30,6 +30,7 @@ function suggest(text, tasks, key) {
   const specified = body.match(/^\[([^\]\n]+)\]/)?.[1].trim();
   const subject = body.replace(/^\[[^\]\n]+\]/, "").trim();
   const phrase = " " + words(specified || subject).join(" ") + " ";
+  const repository = registered.includes(specified) ? specified : "";
   const query = new Set(tokens(subject));
   const projects = new Set();
   const matches = [];
@@ -37,12 +38,13 @@ function suggest(text, tasks, key) {
     const byNumber = ids.size && ids.has(number(key(t)));
     const byLink = links.size && [t.source, ...(t.details?.links || []).map(([, url]) => url)]
       .some(url => url && links.has(normalizeLink(url)));
-    const project = [t.project || t.details?.project, t.tag].find(name => {
+    const project = [t.project_id, t.project || t.details?.project, t.tag].find(name => {
       if (!validTag(name)) return false;
       const value = words(name).join(" ");
       return value && (specified ? phrase === " " + value + " " : phrase.includes(" " + value + " "));
     });
     if (project) projects.add(project);
+    if (repository && t.project_id !== repository && !byNumber && !byLink) continue;
     const title = new Set(tokens(t.title));
     const shared = [...title].filter(word => query.has(word));
     if (byNumber || byLink) {
@@ -58,25 +60,33 @@ function suggest(text, tasks, key) {
   const short = plain.replace(/^\s*\[[^\]\n]+\]\s*/, "").replace(/\s+/g, " ").trim();
   const title = Array.from(short || (links.size ? "Разобрать ссылку" : text)).slice(0, 96).join("");
   const result = { text, title, tag, choices: matches.map(m => m.id) };
-  const approval = /^(?:и )?(?:да|давай|ок|окей|ok|yes|подтверждаю|одобряю|согласен|согласна|разрешаю|запушь|пушь|сливай|смержи|отправь|публикуй|опубликуй|делай|продолжай)(?: |$)/;
+  if (repository) result.project_id = repository;
+  const approval = /^(?:(?:и|пожалуйста|теперь|and|please) )*(?:да|давай|ок|окей|ok|yes|подтверждаю|одобряю|согласен|согласна|разрешаю|запушь|пушь|сливай|смержи|отправь|публикуй|опубликуй|делай|продолжай|push|approve|merge|publish|send|continue)(?: |$)/;
   if (approval.test(words(subject).join(" ")))
     return { ...result, id: null, reason: "Укажите дело, к которому относится подтверждение" };
   if (ids.size > 1 || (matches.length > 1 && first.score === matches[1].score))
     return { ...result, id: null, reason: "Подходят несколько дел. Выберите одно" };
+  if (first && repository && tasks.find(t => t.id === first.id)?.project_id !== repository)
+    return { ...result, id: null, reason: "Указанное дело относится к другому репозиторию. Проверьте выбор" };
   if (first) return { ...result, id: first.id, reason: first.reason };
   if (ids.size) return { ...result, id: null, reason: "Не нашёл указанный номер. Выберите дело" };
   return { ...result, id: "", reason: "Похожих дел нет. Можно создать новое" };
 }
 
-export function routeRequests(text, tasks, key) {
+export function routeRequests(text, tasks, key, registered = []) {
   const parts = splitRequests(text);
   if (parts.length > 10) throw new RangeError("За раз можно запустить до 10 поручений.");
   if (parts.some(part => Array.from(part).length > 3000))
     throw new RangeError("Сократите каждое поручение до 3000 символов.");
-  return parts.map(part => suggest(part, tasks, key));
+  return parts.map(part => suggest(part, tasks, key, registered));
 }
 
-export function routeItem(route, tasks, key) {
+export function projectOptions(names, selected) {
+  return '<option value="">Без репозитория</option>' + names.map(name =>
+    `<option value="${esc(name)}"${name === selected ? " selected" : ""}>${esc(name)}</option>`).join("");
+}
+
+export function routeItem(route, tasks, key, projects = []) {
   const priority = new Set(route.choices);
   const ordered = [...tasks].sort((a, b) => Number(priority.has(b.id)) - Number(priority.has(a.id)));
   const items = ordered.map(t => {
@@ -92,43 +102,83 @@ export function routeItem(route, tasks, key) {
         <option value="new"${route.id === "" ? " selected" : ""}>Создать новое дело</option>${items.join("")}
       </select>
     </label>
+    <p class="route-bound" hidden></p>
     <div class="route-new"${route.id === "" ? "" : " hidden"}>
-      <div class="formrow"><label>Название нового дела<input class="route-title" required maxlength="240" value="${esc(route.title)}"></label></div>
-      <div class="formrow"><label>Проект<input class="route-tag" maxlength="96" value="${esc(route.tag)}"></label></div>
+      <div class="formrow"><label>Название нового дела<input class="route-title" required maxlength="240" value="${esc(route.title || Array.from(route.text).slice(0, 96).join(""))}"></label></div>
+      ${projects.length ? `<div class="formrow"><label>Репозиторий Git<select class="route-project">${projectOptions(projects, route.project_id)}</select></label></div>` : ""}
+      <div class="formrow"><label>Метка проекта<input class="route-tag" maxlength="96" value="${esc(route.tag)}"></label></div>
     </div>
   </div>`;
 }
 
-export function routeDialog(text, tasks, { modal, key, toast, send, harness, onDraft }) {
+export function routeDialog(text, tasks, { modal, key, toast, send, harness, onDraft, preview, projects = [] }) {
   const cancel = b("dismiss", "Отмена", "", "quiet");
-  let reviewer = true, autopilot = false;
+  let reviewer = true, reviewerHarness = "", autopilot = false;
   const agent = () => `<label>Запуск агента<select id="route-harness">${harnessOptions(harness)}</select></label>`;
-  const edit = (value, message = "") => {
+  const edit = value => {
     modal("Новое поручение",
       agent() + `<label>Что сделать<textarea id="route-text" rows="5" required autofocus>${esc(value)}</textarea></label>
-       <p role="alert" id="route-error">${esc(message)}</p>
-       <p>Для нескольких дел начните каждую строку с номера и точки или с тире. Для нового проекта укажите его в квадратных скобках.</p>`,
-      cancel + '<button type="button" id="route-find" class="btn primary">Подобрать дела</button>');
+       <p>Для локального подбора начните каждое поручение с номера и точки или с тире. Можно указать [проект] или номер дела.</p>
+       ${preview ? "<p>При подборе с ИИ выбранный агент получит ваш текст, названия проектов, номера, заголовки и метки дел. Поручения запустятся после вашего подтверждения.</p>" : ""}
+       <p role="status" id="route-error"></p>`,
+      cancel + '<button type="button" id="route-find" class="btn">Подобрать локально</button>' +
+      (preview ? '<button type="button" id="route-ai" class="btn primary">Подобрать с ИИ</button>' : ""));
     const input = document.getElementById("route-text");
+    const launcher = document.getElementById("route-harness");
+    const find = document.getElementById("route-find");
+    const error = document.getElementById("route-error");
     input.oninput = () => onDraft?.(input.value);
-    document.getElementById("route-find").onclick = () => {
-      harness = document.getElementById("route-harness").value;
-      if (input.value.trim()) show(input.value);
-      else input.focus();
+    find.onclick = () => {
+      if (!input.value.trim()) return input.focus();
+      harness = launcher.value;
+      const source = input.value;
+      try {
+        const routes = routeRequests(source, tasks, key, projects);
+        show(source, routes, false);
+      } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+        error.textContent = e.message;
+      }
+    };
+    if (!preview) return;
+    const ai = document.getElementById("route-ai");
+    const dialog = document.getElementById("modal");
+    ai.onclick = async () => {
+      if (ai.disabled) return;
+      if (!input.value.trim()) return input.focus();
+      if (Array.from(input.value).length > 30000) {
+        error.textContent = "Сократите текст для подбора с ИИ до 30 000 символов.";
+        return;
+      }
+      harness = launcher.value;
+      const source = input.value;
+      input.readOnly = launcher.disabled = find.disabled = ai.disabled = true;
+      error.textContent = "Агент подбирает дела…";
+      try {
+        const { routes } = await preview(source, harness);
+        if (!dialog.open || !input.isConnected) return;
+        if (!Array.isArray(routes) || !routes.length || routes.length > 10 ||
+            routes.some(r => !r?.text?.trim() || !source.includes(r.text) ||
+              (r.id && !tasks.some(t => t.id === r.id)) ||
+              (!r.id && r.project_id && !projects.includes(r.project_id))))
+          throw Error("Не удалось сопоставить предложения с журналом. Обновите дела или выберите локальный подбор.");
+        show(source, routes, true);
+      } catch (e) {
+        error.textContent = e.message;
+      } finally {
+        input.readOnly = launcher.disabled = find.disabled = ai.disabled = false;
+      }
     };
   };
-  const show = value => {
-    let routes;
-    try {
-      routes = routeRequests(value, tasks, key);
-    } catch (e) {
-      if (e instanceof RangeError) return edit(value, e.message);
-      throw e;
-    }
+  const show = (value, routes, byAgent) => {
     modal("Проверьте поручения",
-      agent() + `<p>После запуска этот выбор сохранится для новых поручений.</p>` +
-      routes.map(route => routeItem(route, tasks, key)).join("") +
-      `<label><input id="route-reviewer" type="checkbox"${reviewer ? " checked" : ""}> Второй агент проверит результат</label>
+      agent() + `<p>${byAgent ? "Проверьте, как ИИ разделил текст и выбрал дела. " : ""}После запуска выбор агента сохранится для новых поручений.</p>` +
+      routes.map(route => routeItem(route, tasks, key, projects)).join("") +
+      `<div class="formpair route-review">
+        <label><input id="route-reviewer" type="checkbox"${reviewer ? " checked" : ""}> Второй агент</label>
+        <select id="route-reviewer-harness" aria-label="Запуск второго агента"${reviewer ? "" : " disabled"}>${reviewerOptions(reviewerHarness)}</select>
+       </div>
+       <p>Второй агент оценит план и проверит результат. В проектах Git он получит фрагменты изменений в отслеживаемых файлах.</p>
        <label><input id="route-autopilot" type="checkbox"${autopilot ? " checked" : ""}> Автопилот для всех поручений этого запуска</label>
        <p>Автопилот выберет рекомендацию через 10 секунд. Разрешения на команды остаются за вами.</p>
        <p role="alert" id="route-error"></p>`,
@@ -139,18 +189,28 @@ export function routeDialog(text, tasks, { modal, key, toast, send, harness, onD
     const submit = dialog.querySelector("#route-submit");
     const launcher = dialog.querySelector("#route-harness");
     const review = dialog.querySelector("#route-reviewer");
+    const second = dialog.querySelector("#route-reviewer-harness");
     const auto = dialog.querySelector("#route-autopilot");
     const back = dialog.querySelector("#route-edit");
     const error = dialog.querySelector("#route-error");
+    review.onchange = () => { second.disabled = !review.checked; };
     back.onclick = () => {
       harness = launcher.value;
       reviewer = review.checked;
+      reviewerHarness = second.value;
       autopilot = auto.checked;
       edit(value);
     };
     for (const row of rows) {
       const select = row.querySelector(".route-target");
-      select.onchange = () => { row.querySelector(".route-new").hidden = select.value !== "new"; };
+      const bound = row.querySelector(".route-bound");
+      select.onchange = () => {
+        row.querySelector(".route-new").hidden = select.value !== "new";
+        const existing = select.value.startsWith("task:") && tasks.find(t => t.id === select.value.slice(5));
+        bound.hidden = !existing;
+        if (existing) bound.textContent = existing.project_id ? "Git · " + existing.project_id : "Без репозитория";
+      };
+      select.onchange();
     }
     submit.onclick = async () => {
       if (submit.disabled) return;
@@ -162,29 +222,33 @@ export function routeDialog(text, tasks, { modal, key, toast, send, harness, onD
         const id = select.value === "new" ? "" : select.value.slice(5);
         const title = id ? "" : row.querySelector(".route-title").value.trim();
         const tag = id ? "" : row.querySelector(".route-tag").value.trim();
+        const project_id = id || !projects.length ? "" : row.querySelector(".route-project").value;
         let message = "";
         if (select.value !== "new" && (!select.value.startsWith("task:") || !tasks.some(t => t.id === id)))
           message = "Выберите дело из списка.";
         else if (!id && !title) message = "Укажите название нового дела.";
-        else if (encoder.encode(tag).length > 96) message = "Сократите название проекта до 96 байт.";
+        else if (project_id && !projects.includes(project_id)) message = "Выберите репозиторий из списка.";
+        else if (encoder.encode(tag).length > 96) message = "Сократите метку проекта до 96 байт.";
         else if (id && batch.some(r => r.id === id)) message = "Объедините поручения по одному делу или выберите другое дело.";
         if (message) {
           error.textContent = `Поручение ${i + 1}. ${message}`;
           return;
         }
-        batch.push({ text, id, title, tag });
+        batch.push({ text, id, title, tag, project_id });
       }
-      submit.disabled = back.disabled = launcher.disabled = review.disabled = auto.disabled = true;
+      submit.disabled = back.disabled = launcher.disabled = review.disabled = second.disabled = auto.disabled = true;
       try {
-        await send(batch, { harness: launcher.value, reviewer: review.checked, autopilot: auto.checked });
+        await send(batch, { harness: launcher.value, reviewer: review.checked,
+          reviewer_harness: review.checked && second.value || null, autopilot: auto.checked });
       } catch (e) {
         if (dialog.open && error.isConnected) error.textContent = e.message;
         else toast(e.message);
       } finally {
         submit.disabled = back.disabled = launcher.disabled = review.disabled = auto.disabled = false;
+        second.disabled = !review.checked;
       }
     };
   };
-  if (text.trim()) show(text);
-  else edit("");
+  if (text.trim() && !preview) show(text, routeRequests(text, tasks, key, projects), false);
+  else edit(text);
 }

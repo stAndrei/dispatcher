@@ -1,8 +1,8 @@
-use crate::{App, Result, platform, upstream};
+use crate::{App, Result, storage::Store, upstream};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io, path::Path, sync::Mutex};
+use std::{io, sync::Mutex};
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
@@ -46,13 +46,8 @@ pub struct Settings {
 }
 pub struct Agent(Mutex<Settings>);
 impl Agent {
-    pub fn load(dir: &Path) -> io::Result<Self> {
-        let settings = match fs::read(dir.join("agent.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e),
-        };
-        Ok(Self(Mutex::new(settings)))
+    pub fn load(db: &Store) -> io::Result<Self> {
+        Ok(Self(Mutex::new(db.preference("agent")?)))
     }
     pub fn settings(&self) -> Settings {
         self.0.lock().unwrap().clone()
@@ -77,14 +72,16 @@ pub async fn configure(
         ));
     }
     next.version += 1;
-    platform::save_json(&app.dir.join("agent.json"), &next)
+    app.db
+        .set_preference("agent", &next)
         .map_err(|_| upstream("Не удалось сохранить настройки."))?;
     *settings = next;
     Ok(Json(json!({"settings":*settings})))
 }
-pub async fn state(State(app): State<App>) -> Json<Value> {
+pub async fn state(State(app): State<App>) -> Result<Json<Value>> {
     let rev = app.live.lock().await.rev;
-    Json(
-        json!({"rev":rev,"version":app.agent.settings().version,"selection_version":app.chat_selection.lock().unwrap().version,"chat_activity_version":app.chats.activity_version()}),
-    )
+    let project_version = crate::projects::version(&app)?;
+    Ok(Json(
+        json!({"rev":rev,"project_version":project_version,"version":app.agent.settings().version,"selection_version":app.chat_selection.lock().unwrap().version,"chat_activity_version":app.chats.activity_version()}),
+    ))
 }

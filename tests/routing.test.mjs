@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
 import { test } from "node:test";
 import { journal } from "./request-fixture.mjs";
 
@@ -9,10 +7,9 @@ const create = { id: "", title: "Сверить отчёт", tag: "Портал"
 const request = (routes, rev = 0) => ({ action: "route", routes, reviewer: false, rev, selection_version: 0 });
 
 test("Пакет открывает завершённое дело и новые карточки за одну запись, каждый агент получает свой текст", async (t) => {
-  const { api, data, save, poll } = await journal(t);
-  data.tasks[0].status = 3;
+  const data = { owner:"actor", tasks:[{id:"review",title:"Проверить сборку",status:3}] };
   data.tasks[0].messages = [["Сверить сборку", "Сборка готова"]];
-  await save("live.json", JSON.stringify(data));
+  const {api, poll} = await journal(t, {data});
   const routes = [create, existing, { ...create, title: "Сверить тесты", text: "Остановить команду" }];
   const body = request(routes);
   const result = await api("live", body);
@@ -71,18 +68,22 @@ test("Все назначения проходят проверку до соз�
 });
 
 test("При сбое записи пакета не запускаются даже первые поручения", async (t) => {
-  const { dir, api, read } = await journal(t);
-  for (const [name, status] of [["chat-recovery.tmp", 502], ["live.tmp", 500]]) {
-    await mkdir(join(dir, name));
-    await api("live", request([create, existing]), status);
-    await rm(join(dir, name), { recursive: true });
+  const { sqlite, pending, api, read, stop, start } = await journal(t);
+  for (const name of ["pending", "tasks"]) {
+    sqlite(`CREATE TRIGGER fail BEFORE INSERT ON ${name} BEGIN SELECT RAISE(ABORT,'test'); END`);
+    await api("live", request([create, existing]), 500);
+    sqlite("DROP TRIGGER fail");
+    assert.equal(sqlite("SELECT count(*) AS n FROM tasks WHERE mode='live'")[0].n,1);
+    assert.deepEqual(pending(), []);
+    await stop();
+    await start();
     const state = await api();
     assert.equal(state.data.rev, 0);
     assert.deepEqual(state.interrupted, []);
     assert.deepEqual(state.active_models, {});
     assert.deepEqual(state.jobs, []);
   }
-  assert.deepEqual(JSON.parse(await read("chat-recovery.json")), []);
+  assert.deepEqual(pending(), []);
   await assert.rejects(read("trace"), { code: "ENOENT" });
 });
 

@@ -23,6 +23,7 @@ async function server(t) {
     env: {
       PATH: [dir, dirname(process.execPath), "/usr/bin", "/bin"].join(":"), HOME: dir,
       DISPATCHER_DATA: dir, DISPATCHER_PORT: String(port),
+      CODEX_HOME: join(dir, ".o3-cli", "sample"),
       DISPATCHER_CODEX: resolve("tests/harness-fixture.mjs"),
       O3_FIXTURE: resolve("tests/harness-fixture.mjs"),
     },
@@ -51,9 +52,9 @@ async function server(t) {
     while (!job.approval && job.stage !== "finished") job = await api(`live/chat/${job.run}/${job.stage}`);
     return job;
   }
-  async function ask(text, reviewer = true) {
+  async function ask(text, reviewer = true, reviewer_harness = null) {
     const data = { action: "ask", id: "a", text, rev: (await api("live")).data.rev,
-      background: true, workflow: { reviewer, autopilot: true } };
+      background: true, workflow: { reviewer, reviewer_harness, autopilot: true } };
     return poll((await api("live", data, 202)).job);
   }
   async function respond(job, accept, answers) {
@@ -88,7 +89,7 @@ test("O3 Claude сохраняет сессию и отдельно провер
   const resumed = await respond(await ask("Продолжить", false), false);
   assert.equal(resumed.result?.delta.thread, job.thread, resumed.error);
   assert.equal(resumed.result.delta.report.review, "");
-  assert.equal(await read("o3-calls"), "claude start\nclaude review\nclaude resume\n");
+  assert.equal(await read("o3-calls"), "claude draft\nclaude critique\nclaude start\nclaude review\nclaude resume\n");
   const failed = await ask("Сбой");
   assert.match(failed.error, /o3 agent claude/);
   assert.doesNotMatch(JSON.stringify(failed), /private_text/);
@@ -115,5 +116,19 @@ test("При смене запуска Codex не передаёт иденти�
   assert.ok(native.result, native.error);
   assert.notEqual(native.result.delta.thread, done.result.delta.thread);
   assert.equal(native.result.delta.thread_harness, "codex");
-  assert.equal(await read("o3-calls"), "codex app-server\ncodex exec\ncodex app-server\nnative app-server\n");
+  assert.equal(await read("o3-calls"), "codex exec\ncodex exec\ncodex app-server\ncodex exec\ncodex app-server\nnative app-server\n");
+});
+
+test("Исполнитель учитывает замечания другого агента и тот же проверяющий сверяет итог",async t=>{
+  const { read, select, ask, respond }=await server(t);
+  await select("o3_codex","model-for-codex");
+  const job=await ask("Сравнить",true,"o3_claude");
+  assert.equal(job.workflow.plan_draft,"План Codex");
+  assert.equal(job.workflow.plan_review,"Критика Claude");
+  assert.equal(job.workflow.plan_review_failed,false);
+  await select("codex");
+  const done=await respond(job,true);
+  assert.equal(done.result.delta.report.review,"Проверено в Claude Code");
+  assert.equal(done.result.delta.report.reviewer_harness,"o3_claude");
+  assert.equal(await read("o3-calls"),"codex exec\nclaude critique\ncodex app-server\nclaude review\n");
 });

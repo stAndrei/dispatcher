@@ -1,10 +1,10 @@
 "use strict";
 import { esc, I, b, ib, quickAgent, cardButtons, planButton, adjacent, isReview, reviewPanel } from "./actions.js";
 import { decisionDialog, decisionSummary, decisionContext, questionsDialog } from "./decision.js";
-import { routeDialog } from "./router.js";
+import { projectOptions, routeDialog } from "./router.js";
 import { annotate } from "./annotations.js";
-import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions } from "./workflow.js";
-import { draftsFor, hasUnsavedDrafts } from "./retro.js";
+import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo } from "./workflow.js";
+import { draftsFor } from "./retro.js";
 import { closeVoice, openVoice } from "./voice.js";
 import { highlightShortcut, searchKeys, shortcut, shortcutHelp, showShortcutHints } from "./shortcuts.js";
 
@@ -98,6 +98,7 @@ const $ = (s) => document.querySelector(s);
 const modal = (heading, body, footer = "") => {
   const d = $("#modal");
   delete d.dataset.edited;
+  delete d.dataset.projectVersion;
   d.innerHTML = `<div class="modalhead"><h2 id="modal-heading">${esc(heading)}</h2>${ib("dismiss", "X", "Закрыть")}</div><div class="modalbody">${body}</div>${footer ? `<div class="modalfoot">${footer}</div>` : ""}`;
   showShortcutHints(singleKeys, d);
   if (!d.open) d.showModal();
@@ -251,16 +252,27 @@ function getQueue(k) {
 }
 const tablePage = () => views.includes(page) || page === "tasks" || custom.some((v) => v.id === page);
 const complex = () => ["people", "health", "guide", "calendar", "inbox"].includes(page);
-let draftScope;
-const draftStorage = () => mode === "demo" || (allowActions() && data?.owner)
-  ? JSON.stringify([journalKey, mode, data?.owner]) : "";
-function selectDrafts() {
-  const scope = draftStorage();
-  const identity = JSON.stringify([mode, data?.owner, scope]);
-  if (draftScope === identity) return;
-  draftScope = identity;
-  chatDrafts = draftsFor(scope, data?.tasks || []);
+let drafts;
+const sessions = new Map();
+async function loadDrafts(journal, mode, data, state) {
+  const owner = data.owner;
+  const permanent = mode === "demo" || !!(state?.settings.access === "actions" && owner);
+  const id = JSON.stringify([journal, mode, owner, permanent]);
+  const current = sessions.get(id);
+  if (!current || (!current.unsaved() && (current !== drafts || !current.loaded))) {
+    const store = await draftsFor({
+      journal, mode, owner, permanent, tasks: data.tasks, warn: toast,
+      request: (path, body) => apiRequest(path, body, AbortSignal.timeout(8000)),
+    });
+    sessions.set(id, store);
+  }
+  return sessions.get(id);
 }
+function selectDrafts(store) {
+  drafts = store;
+  chatDrafts = store.chat;
+}
+const unsavedDrafts = () => [...sessions.values()].some(store => store.unsaved());
 function hydrate(result) {
   if (result.journal_key) journalKey = result.journal_key;
   if (result.chat_selection) setChatSelection(result.chat_selection);
@@ -282,7 +294,7 @@ function hydrate(result) {
     setAgent(result.agent);
   }
   data = result.data;
-  selectDrafts();
+  if (result.drafts) selectDrafts(result.drafts);
   inheritedParents = result.parents || {};
   collapsed = new Set(readPrefs(mode + "-collapsed", []));
   day = result.today;
@@ -305,7 +317,7 @@ function hydrate(result) {
       type: kind,
       star: d.star,
       tier: d.tier,
-      project: d.project || t.tag || "Без проекта",
+      project: d.project || t.project_id || t.tag || "Без проекта",
       parent: d.parent ?? inheritedParents[t.id] ?? "",
       owner: d.owner || (s === "waiting" ? t.author : "Вы"),
       snooze: open({ s }) && d.snooze > day ? d.snooze : "",
@@ -336,15 +348,24 @@ function hydrate(result) {
     void sendChat(t, job.text, job);
   }
 }
-async function fetchJournal(action) {
-  const r = await fetch("/api/" + mode, {
-    method: action ? "POST" : "GET",
+async function apiRequest(path, body, signal) {
+  const r = await fetch("/api/" + path, {
+    signal,
+    method: body ? "POST" : "GET",
     headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
-    body: action ? JSON.stringify({ ...action, rev: data.rev, access: agent?.settings.access, provider: agent?.settings.provider,
-      selection_version: ["ask", "verify", "options", "route"].includes(action.action) ? chatSelection.version : undefined }) : undefined,
+    body: body ? JSON.stringify(body) : undefined,
   });
   if (!r.ok) throw Object.assign(Error((await r.text()).slice(0, 250)), { status: r.status });
-  return r.json();
+  return r.status === 204 ? undefined : r.json();
+}
+async function fetchJournal(action) {
+  const journalMode = mode;
+  const result = await apiRequest(journalMode, action && {
+    ...action, rev: data.rev, access: agent?.settings.access, provider: agent?.settings.provider,
+    selection_version: ["ask", "verify", "options", "route"].includes(action.action) ? chatSelection.version : undefined,
+  });
+  if (!action) result.drafts = await loadDrafts(result.journal_key, journalMode, result.data, result.agent);
+  return result;
 }
 function setAgent(next) {
   const previous = agent?.settings;
@@ -354,7 +375,6 @@ function setAgent(next) {
     agentErrors.clear();
   }
   agent = next;
-  if (data && previous && previous.access !== next.settings.access) selectDrafts();
   if (previous && previous.access !== next.settings.access) workPreferences.clear();
 }
 async function updateAgent(patch) {
@@ -362,6 +382,8 @@ async function updateAgent(patch) {
   busy = "agent";
   document.body.classList.add("busy");
   try {
+    if (patch.access && $("#msg")) $("#msg").readOnly = true;
+    if (patch.access) await drafts.flush();
     const response = await fetch("/api/agent", {
       method: "POST",
       headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
@@ -369,11 +391,9 @@ async function updateAgent(patch) {
     });
     if (!response.ok) throw Error((await response.text()).slice(0, 250));
     const updated = await response.json();
-    // On an explicit switch keep only the current unsent text on screen.
-    // Further edits in read mode never reach the persistent action draft.
-    const copy = patch.access === "read" && allowActions() && $("#msg")?.value;
+    // A read-only consultation never inherits or updates an action draft.
     setAgent(updated);
-    if (copy && readOnly()) chatDrafts[chosen] = copy;
+    selectDrafts(await loadDrafts(journalKey, mode, data, updated));
     if (patch.access) toast((readOnly() ? "Только чтение" : "Действия") + " · Для всех рабочих дел");
   } catch (error) {
     toast(error.message);
@@ -451,7 +471,12 @@ function payload(t, patch = {}, details = {}) {
   };
 }
 function update(t, patch, extra, after) {
-  return apply(payload(t, patch, extra), after, payload(t));
+  const back = payload(t);
+  if (patch?.project_id !== undefined) {
+    back.project_id = t.project_id || "";
+    back.project_version = patch.project_version;
+  }
+  return apply(payload(t, patch, extra), after, back);
 }
 function go(to) {
   if (location.hash === "#" + to) {
@@ -1167,6 +1192,21 @@ function delegation(t) {
     ${open(t) ? b("report:" + t.id, "Записать статус", "Pencil", "textbtn") : ""}</div>
     ${t.details.status_note ? `<p class="textblock">${esc(t.details.status_note)}</p>` : ""}</div>`;
 }
+async function showWorkspace(t, binding) {
+  const slot = $("#task-workspace");
+  if (!slot || chosen !== t.id) return;
+  try {
+    if (binding === undefined) {
+      const { bindings } = await apiRequest("projects");
+      binding = bindings?.[t.id];
+    }
+    if (!slot.isConnected || chosen !== t.id || (!binding && slot.querySelector("code"))) return;
+    slot.innerHTML = workspaceInfo(binding);
+  } catch {
+    if (!slot.textContent) slot.textContent = "Не удалось получить путь к рабочей копии.";
+  }
+}
+
 function card(t) {
   const d = t.details, meeting = data.meetings.find((m) => m.id === d.meeting && !m.hidden);
   const children = tasks.filter((x) => x.parent === t.id);
@@ -1194,6 +1234,8 @@ function card(t) {
     ${ib("closecard", "X", "Вернуться к списку")}</div>
  <div class="sheetbody" id="sheetbody">
  <h2>${esc(t.title)}</h2>
+ ${t.project_id ? `<details class="git-workspace" data-panel="git-workspace">
+   <summary>${I("GitBranch")}Git · ${esc(t.project_id)}</summary><div id="task-workspace"></div></details>` : ""}
  ${t.subtasks ? link("tree/" + t.id, childProgress(t), "Network") : ""}
  <div class="case-next">${nextStep(t)}</div>
  ${delegation(t)}
@@ -1386,6 +1428,80 @@ function accessDescription() {
   return readOnly() ? "В режиме чтения агент отвечает без изменений и команды недоступны. Ответы остаются в окне до перезагрузки." :
     "В режиме действий агент может работать с файлами. Выдачу разрешений подтверждаете вы.";
 }
+async function loadProjects(container) {
+  try {
+    const { projects, version } = await apiRequest("projects");
+    if (!container.isConnected) return;
+    container.dataset.version = version;
+    $("[data-do=add-project]").disabled = false;
+    container.innerHTML = projects.map(({ name, path }) =>
+      `<div class="row between"><div><b>${esc(name)}</b><small>${esc(path)}</small></div>
+      ${b("remove-project:" + name, "Убрать", "CircleMinus", "quiet")}</div>`
+    ).join("") || "<p>Пока нет репозиториев.</p>";
+  } catch (err) {
+    container.textContent = "Не удалось загрузить проекты. " + err.message;
+  }
+}
+
+function projectDialog(name) {
+  modal(name ? "Убрать проект из списка?" : "Добавить проект Git",
+    name ? `<p>Репозиторий «${esc(name)}» останется на диске. Убрать из списка можно только проект без связанных дел.</p>` :
+      `<label>Название проекта<input id="repo-name" maxlength="48" required autofocus autocomplete="off"></label>
+       <label>Полный путь к корню репозитория<input id="repo-path" maxlength="4096" required autocapitalize="off" spellcheck="false" autocomplete="off"></label>
+       <p>Выберите локальный репозиторий с хотя бы одним коммитом. Для подбора дел агент получит название проекта без пути.</p>`,
+    saveBtn("save-project" + (name ? ":" + name : ""), name ? "Убрать" : "Добавить"));
+  $("#modal").dataset.projectVersion = $("#git-projects").dataset.version;
+}
+
+async function saveProject(name) {
+  if (!name) {
+    for (const id of ["#repo-name", "#repo-path"]) {
+      const input = $(id);
+      input.value = input.value.trim();
+      if (!input.reportValidity()) return;
+    }
+  }
+  const body = name ? { action: "remove", name } :
+    { action: "add", name: $("#repo-name").value, path: $("#repo-path").value };
+  busy = "projects";
+  document.body.classList.add("busy");
+  try {
+    await apiRequest("projects", { ...body, version: Number($("#modal").dataset.projectVersion) });
+    dismiss();
+    toast(name ? "Проект убран из списка" : "Проект добавлен");
+    render(true);
+  } catch (err) {
+    if (!err.status || err.status >= 500) {
+      // A disconnected write may already be committed. Reload before allowing another change.
+      dismiss();
+      render(true);
+      toast("Проверьте список проектов перед повторной попыткой.");
+    } else {
+      const panel = $(".modalbody");
+      panel.querySelector(".failure")?.remove();
+      panel.insertAdjacentHTML("beforeend", `<p role="alert" class="failure">${esc(err.message)}</p>`);
+    }
+  } finally {
+    busy = "";
+    document.body.classList.remove("busy");
+  }
+}
+
+// Do not include paths in the data sent to the router or in task drafts.
+async function withProjects(openDialog) {
+  if (!allowActions()) return openDialog([]);
+  busy = "projects";
+  let catalog;
+  try {
+    catalog = await apiRequest("projects");
+  } catch (err) {
+    return toast("Не удалось загрузить проекты. " + err.message);
+  } finally {
+    busy = "";
+  }
+  openDialog(catalog.projects.map(p => p.name), catalog.version, !!catalog.bindings?.[chosen]);
+}
+
 function health() {
   return title("Настройки", "Личный журнал") +
     `<section class="box background"><h2>Запуск агента</h2>
@@ -1398,8 +1514,15 @@ function health() {
       <p>${accessDescription()}</p>
       <label class="row wrap between">Браузер агента ${sel("browser", [["chrome","Google Chrome"],["lowkey","lowkey"]], agent.settings.browser, "Браузер")}</label>
     </section>` : ""}
+    ${mode === "live" ? `<section class="box background">
+      <div class="row between wrap"><h2>Проекты Git</h2>
+        <button type="button" data-do="add-project" class="btn" disabled>${I("Plus")}Добавить проект</button>
+      </div>
+      <p>Привяжите репозиторий к новому делу. При первом поручении Диспетчер создаст для него отдельную ветку и рабочую копию.</p>
+      <div id="git-projects" role="status">Загружаю проекты…</div>
+    </section>` : ""}
     <section class="box background"><h2>Журнал</h2>
-      <p>Дела и переписка хранятся на этом компьютере. При запуске агент получает запрос и данные соответствующего дела.</p>
+      <p>Дела, переписка, черновики и настройки агента хранятся в локальной базе SQLite. При запуске агент получает запрос и данные соответствующего дела.</p>
       ${b("mode", "Сменить журнал", "BookOpen")} ${b("shortcuts", "Горячие клавиши", "Keyboard")}
     </section>`;
 }
@@ -1408,7 +1531,9 @@ function guide() {
   return title("Как работать", "Диспетчер") +
     `<section class="box background"><h2>Начните с поручения</h2>
       <p>Нажмите «Дать поручение», выберите агента и опишите задачу. Номер дела, ссылка или название помогут найти нужную карточку.</p>
-      <p>Проверьте выбранные дела перед запуском. Второй агент может проверить ответ отдельно. Автопилот выбирает рекомендацию через 10 секунд. Разрешения на команды остаются за вами.</p>
+      <p>«Подобрать локально» работает на этом компьютере. «Подобрать с ИИ» отправляет агенту текст и краткий список дел и проектов. Проверьте предложенные карточки перед запуском.</p>
+      <p>В настройках добавьте проект Git. Выберите его при создании дела, чтобы работать в отдельной копии репозитория.</p>
+      <p>Второй агент оценивает план и проверяет результат. Например, поручите работу Codex, а проверку — O3 · Claude. Для проверки второй агент получит отрывки изменений в отслеживаемых файлах Git. Автопилот выбирает рекомендацию через 10 секунд. Разрешения на команды остаются за вами.</p>
       <p>В карточке откройте «Замечания» под ответом. Нажмите строку и добавьте комментарий. Кнопка «Позже» сохраняет черновик.</p>
       <p>Если связь прервалась, проверьте результат перед повторным запуском. Незаконченные шаги доступны в карточке.</p>
       ${routeBtn("health","Настройки","Radio")} ${b("shortcuts","Горячие клавиши","Keyboard")}
@@ -1555,6 +1680,8 @@ function render(keep = false) {
   if (t) addDivider($(".layout"), "sheet", "Ширина карточки");
   if ($(".split")) addDivider($(".split"), page, "Ширина списка");
   if ($(".timeview")) addDivider($(".timeview"), page, "Ширина расписания");
+  if ($("#git-projects")) void loadProjects($("#git-projects"));
+  if (t?.project_id) void showWorkspace(t);
   showShortcutHints(singleKeys, $("#root"));
   fitPanes();
   fillModels();
@@ -1656,8 +1783,9 @@ const listOptions = (items, value) =>
     items.map((t) => [t.id, t.title]),
     value,
   );
-function editor(t) {
+function editor(t, projects, version, bound) {
   const d = t?.details || {};
+  const locked = t && (bound || t.thread || lastReport(t) || occupied(t) || needsRecovery(t));
   modal(
     t ? "Изменить дело" : "Новое дело",
     `<label>Что сделать<input id="name" required autofocus maxlength="240" value="${esc(t?.title)}"></label>
@@ -1668,7 +1796,10 @@ function editor(t) {
  <div class="formpair"><label>Тип<select id="type">${options(kindOptions, t?.kind || "work")}</select></label>
  <label>Статус<select id="state">${options(optionsStatus, t?.s || "mine")}</select></label></div>
  <label>Время МСК<input type="time" id="clock" value="${esc(d.clock)}"></label>
- <label>Проект<input id="project" maxlength="100" list="projects" value="${esc(t?.project)}"></label>
+ ${allowActions() && (projects.length || t?.project_id) ? `<label>Репозиторий Git
+   <select id="task-project" data-version="${esc(version)}"${locked ? " disabled" : ""}>${projectOptions(projects, t?.project_id)}</select>
+   <small>${locked ? "После запуска агента репозиторий закреплён за делом." : "Для этого дела будет создана отдельная рабочая копия."}</small></label>` : ""}
+ <label>Метка проекта<input id="project" maxlength="100" list="projects" value="${esc(d.project || (!t?.project_id && t?.tag) || "")}"></label>
  <datalist id="projects">${options(distinct("project"), "")}</datalist>
  <label>Родительское дело<select id="parent">${options([["", "Без родительского дела"], ...tasks
    .filter((candidate) => !t || (candidate !== t && !ancestors(candidate).has(t.id)))
@@ -1702,6 +1833,11 @@ function saveEditor(t) {
   if (v("clock") && !v("due")) return required("due", "Укажите дату для выбранного времени");
   if (!$("#due").reportValidity()) return;
   const fields = { title: v("name"), step: v("step"), due: v("due"), status: codes.indexOf(v("state")) };
+  const repo = $("#task-project");
+  if (repo && !repo.disabled && repo.value !== (t?.project_id || "")) {
+    fields.project_id = repo.value;
+    fields.project_version = Number(repo.dataset.version);
+  }
   const details = {
     notes: v("brief"),
     project: v("project"),
@@ -1952,39 +2088,24 @@ async function dismissRun(record) {
   }
 }
 
-// Route and annotation drafts are separate from the chat input. Do not
-// persist temporary read-only consultations or drafts without an owner.
-const workDrafts = new Map();
-function workDraft(...parts) {
-  const scope = draftStorage();
-  const id = "dispatcher-local-work:" + JSON.stringify([journalKey, mode, scope, ...parts]);
-  return {
-    read() {
-      if (workDrafts.has(id)) return workDrafts.get(id);
-      try { if (scope) return JSON.parse(localStorage.getItem(id)); } catch { /* memory only */ }
-    },
-    write(value) {
-      if (value) workDrafts.set(id, value);
-      else workDrafts.delete(id);
-      if (!scope) return;
-      try {
-        if (value) localStorage.setItem(id, JSON.stringify(value));
-        else localStorage.removeItem(id);
-      } catch { /* memory only */ }
-    },
-  };
-}
-
-function routeWork() {
+function routeWork(projects, projectVersion) {
   if (!allowActions()) return;
   if (dirty) return toast("Сначала сохраните заметки встречи");
   document.body.classList.remove("showmenu");
-  const draft = workDraft("route"), revision = data.rev;
+  const draft = drafts.work("route"), revision = data.rev;
   let version = chatSelection.version, uncertain = false;
   const stale = () => version !== chatSelection.version || revision !== data.rev;
   routeDialog(draft.read() || "", tasks, {
-    modal, key, toast, harness:harness(null), onDraft:draft.write,
-    async send(routes, {harness:launcher, reviewer, autopilot}) {
+    modal, key, toast, projects, harness:harness(null), onDraft:draft.write,
+    async preview(text, harness) {
+      if (busy || stale() || !allowActions()) throw Error("Обновите журнал перед подбором.");
+      const result = await apiRequest("route-preview", {
+        text, harness, selection_version: version, rev: revision, project_version: projectVersion,
+      });
+      if (stale()) throw Error("Журнал изменился. Проверьте поручения заново.");
+      return result;
+    },
+    async send(routes, {harness:launcher, reviewer, reviewer_harness, autopilot}) {
       if (busy || uncertain || stale())
         throw Error("Обновите журнал и проверьте поручения.");
       if (routes.some(r => r.id && occupied(task(r.id)))) throw Error("В одном из дел уже идёт работа.");
@@ -1997,7 +2118,9 @@ function routeWork() {
           if (stale()) throw Error("Обновите журнал и проверьте поручения.");
         }
         requested = true;
-        const result = await fetchJournal({action:"route", routes, reviewer, autopilot});
+        const result = await fetchJournal({
+          action: "route", routes, reviewer, reviewer_harness, autopilot, project_version: projectVersion,
+        });
         uncertain = true;
         // Another task can commit while the launcher is resolving the selected model.
         if (result.data.rev < data.rev) hydrate(await fetchJournal());
@@ -2025,7 +2148,7 @@ function discuss(t, index, plan) {
   if (!allowActions() || !t) return;
   const source = plan ? t.reports?.[index]?.steps.map(s => s.text).join("\n") : t.messages[index]?.[1];
   if (!source) return toast("Обновите карточку дела.");
-  const draft = workDraft(t.id, plan ? "plan" : "answer", index);
+  const draft = drafts.work(t.id, plan ? "plan" : "answer", index);
   const saved = draft.read();
   // The message index identifies an immutable answer. Verify the exact
   // source as well in case an imported journal replaced this entry.
@@ -2052,6 +2175,12 @@ function updateAgentControls() {
     const select = $('[data-select="harness"]');
     select.value = harness();
     select.disabled = blocked;
+    const second = $("#reviewer-harness");
+    if (second) {
+      second.hidden = !options.reviewer;
+      second.disabled = blocked || !options.reviewer;
+      second.value = options.reviewer_harness || "";
+    }
     for (const [id, key] of [["second-agent", "reviewer"], ["autopilot", "autopilot"]]) {
       const el = $("#" + id);
       if (el) {
@@ -2098,7 +2227,10 @@ function updateChat(id) {
   const t = task(id);
   if (!t) return;
   if (chosen === id && $("#chat-tail")) {
-    $("#work-state").innerHTML = workState(t);
+    const state = $("#work-state");
+    const panels = expandedPanels(state);
+    state.innerHTML = workState(t);
+    restorePanels(panels);
     $("#chat-title").innerHTML = chatTitle(t);
     $("#chat-tail").innerHTML = chatTail(t);
   }
@@ -2257,6 +2389,10 @@ function showProgress(job, approvalChanged, activityChanged) {
     if (approvalChanged || activityChanged) updateChat(job.id);
     return;
   }
+  if (job.thread && !job.bindingRequested && cur()?.project_id) {
+    job.bindingRequested = true;
+    void showWorkspace(cur());
+  }
   const follow = $("#dialogue").open && pane.scrollHeight - pane.scrollTop - pane.clientHeight < 60;
   const stream = $("#chat-tail .stream");
   if (job.partial && stream && !approvalChanged && !activityChanged) stream.textContent = job.partial;
@@ -2312,6 +2448,7 @@ function finishJob(job) {
   else if (chosen === job.id) fillModels();
   updateAgentControls();
   updateChat(job.id);
+  if (job.id === chosen && cur()?.project_id) void showWorkspace(cur(), job.result?.delta?.binding);
   if (!chatUpdates.size || agentJobs.size || busy) return;
   // A remaining gap came from a change other than the local chat responses.
   const before = data;
@@ -2505,7 +2642,7 @@ function handle(command, button) {
       const previous = mode;
       mode = op;
       busy = "switch";
-      request()
+      drafts.flush().then(() => request())
         .then(() => {
           pref("journal", mode);
           undoItem = null;
@@ -2541,8 +2678,14 @@ function handle(command, button) {
       );
       lookup("");
       return $("#find").focus();
+    case "add-project":
+      return projectDialog();
+    case "remove-project":
+      return projectDialog(n);
+    case "save-project":
+      return saveProject(n);
     case "route-work":
-      return routeWork();
+      return withProjects(routeWork);
     case "takeover":
       return takeOver(pendingChat(t));
     case "annotate":
@@ -2560,9 +2703,9 @@ function handle(command, button) {
       return apply({action:"complete_step", id:t.id, index:Number(lastReport(t)[0]), step:Number(n)});
     case "new":
       document.body.classList.remove("showmenu");
-      return editor();
+      return withProjects((projects, version) => editor(undefined, projects, version));
     case "edit":
-      return editor(t);
+      return withProjects((projects, version, bound) => editor(t, projects, version, bound));
     case "save":
       return saveEditor(t);
     case "create":
@@ -2892,10 +3035,14 @@ document.addEventListener("change", (e) => {
     if (harness(t) !== v) void saveChatSelection(t, defaultSelection(v));
     return;
   }
-  if (["second-agent", "autopilot"].includes(e.target.id) && t && !occupied(t)) {
-    const option = e.target.id === "autopilot" ? "autopilot" : "reviewer";
-    workPreferences.set(t.id, { ...preferencesFor(t), [option]: e.target.checked });
-    if (option === "autopilot" && e.target.checked)
+  if (["second-agent", "reviewer-harness", "autopilot"].includes(e.target.id) && t && !occupied(t)) {
+    const reviewer = $("#second-agent").checked;
+    const second = $("#reviewer-harness");
+    second.hidden = second.disabled = !reviewer;
+    workPreferences.set(t.id, {
+      reviewer, reviewer_harness: reviewer && second.value || null, autopilot: $("#autopilot").checked,
+    });
+    if (e.target.id === "autopilot" && e.target.checked)
       toast("Автопилот выберет рекомендацию через 10 секунд. Разрешения останутся за вами.");
     return;
   }
@@ -3000,12 +3147,14 @@ document.addEventListener("drop", (e) => {
 // AppKit asks before closing the window. Keep private text inside the page.
 window.dispatcherExitState = () => {
   if (busy) return "busy";
-  if (dirty || $("#modal[open][data-edited]") || hasUnsavedDrafts(draftStorage(), chatDrafts))
+  if (drafts?.unsaved()) void drafts.flush();
+  if (dirty || $("#modal[open][data-edited]") || unsavedDrafts())
     return "unsaved";
   return "ready";
 };
 window.addEventListener("beforeunload", (e) => {
-  if (dirty) {
+  if (drafts?.unsaved()) void drafts.flush();
+  if (dirty || unsavedDrafts()) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -3024,6 +3173,10 @@ async function refreshScheduled(checkAgent = false) {
       const response = await fetch("/api/agent", { headers: { "X-Dispatcher": "local" } });
       if (!response.ok) return;
       const state = await response.json();
+      const registry = $("#git-projects");
+      if (current() && registry?.dataset.version && state.project_version !== undefined &&
+          Number(registry.dataset.version) !== state.project_version)
+        void loadProjects(registry);
       const journalUnchanged = mode === "demo" || (state.rev === data.rev && state.version === agent?.settings.version);
       if (!current() || journalUnchanged && state.selection_version === chatSelection.version &&
         state.chat_activity_version === chatActivityVersion) return;
@@ -3041,7 +3194,10 @@ async function refreshScheduled(checkAgent = false) {
   } catch { /* Leave the last successful snapshot on screen. */ }
   finally { checking = false; }
 }
-document.addEventListener("visibilitychange", refreshScheduled);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) void drafts?.flush();
+  else refreshScheduled();
+});
 setInterval(elapsedTime, 1000);
 setInterval(refreshScheduled, 60000);
 setInterval(() => refreshScheduled(true), 4000);

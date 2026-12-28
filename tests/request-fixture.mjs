@@ -1,17 +1,25 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-export async function journal(t) {
+export async function journal(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "dispatcher-request-"));
   const read = (name) => readFile(join(dir, name), "utf8");
   const save = (name, body) => writeFile(join(dir, name), body);
-  const data = { owner: "actor", tasks: [{ id: "review", title: "Проверить сборку" }] };
+  const data = options.data || { owner: "actor", tasks: [{ id: "review", title: "Проверить сборку" }] };
   for (const mode of ["live", "demo"]) await save(mode + ".json", JSON.stringify(data));
+  for (const [name, body] of Object.entries(options.legacy || {})) await save(name + ".json", JSON.stringify(body));
+  const sqlite = (statement, ...params) => {
+    const db = new DatabaseSync(join(dir, "dispatcher.sqlite3"));
+    try { return db.prepare(statement).all(...params); }
+    finally { db.close(); }
+  };
+  const pending = () => sqlite("SELECT * FROM pending ORDER BY run").map(row => ({...row}));
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
   const port = socket.address().port;
@@ -30,7 +38,8 @@ export async function journal(t) {
     server = spawn(resolve("target/debug/dispatcher"), [], {
       env: {
         PATH: process.env.PATH, HOME: dir, DISPATCHER_DATA: dir, DISPATCHER_PORT: String(port),
-        DISPATCHER_CODEX: resolve("tests/app-server.mjs"),
+        DISPATCHER_CODEX: resolve(options.codex || "tests/app-server.mjs"),
+        ...options.env,
       },
       stdio: ["ignore", "pipe", "inherit"],
     });
@@ -58,5 +67,5 @@ export async function journal(t) {
     }
     return job;
   }
-  return { dir, port, read, save, data, stop, start, api, ask, poll };
+  return { dir, port, sqlite, pending, read, save, data, stop, start, api, ask, poll };
 }

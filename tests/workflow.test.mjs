@@ -91,3 +91,28 @@ test("Видны выбор запуска, отметки, оставшееся
   assert.match(etaText(125,true, 5000),/прошлым.*2 мин/);
   assert.equal(etaText(5,false,6000),"Оценка истекла");
 });
+
+test("Второй процесс не получает секреты из материалов поручения",async t=>{
+  const ctx=await journal(t,{data:{owner:"actor",tasks:[{id:"review",title:"Макет",details:{notes:"password"+"=test_marker"}}]}});
+  const {job}=await ctx.api("live",{action:"ask",id:"review",text:"Помоги",background:true,rev:0},202);
+  const done=await ctx.poll(job);
+  assert.equal(done.result.delta.report.plan_review_failed,true);
+  assert.equal(done.result.delta.report.review_failed,true);
+  assert.equal(await ctx.read("trace"),"app-server\n");
+});
+
+test("Остановка проверки сохраняет результат исполнителя и снимает только проверку",async t=>{
+  const ctx=await journal(t);
+  let {job}=await ctx.api("live",{action:"ask",id:"review",text:"Отмена рецензии",background:true,rev:0},202);
+  while(job.stage!=="finished" && !job.activity.includes("проверяет результат"))
+    job=await ctx.api(`live/chat/${job.run}/${job.stage}`);
+  assert.ok(job.activity.includes("проверяет результат"));
+  await ctx.api(`live/chat/${job.run}/stop`,{},204);
+  const done=await ctx.poll(job);
+  assert.equal(done.cancelled,false);
+  assert.equal(done.result.delta.report.review_failed,true);
+  assert.match(done.result.delta.report.review,/остановлена/);
+  await ctx.stop();await ctx.start();
+  assert.deepEqual((await ctx.api()).data.tasks[0].messages,[["Отмена рецензии","Ответ на Отмена рецензии"]]);
+  assert.deepEqual(ctx.pending(),[]);
+});

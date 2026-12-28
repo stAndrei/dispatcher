@@ -1,10 +1,12 @@
 pub mod approval;
+mod changes;
+pub mod preview;
 pub mod recovery;
 mod registry;
 pub mod routing;
 pub mod selection;
 pub mod workflow;
-use crate::{App, Data, Error, Result, commit, invalid, response, sources, upstream};
+use crate::{App, Data, Error, Result, commit_with, invalid, response, sources, upstream};
 use axum::{
     Json,
     extract::{Path, State},
@@ -23,6 +25,8 @@ const STOPPED: Error = (StatusCode::CONFLICT, "Запрос остановлен
 #[derive(Clone, Copy, PartialEq)]
 enum Turn {
     Active,
+    Reviewing,
+    SkipReview,
     Stopping,
     Saving,
 }
@@ -69,10 +73,12 @@ impl Job {
     // Only one side can win the race between Stop and the journal commit.
     fn claim(&self, next: Turn) -> bool {
         self.turn.send_if_modified(|turn| {
-            if *turn != Turn::Active {
-                return false;
-            }
-            *turn = next;
+            *turn = match (*turn, next) {
+                (Turn::Active, _) => next,
+                (Turn::Reviewing, Turn::Stopping) => Turn::SkipReview,
+                (Turn::Reviewing | Turn::SkipReview, Turn::Saving) => Turn::Saving,
+                _ => return false,
+            };
             true
         })
     }
@@ -177,7 +183,7 @@ pub async fn start(
         result: None,
         error: None,
     };
-    let progress = app.chats.register(job, &app.dir, &d)?;
+    let progress = app.chats.register(job, &app.db, &d)?;
     let accepted = Json(json!({"job": &*progress.borrow()}));
     tokio::spawn(async move {
         // Dropping the answer future also kills its in-flight CLI process.
@@ -201,7 +207,7 @@ pub async fn start(
             }
         });
         let run = progress.borrow().run;
-        app.chats.finish(run, &app.dir);
+        app.chats.finish(run, &app.db);
     });
     Ok(accepted)
 }
@@ -283,7 +289,7 @@ async fn answer(
     let duration = Duration::from_secs(if solve { 1800 } else { 150 });
     let (thread, answer) = timeout(
         duration,
-        sources::ask(original, &question, &app.dir, selection, progress),
+        sources::ask(original, &question, app, selection, progress),
     )
     .await
     .map_err(|_| upstream("Время ожидания ответа истекло"))?
@@ -331,11 +337,19 @@ async fn answer(
     {
         return Err(STOPPED);
     }
-    commit(app, &mode, &mut cur, updated)?;
+    commit_with(
+        app,
+        &mode,
+        &mut cur,
+        updated,
+        &[],
+        progress.map(|p| p.borrow().run),
+    )?;
     app.chats.committed(&mode, cur.rev, &id);
     if progress.is_some() {
         let t = cur.task(&id).map_err(invalid)?;
-        let delta = json!({"review_index":t.review_index,"thread":t.thread, "thread_harness":t.thread_harness,
+        let binding = crate::projects::binding(app, t).ok();
+        let delta = json!({"binding":binding,"review_index":t.review_index,"thread":t.thread, "thread_harness":t.thread_harness,
             "report":t.reports.get(&(t.messages.len()-1)), "message":t.messages.last()});
         return Ok(Json(json!({"rev":cur.rev, "delta":delta})));
     }

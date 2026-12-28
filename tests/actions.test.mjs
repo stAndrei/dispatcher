@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { adjacent, b, cardButtons, planButton, quickAgent, reviewPanel } from "../web/actions.js";
-import { draftsFor, hasUnsavedDrafts } from "../web/retro.js";
+import { draftsFor } from "../web/retro.js";
 import { shortcut, shortcutHelp } from "../web/shortcuts.js";
-import { workflowBar, etaText, planPanel, reviewNote, interruptions } from "../web/workflow.js";
+import { workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo } from "../web/workflow.js";
 
 const commands = html => Array.from(html.matchAll(/data-do="([^"]+)"/g), m => m[1]);
 
@@ -136,28 +136,180 @@ test("Сосед выбирается по порядку отфильтрова
   assert.equal(adjacent(["а"],"а"),undefined);
 });
 
-test("Черновики переживают перезапуск, временная консультация не пишется на диск", () => {
+function draftFixture() {
+  const disk = new Map(), posts = [], warnings = [];
+  const request = async (path, body) => {
+    assert.equal(path, "live/drafts");
+    if (!body) return { owner: "a", journal_key: "one", drafts: Object.fromEntries(disk) };
+    posts.push(body);
+    assert.equal(body.journal_key, "one");
+    assert.equal(body.owner, "a");
+    if (body.expected !== (disk.get(body.key) || "")) throw Error("conflict");
+    if (body.value) disk.set(body.key, body.value);
+    else disk.delete(body.key);
+  };
+  const load = (overrides = {}) => draftsFor({
+    journal: "one", mode: "live", owner: "a", tasks: [{id: "task"}], permanent: true,
+    request, warn: message => warnings.push(message), ...overrides,
+  });
+  return { load, request, disk, posts, warnings };
+}
+
+test("Черновики карточки, пакета и замечаний записываются раздельно и переживают перезапуск", async () => {
+  const { load, disk, posts } = draftFixture();
+  const store = await load();
+  store.chat.task = "тек";
+  store.chat.task = "текст";
+  store.work("route").write("Пакет");
+  const review = {source: "Ответ", notes: {1: "Сверить сроки"}};
+  store.work("task", "answer", "1").write(review);
+  assert.ok(store.unsaved());
+  assert.equal(posts.length, 0);
+  await store.flush();
+  assert.equal(posts.length, 3);
+  assert.ok(!store.unsaved());
+  const reopened = await load();
+  assert.equal(reopened.chat.task, "текст");
+  assert.equal(reopened.work("route").read(), "Пакет");
+  assert.deepEqual(reopened.work("task", "answer", "1").read(), review);
+  delete reopened.chat.task;
+  reopened.work("route").write("");
+  reopened.work("task", "answer", "1").write(null);
+  assert.ok(reopened.unsaved());
+  await reopened.flush();
+  assert.equal(disk.size, 0);
+});
+
+test("После превышения лимита в байтах сокращённый черновик снова сохраняется", async () => {
+  const { load, posts, warnings } = draftFixture();
+  const store = await load();
+  const batch = store.work("route");
+  batch.write("Я".repeat(32768));
+  await store.flush();
+  assert.ok(store.unsaved());
+  assert.equal(posts.length, 0);
+  assert.equal(warnings.length, 1);
+  batch.write("Готово");
+  await store.flush();
+  assert.ok(!store.unsaved());
+  assert.equal((await load()).work("route").read(), "Готово");
+});
+
+test("Временное чтение не обращается к базе и не получает черновики режима действий", async () => {
+  const { load, warnings } = draftFixture();
+  const temporary = await load({ permanent: false, request: () => assert.fail("draft API in read mode") });
+  temporary.chat.task = "временно";
+  await temporary.flush();
+  assert.ok(temporary.unsaved());
+  assert.equal((await load()).chat.task, undefined);
+  assert.deepEqual(warnings, []);
+  delete temporary.chat.task;
+  assert.ok(!temporary.unsaved());
+});
+
+test("Очередь сохраняет последнее изменение, даже если ответ потерян или пользователь уже отправил текст", async () => {
+  const { load, request, disk, posts, warnings } = draftFixture();
+  const pending = Promise.withResolvers();
+  const store = await load({ request: async (path, body) => {
+    if (!body) return request(path);
+    if (!posts.length) await pending.promise;
+    await request(path, body);
+    throw Error("lost response");
+  } });
+  store.chat.task = "ранний текст";
+  const first = store.flush();
+  await Promise.resolve();
+  store.chat.task = "затем изменён";
+  delete store.chat.task;
+  pending.resolve();
+  await first;
+  assert.deepEqual(posts.map(p => p.value), ["ранний текст", ""]);
+  assert.ok(!store.unsaved());
+  assert.equal(disk.size, 0);
+  assert.deepEqual(warnings, []);
+});
+
+test("При конфликте или сбое связи сохраняются обе версии и предупреждение перед выходом", async () => {
+  const { load, request, warnings, disk } = draftFixture();
+  const first = await load();
+  const second = await load();
+  first.chat.task = "другое окно";
+  await first.flush();
+  second.chat.task = "моё окно";
+  await second.flush();
+  await second.flush();
+  assert.ok(second.unsaved());
+  assert.equal(second.chat.task, "моё окно");
+  assert.equal((await load()).chat.task, "другое окно");
+  let offline = true;
+  const third = await load({ request: (path, body) => {
+    if (offline && body) throw Error("offline");
+    return request(path, body);
+  } });
+  third.work("route").write("первый");
+  await third.flush();
+  assert.ok(third.unsaved());
+  offline = false;
+  third.work("route").write("второй");
+  await third.flush();
+  assert.ok(!third.unsaved());
+  assert.equal((await load()).work("route").read(), "второй");
+  assert.ok(warnings.length);
+  assert.equal(disk.size, 2);
+});
+
+test("Старые черновики удаляются из браузера только после подтверждения и не затирают новые", async t => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  const disk = new Map();
-  globalThis.localStorage = { getItem: k => disk.get(k), setItem:(k,v) => disk.set(k,v), removeItem:k => disk.delete(k) };
-  try {
-    const load = scope => draftsFor(scope,[{id:"one"}]);
-    load("live:a").one = "draft";
-    const temporary = load("");
-    temporary.one = "temporary";
-    assert.ok(hasUnsavedDrafts("", temporary));
-    assert.ok(!hasUnsavedDrafts("live:a", load("live:a")));
-    const failed = load("live:a");
-    localStorage.setItem = () => { throw Error("storage unavailable"); };
-    failed.two = "Текст в другой карточке";
-    assert.ok(hasUnsavedDrafts("live:a", failed));
-    assert.equal(load("live:a").one, "draft");
-    assert.equal(load("live:b").one, undefined);
-    assert.equal(load("").one, undefined);
-    delete load("live:a").one;
-    assert.equal(disk.size, 0);
-  } finally {
+  const scope = JSON.stringify(["one", "live", "a"]);
+  const oldChat = "dispatcher-local-draft-v1:" + JSON.stringify([scope, "task"]);
+  const oldBatch = "dispatcher-local-work:" + JSON.stringify(["one", "live", scope, "route"]);
+  const local = new Map([[oldChat, "старый"], [oldBatch, JSON.stringify("пакет")]]);
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: k => local.get(k), removeItem: k => local.delete(k),
+  }});
+  t.after(() => {
     if (previous) Object.defineProperty(globalThis, "localStorage", previous);
     else delete globalThis.localStorage;
-  }
+  });
+  const { load } = draftFixture();
+  const store = await load();
+  assert.equal(store.chat.task, "старый");
+  assert.equal(store.work("route").read(), "пакет");
+  assert.equal(local.size, 2);
+  await store.flush();
+  assert.equal(local.size, 0);
+  store.chat.task = "новый";
+  await store.flush();
+  local.set(oldChat, "устаревший");
+  const reopened = await load();
+  assert.equal(reopened.chat.task, "новый");
+  assert.equal(reopened.work("route").read(), "пакет");
+  assert.ok(!reopened.unsaved());
+});
+
+test("Запуск второго агента и обе проверки видны в карточке, текст экранируется", () => {
+  const report = {
+    harness: "codex", reviewer: true, reviewer_harness: "o3_claude",
+    plan_draft: "<script> собрать отчёт", plan_review: "<img> уточнить срок", plan_review_failed: false,
+    review: "<script> нет отчёта", review_failed: true, steps: [], automatic: [],
+  };
+  const bar = workflowBar(report, report, false, true);
+  assert.match(bar, /id="reviewer-harness"[\s\S]*value="o3_claude" selected/);
+  assert.match(workflowBar(report, { reviewer: false }, false, true), /id="reviewer-harness"[^>]*hidden disabled/);
+  const note = reviewNote(report, 1);
+  assert.match(note, /Codex · предложение по плану/);
+  assert.match(note, /собрать отчёт/);
+  assert.match(note, /O3 · Claude · проверка плана/);
+  assert.match(note, /O3 · Claude · ошибка/);
+  const active = planPanel({}, { workflow: report }, false);
+  assert.match(active, /уточнить срок/);
+  assert.doesNotMatch(note + active, /<img>|<script>/);
+});
+
+test("Ветка и путь рабочей копии видны как текст после первого запуска", () => {
+  const view = workspaceInfo({ path: "copy/<img>", branch: "feature/<script>" });
+  assert.doesNotMatch(view, /<script>|<img>/);
+  assert.match(view, /feature\/&lt;script&gt;/);
+  assert.match(view, /copy\/&lt;img&gt;/);
+  assert.match(workspaceInfo(null), /при запуске/);
 });

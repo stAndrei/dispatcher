@@ -7,7 +7,7 @@ pub fn today() -> NaiveDate {
         .date_naive()
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Details {
     pub kind: String,
@@ -30,9 +30,10 @@ pub struct Details {
     pub links: Vec<(String, String)>,
     pub fields: std::collections::BTreeMap<String, String>,
 }
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Task {
+    pub project_id: String,
     pub code: String,
     pub details: Details,
     pub events: Vec<String>,
