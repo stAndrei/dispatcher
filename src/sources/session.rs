@@ -29,7 +29,11 @@ fn error(value: &Value) -> &'static str {
 }
 
 impl Session {
-    pub(super) async fn connect(mut cmd: Command) -> Result<Self> {
+    pub(super) async fn connect(cmd: Command) -> Result<Self> {
+        Self::connect_with(cmd, false).await
+    }
+
+    async fn connect_with(mut cmd: Command, mcp: bool) -> Result<Self> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -47,7 +51,7 @@ impl Session {
         };
         session.request("initialize", json!({
             "clientInfo": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {"explicitGatewayOauth": true, "requiredHumanApproval": true, "experimentalApi":false}
+            "capabilities": {"explicitGatewayOauth": true, "requiredHumanApproval": true, "experimentalApi":mcp}
         })).await?;
         session.send(json!({"method":"initialized"})).await?;
         Ok(session)
@@ -355,4 +359,86 @@ fn finish(turn: &Value, answer: String) -> Result<String> {
         return Err(CODEX);
     }
     Ok(answer)
+}
+
+// A read-only MCP operation. No model turn, prompt or user-supplied tool
+// name is allowed here. A fresh, ephemeral thread owns the OAuth connection.
+pub(super) async fn tracker_list(
+    profile: &super::Tracker,
+    jql: &str,
+    offset: usize,
+) -> Result<Value> {
+    const UNAVAILABLE: &str =
+        "Не удалось подключиться к трекеру. Проверьте плагин и вход в MCP в профиле O3 Codex.";
+    let mut cmd = crate::platform::o3_agent("codex", None);
+    cmd.current_dir(std::env::temp_dir()).args([
+        "app-server",
+        "--stdio",
+        "-c",
+        "notify=[]",
+        "-c",
+        "features.plugins=true",
+    ]);
+    let mut s = Session::connect_with(cmd, true)
+        .await
+        .map_err(|_| "Не удалось открыть O3 Codex для чтения трекера.")?;
+    let response = s.request("thread/start",json!({
+        "ephemeral":true,"approvalPolicy":"on-request","approvalsReviewer":"user",
+        "sandbox":"workspace-write","config":{"sandbox_workspace_write":{"network_access":false}}
+    })).await.map_err(|_|"Профиль O3 не подтвердил временную сессию.")?;
+    let thread = field(&response["thread"], "id");
+    if thread.is_empty()
+        || response["approvalPolicy"] != "on-request"
+        || response["approvalsReviewer"] != "user"
+        || response["sandbox"]["type"] != "workspaceWrite"
+        || response["sandbox"]["networkAccess"] != false
+    {
+        return Err(CODEX_CONFIG);
+    }
+    let mut startup = tokio::time::interval(Duration::from_millis(450));
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        startup.tick().await;
+        let catalog = s
+            .request(
+                "mcpServerStatus/list",
+                json!({"threadId":thread,"serverName":profile.server}),
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let server = catalog["data"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|v| v["name"] == profile.server))
+            .ok_or(UNAVAILABLE)?;
+        match field(server, "runtimeStatus") {
+            "connected" => {}
+            "starting" | "notStarted" if Instant::now() < deadline => continue,
+            _ => return Err(UNAVAILABLE),
+        }
+        let properties = &server["tools"][&profile.tool]["inputSchema"]["properties"];
+        if properties["jql"]["type"] != "string"
+            || !["fields", "start_at", "limit"]
+                .iter()
+                .all(|&k| properties[k].is_object())
+        {
+            return Err("Поиск по JQL недоступен. Проверьте инструмент в профиле трекера.");
+        }
+        break;
+    }
+    let result = s
+        .request(
+            "mcpServer/tool/call",
+            json!({
+                "threadId":thread,"server":profile.server,"tool":profile.tool,
+                "arguments":{"fields":"summary,status","jql":jql,"start_at":offset,"limit":50}
+            }),
+        )
+        .await
+        .map_err(|_| "MCP не подтвердил результат поиска. Проверьте подключение трекера.")?;
+    drop(s.input);
+    let _ = tokio::time::timeout(Duration::from_secs(3), s._child.wait()).await;
+    if result["isError"] == true {
+        return Err("Трекер не вернул задачи. Проверьте права и вход через MCP.");
+    }
+    Ok(result)
 }

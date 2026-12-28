@@ -81,8 +81,9 @@ pub async fn configure(
 pub async fn state(State(app): State<App>) -> Result<Json<Value>> {
     let rev = app.live.lock().await.rev;
     let project_version = crate::projects::version(&app)?;
+    let team_version = crate::team::version(&app.db)?;
     let queue_version = crate::queue::version(&app.db)?;
     Ok(Json(
-        json!({"rev":rev,"queue_version":queue_version,"project_version":project_version,"version":app.agent.settings().version,"selection_version":app.chat_selection.lock().unwrap().version,"chat_activity_version":app.chats.activity_version()}),
+        json!({"rev":rev,"team_version":team_version,"queue_version":queue_version,"project_version":project_version,"version":app.agent.settings().version,"selection_version":app.chat_selection.lock().unwrap().version,"chat_activity_version":app.chats.activity_version()}),
     ))
 }

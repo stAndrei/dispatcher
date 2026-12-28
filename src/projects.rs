@@ -391,15 +391,17 @@ async fn checkout(root: &Path) -> Check<Checkout> {
     })
 }
 
-fn workspaces(dir: &Path) -> Check<PathBuf> {
+fn workspaces(dir: &Path, create: bool) -> Check<PathBuf> {
     let folder = dir.canonicalize().map_err(|_| WORKTREE)?.join("workspaces");
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .recursive(true)
-        .create(&folder)
-        .map_err(|_| WORKTREE)?;
+    if create {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .recursive(true)
+            .create(&folder)
+            .map_err(|_| WORKTREE)?;
+    }
     if folder.canonicalize().map_err(|_| WORKTREE)? != folder {
         return Err(MISMATCH);
     }
@@ -416,7 +418,12 @@ struct CopyInfo {
 
 // Remember the intended checkout before invoking Git. A crash cannot
 // cause the next attempt to silently fork a second branch for this task.
-fn reserve(app: &App, task: &Task, parent: &Path, head: String) -> Check<CopyInfo> {
+fn reservation(
+    app: &App,
+    task: &Task,
+    parent: &Path,
+    create_from: Option<String>,
+) -> Check<CopyInfo> {
     let parent = parent.to_str().ok_or(WORKTREE)?;
     app.db
         .with(|db| {
@@ -439,6 +446,7 @@ fn reserve(app: &App, task: &Task, parent: &Path, head: String) -> Check<CopyInf
             if let Some(info) = existing {
                 return Ok(info);
             }
+            let head = create_from.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let suffix: String =
                 db.query_row("SELECT lower(hex(randomblob(12)))", [], |row| row.get(0))?;
             let path = format!("{parent}/dispatcher-{suffix}");
@@ -460,6 +468,18 @@ fn reserve(app: &App, task: &Task, parent: &Path, head: String) -> Check<CopyInf
 }
 
 pub async fn workspace(app: &App, task: &Task) -> Check<PathBuf> {
+    resolve_workspace(app, task, true)
+        .await
+        .map(|(path, _)| path)
+}
+
+// A read-only inspection never creates a directory, records a reservation,
+// repairs a partial checkout, or switches branches. Include HEAD for versioning.
+pub(crate) async fn existing_workspace(app: &App, task: &Task) -> Check<(PathBuf, String)> {
+    resolve_workspace(app, task, false).await
+}
+
+async fn resolve_workspace(app: &App, task: &Task, create: bool) -> Check<(PathBuf, String)> {
     let (root, common) = app
         .db
         .with(|db| {
@@ -479,16 +499,17 @@ pub async fn workspace(app: &App, task: &Task) -> Check<PathBuf> {
     if repo.common != common {
         return Err(CHANGED);
     }
-    let parent = workspaces(&app.dir)?;
+    let parent = workspaces(&app.dir, create)?;
     let CopyInfo {
         name,
         path,
         branch,
         base,
         binding,
-    } = reserve(app, task, &parent, repo.head)?;
+    } = reservation(app, task, &parent, create.then_some(repo.head))?;
     let dir = Path::new(&path);
-    if name != task.project_id
+    if (!create && binding.is_none())
+        || name != task.project_id
         || dir.parent() != Some(parent.as_path())
         || !is_oid(&base)
         || branch.strip_prefix("codex/").is_none_or(|n| {
@@ -549,5 +570,5 @@ pub async fn workspace(app: &App, task: &Task) -> Check<PathBuf> {
             })
             .map_err(|_| STORE)?;
     }
-    Ok(dir.to_owned())
+    Ok((dir.to_owned(), current.head))
 }

@@ -10,6 +10,7 @@
 data/
 private/
 settings/
+tracker.json
 logs/
 *.log
 *.jsonl

@@ -87,6 +87,8 @@ enum Change {
         at: i64,
         #[serde(default)]
         after_run: i64,
+        #[serde(default)]
+        wait_resource: bool,
         question: Option<u64>,
         agent_version: u64,
         selection_version: u64,
@@ -295,6 +297,7 @@ pub async fn change(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
         text,
         at,
         after_run,
+        wait_resource,
         question,
         agent_version,
         selection_version,
@@ -346,7 +349,17 @@ pub async fn change(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
     {
         return Err(conflict(STALE));
     }
-    if after_run == 0 || at != 0 {
+    if wait_resource {
+        if after_run != 0
+            || at != 0
+            || id.is_empty()
+            || !crate::team::blocked(&app, &cur.owner, &id)?
+        {
+            return Err(conflict(
+                "Проверьте занятость ресурса перед постановкой в очередь.",
+            ));
+        }
+    } else if after_run == 0 || at != 0 {
         check_at(at)?
     }
     if text.trim().is_empty()
@@ -555,7 +568,7 @@ async fn tick(app: &App, limit: usize) -> Result<()> {
             hold(CHANGED)?;
             continue;
         }
-        if app.chats.busy("live", task) {
+        if app.chats.busy("live", task) || crate::team::blocked(app, &data.owner, &task.id)? {
             continue;
         }
         if app.chats.live_count() >= limit {

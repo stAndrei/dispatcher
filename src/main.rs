@@ -9,6 +9,8 @@ mod projects;
 mod queue;
 mod sources;
 mod storage;
+mod team;
+mod tracker;
 use axum::{
     Json, Router,
     body::Body,
@@ -126,6 +128,10 @@ async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<V
     };
     chat::events::read(&app, &mode, &data, &mut result.0)?;
     queue::read(&app, &mode, &data, &mut result.0)?;
+    if mode == "live" && !app.agent.read_only() {
+        result.0["team"] = team::view(&app, &data.owner)?;
+        result.0["tracker_label"] = json!(sources::tracker_label());
+    }
     Ok(result)
 }
 #[derive(Deserialize)]
@@ -134,6 +140,7 @@ struct Change {
     provider: Option<agent::Provider>,
     selection_version: Option<u64>,
     project_version: Option<u64>,
+    changes_version: Option<String>,
     rev: u64,
     #[serde(flatten)]
     action: Action,
@@ -258,6 +265,16 @@ async fn change(
 }
 
 async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>> {
+    if let Some(version) = req.changes_version.as_deref() {
+        match &req.action {
+            Action::Ask {
+                background: true,
+                id,
+                ..
+            } if mode == "live" => chat::changes::check(&app, id, version).await?,
+            _ => return Err(invalid("Выберите рабочее поручение для замечаний.")),
+        }
+    }
     let store = app.data(&mode)?;
     let chat_id = match &req.action {
         Action::Ask { id, .. } | Action::Options { id } | Action::Verify { id } => Some(id),
@@ -494,6 +511,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                 if app.chats.busy(&mode, t)
                     || !t.thread.is_empty()
                     || !t.reports.is_empty()
+                    || team::linked(&app, &cur.owner, &t.id)?
                     || projects::has_workspace(&app, t)?
                     || app
                         .chats
@@ -599,6 +617,9 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             if text.trim().is_empty() || text.chars().count() > 3000 {
                 return Err(invalid("Введите вопрос длиной до 3000 символов"));
             }
+            if mode == "live" && !app.agent.read_only() {
+                team::available(&app, &d.owner, &id)?;
+            }
             let guard = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
             let selection = app
                 .chat_selection
@@ -656,8 +677,15 @@ fn commit_with(
         }
     }
     d.rev += 1;
-    let completion =
-        finished.map(|run| (run, app.chats.get(run).map(|p| p.borrow().last_question)));
+    let completion = finished.map(|run| {
+        let progress = app.chats.get(run);
+        let job = progress.as_ref().map(|p| p.borrow());
+        storage::Completion {
+            run,
+            question: job.as_ref().map(|j| j.last_question),
+            team: job.map(|j| j.team.clone()).unwrap_or_default(),
+        }
+    });
     app.db
         .save(mode, cur, &d, requests, completion)
         .map_err(|err| {
@@ -728,6 +756,12 @@ async fn serve() -> io::Result<()> {
         .route("/",asset!("index.html","text/html"))
         .route("/style.css",asset!("style.css","text/css"))
         .route("/app.js",asset!("app.js","text/javascript"))
+        .route("/team.js",asset!("team.js","text/javascript"))
+        .route("/team.css",asset!("team.css","text/css"))
+        .route("/tracker.js",asset!("tracker.js","text/javascript"))
+        .route("/tracker.css",asset!("tracker.css","text/css"))
+        .route("/diffview.js",asset!("diffview.js","text/javascript"))
+        .route("/diffview.css",asset!("diffview.css","text/css"))
         .route("/hub.js",asset!("hub.js","text/javascript"))
         .route("/recall.js",asset!("recall.js","text/javascript"))
         .route("/actions.js",asset!("actions.js","text/javascript"))
@@ -743,7 +777,11 @@ async fn serve() -> io::Result<()> {
         .route("/api/chat-selection",get(chat::selection::read).post(chat::selection::update))
         .route("/api/{mode}/drafts",get(drafts::list).post(drafts::save))
         .route("/api/projects",get(projects::list).post(projects::save))
+        .route("/api/team",post(team::change))
         .route("/api/queue",post(queue::change))
+        .route("/api/changes/{id}",get(chat::changes::read))
+        .route("/api/tracker/list",post(tracker::list))
+        .route("/api/tracker/import",post(tracker::import))
         .route("/api/route-preview",post(chat::preview::preview))
         .route("/api/agent",get(agent::state).post(agent::configure))
         .route("/api/{mode}/chat/{run}/{stage}", get(chat::progress))

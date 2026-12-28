@@ -1,0 +1,67 @@
+.tracker-search {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+.tracker-search label, #tracker-link {
+  display: grid;
+  gap: 6px;
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: .9rem;
+  font-weight: 550;
+}
+#tracker-link {
+  margin: 14px 0 0;
+}
+#tracker-link[hidden], #tracker-list:empty, #tracker-message:empty {
+  display: none;
+}
+#tracker-link small, .tracker-row small {
+  font-weight: 400;
+  color: var(--soft);
+}
+#tracker-list {
+  max-height: min(35vh, 350px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overscroll-behavior: contain;
+}
+#tracker-list .tracker-row {
+  gap: 10px;
+  padding: 10px 12px;
+  align-items: flex-start;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.tracker-row + .tracker-row {
+  border-top: 1px solid var(--line);
+}
+.tracker-row small {
+  display: block;
+}
+.tracker-row b {
+  color: var(--key);
+}
+.tracker-row:has(:checked) {
+  background: var(--tint);
+}
+#tracker-list .tracker-row:has(:disabled) {
+  color: var(--dim);
+  background: var(--faint);
+  cursor: default;
+}
+.tracker-host {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--soft);
+}
+#tracker-more {
+  margin-top: 6px;
+}
+#tracker-more[hidden] {
+  display: none;
+}

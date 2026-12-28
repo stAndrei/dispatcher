@@ -29,6 +29,12 @@ const SCHEMA: &str = concat!(
        owner TEXT NOT NULL, rev INTEGER NOT NULL, request TEXT NOT NULL);"
 );
 
+pub struct Completion {
+    pub run: i64,
+    pub question: Option<u64>,
+    pub team: crate::team::Context,
+}
+
 pub struct Store(Mutex<Connection>);
 
 fn sql(err: rusqlite::Error) -> io::Error {
@@ -133,7 +139,12 @@ impl Store {
                 upgrade(&tx)?;
                 tx.commit().map_err(sql)?;
             }
-            2 => (),
+            2 => {
+                let tx = db.transaction().map_err(sql)?;
+                upgrade_team(&tx)?;
+                tx.commit().map_err(sql)?;
+            }
+            3 => (),
             _ => {
                 return Err(io::Error::other(
                     "Версия базы не поддерживается. Обновите Dispatcher.",
@@ -236,7 +247,7 @@ impl Store {
         old: &Data,
         data: &Data,
         requests: &[Request],
-        finished: Option<(i64, Option<u64>)>,
+        finished: Option<Completion>,
     ) -> io::Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
@@ -254,9 +265,15 @@ impl Store {
         for request in requests {
             insert_pending(&tx, mode, &data.owner, data.rev, request)?;
         }
-        if let Some((run, question)) = finished {
+        if let Some(Completion {
+            run,
+            question,
+            team,
+        }) = finished
+        {
             if mode == "live" {
                 crate::queue::answered(&tx, data, run, question).map_err(sql)?;
+                team.commit(&tx, data).map_err(sql)?;
             }
             crate::chat::events::answered(&tx, mode, &data.owner, run, data).map_err(sql)?;
             tx.execute("DELETE FROM pending WHERE run=?", [run])
@@ -294,7 +311,12 @@ impl Store {
 fn upgrade(tx: &Transaction<'_>) -> io::Result<()> {
     tx.execute_batch(crate::chat::events::SCHEMA).map_err(sql)?;
     tx.execute_batch(crate::queue::SCHEMA).map_err(sql)?;
-    tx.pragma_update(None, "user_version", 2).map_err(sql)
+    upgrade_team(tx)
+}
+
+fn upgrade_team(tx: &Transaction<'_>) -> io::Result<()> {
+    tx.execute_batch(crate::team::SCHEMA).map_err(sql)?;
+    tx.pragma_update(None, "user_version", 3).map_err(sql)
 }
 
 pub(crate) fn insert_pending(

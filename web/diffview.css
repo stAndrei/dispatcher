@@ -1,0 +1,74 @@
+#modal:has(#diff-view) { width: min(960px, 94vw) }
+#diff-view { overflow-wrap: anywhere }
+#diff-view .diff-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: .9rem;
+  font-weight: 600;
+}
+#diff-hint { color: var(--soft); font-size: .9rem; margin: 6px 0 14px }
+#diff-status { flex: 1 1 9rem; color: var(--gold) }
+#diff-view details {
+  margin-top: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}
+#diff-view summary {
+  padding: 10px 12px;
+  font-size: .9rem;
+  font-weight: 600;
+  background: var(--faint);
+  border-radius: inherit;
+}
+#diff-view details[open] > summary { border-radius: 10px 10px 0 0 }
+#diff-view .diff-file summary { white-space: pre-wrap }
+#diff-view .diff-count { margin-left: 10px; white-space: nowrap; color: var(--key) }
+#diff-view .diff-count b + b { margin-left: 4px; color: var(--red) }
+#diff-view :is(.diff-line, .diff-hunk, .diff-meta, pre) {
+  font: .83rem/1.55 ui-monospace, Menlo, monospace;
+  text-align: left;
+  direction: ltr;
+  tab-size: 4;
+}
+#diff-view .diff-hunk { background: var(--sky); color: var(--blue); padding: 5px 10px }
+#diff-view .diff-meta { color: var(--dim); padding: 3px 10px }
+#diff-view .diff-line {
+  display: grid;
+  grid-template-columns: repeat(2, 4.5em) minmax(0, 1fr);
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 8px 2px 0;
+}
+#diff-view .diff-line span {
+  color: var(--soft);
+  text-align: right;
+  padding-right: .8em;
+  user-select: none;
+}
+#diff-view .diff-line code { white-space: pre-wrap; font: inherit; unicode-bidi: isolate }
+#diff-view .diff-line.added { background: var(--tint); color: var(--key) }
+#diff-view .diff-line.deleted { background: var(--pink); color: var(--red) }
+#diff-view button.diff-line:is(:hover, [aria-expanded="true"]) {
+  box-shadow: inset 4px 0 var(--blue);
+  background-image: linear-gradient(#568bda19, #568bda19);
+}
+#diff-view .diff-note { margin: 6px 2% 10px; width: 96% }
+#diff-view .diff-old {
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--peach);
+}
+#diff-view .diff-old p { white-space: pre-wrap; margin-block: 6px }
+#diff-view .diff-old .btn { white-space: normal; margin: 4px 8px 0 0 }
+#diff-preview pre { white-space: pre-wrap; padding: 10px 12px; margin: 0 }
+@media (max-width: 600px) {
+  #modal:has(#diff-view) :is(.modalbody, .modalfoot) { padding-inline: 10px }
+  #diff-view .diff-line { grid-template-columns: repeat(2, 3.6em) minmax(0, 1fr); min-height: 36px }
+  #diff-view .diff-line span { padding-right: .4em }
+  #diff-status { flex-basis: 100% }
+  #diff-status:empty { display: none }
+}

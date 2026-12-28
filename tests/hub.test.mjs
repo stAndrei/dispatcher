@@ -144,3 +144,14 @@ test("Контрольная точка не открывает устаревш
   assert.match(review,/&lt;script&gt;/);
   assert.doesNotMatch(review,/<script>/);
 });
+
+test("Поручения показывают владельца ресурса и фильтруют новые записки без вывода текста", () => {
+  const team = {messages:[{to:"t5",text:"Личная записка",read:false},{to:"t2",read:true}],
+    resources:[{id:"t5",name:"стенд",blocked_by:"t4"}]};
+  const html = hubList(cases,"unread",{key,team,events:new Map(),jobs:new Map(),pending:new Set(),
+    queued:new Map([["t5",{at:0,after_run:0,state:"waiting"}]])});
+  assert.match(html,/стенд · занят делом № 4/);
+  assert.match(html,/Новые записки · 1/);
+  assert.match(html,/Ожидает запуска/);
+  assert.doesNotMatch(html,/Личная записка|#hub\/t2|После текущего ответа/);
+});

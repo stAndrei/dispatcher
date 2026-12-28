@@ -143,6 +143,16 @@ impl Registry {
             .filter(|(mode, _)| mode == "live")
             .count()
     }
+    pub fn reserved_ids(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .busy
+            .keys()
+            .filter(|(mode, _)| mode == "live")
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
     pub fn busy(&self, mode: &str, task: &Task) -> bool {
         self.state.lock().unwrap().busy(mode, task)
     }

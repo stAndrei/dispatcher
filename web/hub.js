@@ -3,7 +3,7 @@ import { hasSteps, etaText, harnessName, workflowBar } from "./workflow.js";
 
 const filters = {
   open: "Открытые", reply: "Ждут меня", running: "В работе",
-  queued: "В очереди", paused: "Прервано", unread: "Новые ответы", closed: "Итоги",
+  queued: "В очереди", paused: "Прервано", unread: "Непрочитанные", closed: "Итоги",
 };
 
 export function generalComposer(selection, text, actions) {
@@ -32,12 +32,12 @@ const moment = (at, date = false) => new Date(at * 1000).toLocaleString("ru-RU",
   hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow", ...(date ? { day: "numeric", month: "short" } : {}),
 });
 const queuedLabel = item => item.state === "held" ? "Нужна проверка" :
-  item.at ? "Запуск " + moment(item.at, true) + " МСК" : "После текущего ответа";
+  item.at ? "Запуск " + moment(item.at, true) + " МСК" : item.after_run === 0 ? "Ожидает запуска" : "После текущего ответа";
 
 const projectName = t => t.project_id || t.project || "Без проекта";
 const caseQuestion = t => t.details?.fields?.caseQuestion?.trim();
 
-function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread }) {
+function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread, resources, notes }) {
   const job = jobs.get(t.id);
   const schedule = queued.get(t.id);
   const needsReply = state === "reply";
@@ -55,11 +55,13 @@ function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread
     state === "closed" ? "Готово" : hasSteps(t) ? "Остались шаги" :
     events.get(t.id)?.kind === "answered" ? events.get(t.id).label : t.step || "Открыто";
   const detail = [
+    resources.get(t.id),
     needsReply && projectName(t), job && harnessName(job.chat_selection), (job || needsReply) && schedule && queuedLabel(schedule),
     work?.autopilot && "Автопилот", count, work?.eta && etaText(work.eta,work.historical),
   ].filter(Boolean).join(" · ");
   return `<a href="#hub/${esc(t.id)}" class="hub-task tasklink ${state}${chosen === t.id ? " sel" : ""}"${chosen === t.id ? ' aria-current="page"' : ""}>
     <div class="hub-task-title"><span class="code">${esc(key(t))}</span><b>${esc(t.title)}</b></div>
+    ${notes.has(t.id) ? `<small class="hub-unread">Новые записки · ${notes.get(t.id)}</small>` : ""}
     ${unread?.(t) ? '<small class="hub-unread">Новый ответ</small>' : ""}
     <span class="hub-stage">${I(needsReply ? "MessageSquare" : job ? "Activity" : state === "paused" ? "ClockAlert" :
       state === "queued" ? "AlarmClock" : state === "closed" ? "CircleCheck" : "Circle")}
@@ -72,6 +74,13 @@ function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread
 // Keep all questions in front, even when the active agents belong to different projects.
 export function hubList(tasks, filter, context) {
   const { jobs, queued, pending, events, today, unread } = context;
+  const notes = new Map(), resources = new Map(), byID = new Map(tasks.map(t => [t.id, t]));
+  for (const m of context.team?.messages || []) if (!m.read) notes.set(m.to, (notes.get(m.to) || 0) + 1);
+  for (const r of context.team?.resources || []) {
+    const holder = byID.get(r.blocked_by);
+    resources.set(r.id, holder ? r.name + " · занят делом " + context.key(holder) : "Ресурс · " + r.name);
+  }
+  const annotated = {...context, notes, resources};
   const all = [], counts = Object.fromEntries(Object.keys(filters).map(k => [k, 0]));
   for (const t of tasks) {
     const job = jobs.get(t.id);
@@ -86,9 +95,9 @@ export function hubList(tasks, filter, context) {
       : paused ? "paused" : item ? "queued" : closed ? "closed" : "open";
     if (state !== "closed") counts.open++;
     if (state !== "open") counts[state]++;
-    if (unread?.(t)) counts.unread++;
+    if (unread?.(t) || notes.has(t.id)) counts.unread++;
     if (item && state !== "queued" && item.state !== "held") counts.queued++;
-    if (state === filter || (filter === "unread" && unread?.(t)) || (filter === "open" && state !== "closed") ||
+    if (state === filter || (filter === "unread" && (unread?.(t) || notes.has(t.id))) || (filter === "open" && state !== "closed") ||
         (filter === "queued" && item?.state === "waiting")) all.push({ t, state });
   }
   const rank = { reply: 0, paused: 1, running: 2, queued: 3, open: 4, closed: 5 };
@@ -98,7 +107,7 @@ export function hubList(tasks, filter, context) {
   for (const {t, state} of all) {
     const project = state === "reply" ? null : projectName(t);
     if (!groups.has(project)) groups.set(project, []);
-    groups.get(project).push(taskLine(t, state, context));
+    groups.get(project).push(taskLine(t, state, annotated));
   }
   const buttons = Object.entries(filters).map(([k, name]) => `<button type="button" data-do="hub-filter:${k}"
     aria-pressed="${filter === k}" class="hub-filter ${k}">${name} <span>${counts[k]}</span></button>`).join("");

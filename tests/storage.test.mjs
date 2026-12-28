@@ -29,7 +29,7 @@ test("Первый запуск переносит все пять JSON, вто�
   assert.equal(initial.chat_selection.harness,"o3_codex");
   assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
   assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
-  assert.equal(sqlite("PRAGMA user_version")[0].user_version,2);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,3);
   if (process.platform!=="win32") assert.equal((await stat(join(dir,"dispatcher.sqlite3"))).mode & 0o777,0o600);
   await api("agent",{...initial.agent.settings,browser:"chrome"});
   await api("chat-selection",{...initial.chat_selection,harness:"codex"});
@@ -101,7 +101,7 @@ test("Обновление SQLite с версии 1 откатывается ц�
   await stop();
   // Keep a v1 database and inject a name conflict halfway through the upgrade.
   sqlite("DROP TRIGGER queue_superseded");
-  for (const table of ["run_checkpoints","task_events","outbox","queue_revision"]) sqlite("DROP TABLE "+table);
+  for (const table of ["run_checkpoints","task_events","outbox","queue_revision","team_revision","team_links","team_messages","team_resources"]) sqlite("DROP TABLE "+table);
   sqlite("PRAGMA user_version=1");
   sqlite("CREATE TABLE outbox(dummy TEXT)");
   const before=sqlite("SELECT name FROM sqlite_master ORDER BY name");
@@ -117,8 +117,35 @@ test("Обновление SQLite с версии 1 откатывается ц�
   assert.deepEqual(restored.interrupted,[request]);
   assert.deepEqual(restored.queue,[]);
   assert.deepEqual((await api("live/drafts")).drafts,{"task:review":"Пример"});
-  assert.equal(sqlite("PRAGMA user_version")[0].user_version,2);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,3);
   assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
   assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
   assert.equal(await read("live.json"),JSON.stringify(data));
+});
+
+test("Миграция со схемы 2 сохраняет очередь, откатывает частичную схему и не меняет историю", async t => {
+  const {api,dir,sqlite,stop,start}=await journal(t);
+  const initial=await api();
+  const future=Math.floor(Date.now()/1000)+7200;
+  await api("queue",{action:"add",id:"review",key:"migration-sample",text:"Проверить позднее",at:future,
+    journal_key:initial.journal_key,agent_version:initial.agent.settings.version,
+    selection_version:initial.chat_selection.version,rev:initial.data.rev});
+  const snapshot=await api();
+  await stop();
+  for(const table of ["team_revision","team_links","team_messages","team_resources"]) sqlite("DROP TABLE "+table);
+  sqlite("PRAGMA user_version=2");
+  sqlite("CREATE TABLE team_resources(dummy TEXT)");
+  const before=sqlite("SELECT name FROM sqlite_master ORDER BY name");
+  const failed=spawnSync(resolve("target/debug/dispatcher"),[],{timeout:4000,
+    env:{HOME:dir,PATH:process.env.PATH,DISPATCHER_DATA:dir,DISPATCHER_PORT:"0"}});
+  assert.equal(failed.status,1);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,2);
+  assert.deepEqual(sqlite("SELECT name FROM sqlite_master ORDER BY name"),before);
+  sqlite("DROP TABLE team_resources");
+  await start();
+  const restored=await api();
+  for(const key of ["data","queue","events","team"]) assert.deepEqual(restored[key],snapshot[key]);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,3);
+  assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
+  assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
 });

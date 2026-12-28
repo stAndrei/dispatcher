@@ -63,7 +63,7 @@ class PublicationChecks(unittest.TestCase):
 
     def test_denied_paths_and_formats(self):
         for path in ["data/" + CANARY + ".md", "logs/run.txt", ".env", "vendor/lib.rs",
-                     "settings.toml", "config.toml", "backup.zip", "trace.jsonl", "dump.sql", "report.db",
+                     "settings.toml", "config.toml", "tracker.json", "backup.zip", "trace.jsonl", "dump.sql", "report.db",
                      "secret.pem", "secret.key", "package.dmg", "program.exe"]:
             with self.subTest(path=path):
                 self.stage(path, CANARY)

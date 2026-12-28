@@ -1,5 +1,5 @@
 pub mod approval;
-mod changes;
+pub(crate) mod changes;
 pub mod events;
 mod idle;
 pub mod preview;
@@ -57,6 +57,8 @@ pub struct Job {
     #[serde(skip)]
     pub(crate) last_question: u64,
     workflow: Option<workflow::Work>,
+    #[serde(skip)]
+    pub(crate) team: crate::team::Context,
     #[serde(skip)]
     version: u64,
     #[serde(skip)]
@@ -166,7 +168,8 @@ pub async fn start(
         .ok_or_else(|| invalid("Дело не найдено"))?;
     let (turn, mut control) = watch::channel(Turn::Active);
     let read_only = mode == "live" && settings.access == crate::agent::Access::Read;
-    let job = Job {
+    let mut job = Job {
+        team: Default::default(),
         browser: settings.browser,
         chat_selection: selection.clone(),
         read_only,
@@ -198,6 +201,9 @@ pub async fn start(
         error: None,
         checkpoint_error: None,
     };
+    if job.workflow.is_some() {
+        job.team = crate::team::Context::capture(&app, &d, task)?;
+    }
     let progress = app.chats.register(job, &app.db, &d)?;
     let accepted = Json(json!({"job": &*progress.borrow()}));
     tokio::spawn(async move {
@@ -381,6 +387,7 @@ fn stop_is_scoped_to_one_active_turn_and_excludes_commit() {
         chat_selection: Selection::default(),
         read_only: false,
         mode: "demo".into(),
+        team: Default::default(),
         workflow: None,
         run: 42,
         scheduled_at: None,

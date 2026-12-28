@@ -88,6 +88,7 @@ pub async fn start(
             }
             task
         };
+        crate::team::available(&app, &data.owner, &task.id)?;
         let guard = app.chats.reserve("live", task)?;
         requests.push(Request {
             run: guard.run,

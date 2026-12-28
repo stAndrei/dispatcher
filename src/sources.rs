@@ -313,3 +313,69 @@ async fn read_only(mut cmd: Command, prompt: &str) -> Result<String> {
     }
     Ok(answer)
 }
+
+// Only a local, explicit configuration selects the connector. Never accept an
+// endpoint, credential, method or server name from the web client.
+#[derive(serde::Deserialize, Hash)]
+#[serde(deny_unknown_fields)]
+struct Tracker {
+    server: String,
+    tool: String,
+    label: String,
+    origin: String,
+}
+
+fn tracker() -> Option<Tracker> {
+    let path = std::env::home_dir()?.join(".config/dispatcher/tracker.json");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let profile: Tracker = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let name = |s: &str| {
+        (1..=64).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    };
+    (name(&profile.server)
+        && name(&profile.tool)
+        && profile.tool.ends_with("_search")
+        && (1..=24).contains(&profile.label.chars().count())
+        && profile
+            .label
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_".contains(c)))
+    .then_some(profile)
+}
+pub(crate) fn tracker_origin() -> Option<String> {
+    tracker().map(|p| p.origin)
+}
+pub(crate) fn tracker_label() -> Option<String> {
+    tracker().map(|p| p.label)
+}
+fn profile_version(profile: &Tracker) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    profile.hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+pub(crate) fn tracker_version() -> Option<String> {
+    tracker().as_ref().map(profile_version)
+}
+pub(crate) async fn tracker_list(
+    jql: &str,
+    offset: usize,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let profile =
+        tracker().ok_or("Для импорта укажите локальный профиль MCP в настройках tracker.json.")?;
+    if expected.is_some_and(|v| v != profile_version(&profile)) {
+        return Err("Профиль трекера изменился. Обновите список.");
+    }
+    timeout(
+        Duration::from_secs(60),
+        session::tracker_list(&profile, jql, offset),
+    )
+    .await
+    .map_err(|_| "Нет ответа от трекера. Проверьте доступ к MCP.")?
+}

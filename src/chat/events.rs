@@ -370,6 +370,7 @@ async fn waiting_approval_pauses_live_timer_until_question_is_resolved() {
         activity: "",
         approval: None,
         last_question: 0,
+        team: Default::default(),
         workflow: None,
         version: 0,
         turn: watch::channel(Turn::Active).0,

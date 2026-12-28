@@ -1,4 +1,7 @@
 "use strict";
+import { openDiff } from "./diffview.js";
+import { teamDialog, teamButton } from "./team.js";
+import { trackerDialog } from "./tracker.js";
 import { esc, I, b, ib, quickAgent, cardButtons, planButton, adjacent, isReview, reviewPanel } from "./actions.js";
 import { decisionDialog, decisionSummary, decisionContext, questionsDialog } from "./decision.js";
 import { projectOptions, routeDialog } from "./router.js";
@@ -205,6 +208,9 @@ const preferencesFor = t => workPreferences.get(t.id) || { reviewer: true, autop
 const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
 let interrupted = [];
 const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
+let team, trackerLabel;
+const resourceFor = id => team?.resources.find(r => r.id === id);
+const trackerButton = () => allowActions() ? b("tracker", trackerLabel ? "Из " + esc(trackerLabel) : "Из трекера", "Inbox", "smallbtn") : "";
 let hubFilter = "open", journalEvents = [], checkpoints = {}, queued = new Map(), queueVersion;
 const previousAnswers = new Map();
 
@@ -293,6 +299,8 @@ function hydrate(result) {
   if (result.queue) {
     queued = new Map(result.queue.map(item => [item.id, item]));
     queueVersion = result.queue_version;
+    team = allowActions() ? result.team : undefined;
+    trackerLabel = allowActions() ? result.tracker_label : undefined;
   }
   if (result.interrupted) interrupted = result.interrupted;
   if ("jobs" in result && result.active_models) {
@@ -401,7 +409,8 @@ async function updateAgent(patch) {
     const updated = await response.json();
     // A read-only consultation never inherits or updates an action draft.
     setAgent(updated);
-    selectDrafts(await loadDrafts(journalKey, mode, data, updated));
+    if (patch.access && allowActions()) hydrate(await fetchJournal());
+    else selectDrafts(await loadDrafts(journalKey, mode, data, updated));
     if (patch.access) toast((readOnly() ? "Только чтение" : "Действия") + " · Для всех рабочих дел");
   } catch (error) {
     toast(error.message);
@@ -1031,6 +1040,9 @@ function composer(t) {
     ${mode === "live" ? `<div class="row wrap composer-address">
       <label for="msg">${I("MessageSquare")}Дело ${key(t)}</label>
       ${a("hub", "Общий ввод", "ArrowLeft", "link")}
+      ${teamButton(t, team)}
+      ${t.project_id ? b("diff", "Изменения Git", "GitBranch", "smallbtn") : ""}
+      ${allowActions() && resourceFor(t.id)?.blocked_by ? b("wait-resource", "Когда освободится", "Clock3", "smallbtn") : ""}
       ${allowActions() ? b("schedule", "По времени", "AlarmClock", "textbtn") +
         b("follow-up", "После ответа", "Clock3", "smallbtn") : ""}
     </div>` : ""}
@@ -1283,7 +1295,7 @@ function inbox() {
   const tabs = `<nav class="seg" aria-label="Обращения">${a("inbox", "Новые · " + pending.length, "", inboxHistory ? "" : "active")}${a("inbox/history", "Разобранные", "", inboxHistory ? "active" : "")}</nav>`;
   const t = items.find((t) => t.id === part) || items[0];
   const description = t ? (t.excerpt || t.step).trim() : "";
-  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="padrow">${tabs}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
+  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="row wrap between padrow">${tabs}${trackerButton()}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
  <section class="reader">${
    t
      ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
@@ -1563,7 +1575,7 @@ function resetHub() {
   hubFilter = "open";
   interrupted = [];
   queued.clear();
-  queueVersion = undefined;
+  queueVersion = team = trackerLabel = undefined;
   checkpoints = {};
   journalEvents = [];
   previousAnswers.clear();
@@ -1593,7 +1605,7 @@ function hubRows() {
   const events = new Map();
   for (const event of journalEvents) if (!events.has(event.id)) events.set(event.id, event);
   const fresh = new Set(tasks.filter(unread).map(t => t.id));
-  return hubList(tasks, hubFilter, { chosen, key, jobs: agentJobs, queued, events, today:day, unread:t => fresh.has(t.id),
+  return hubList(tasks, hubFilter, { chosen, key, team, jobs: agentJobs, queued, events, today:day, unread:t => fresh.has(t.id),
     pending: new Set(interrupted.map(record => record.id)) });
 }
 
@@ -1603,6 +1615,7 @@ function hub() {
   return `<div class="hub-shell${chosen ? " viewing" : ""}">
     <section class="hub-list">
       <div class="row between wrap hub-heading"><h1>Поручения</h1>
+        ${trackerButton()}
         ${chosen ? routeBtn("hub", "Общий ввод", "ArrowLeft", "smallbtn") : b("new","Новое дело","Plus","smallbtn")}
       </div>
       ${questions.length ? b("resolve-questions", "Ответить на вопросы карточек · " + questions.length, "MessageSquare", "textbtn") : ""}
@@ -2232,7 +2245,10 @@ function scheduleDialog(t, action) {
   if (!allowActions() || !t) return;
   const item = queued.get(t.id);
   const adjust = action === "queue-edit", remove = action === "queue-remove";
-  const follow = action === "follow-up", timed = !follow && !remove;
+  const waitResource = action === "wait-resource";
+  const follow = action === "follow-up", timed = !follow && !remove && !waitResource;
+  const resource = resourceFor(t.id);
+  if (waitResource && (!resource?.blocked_by || occupied(t))) return toast("Проверьте, свободен ли ресурс.");
   const job = pendingChat(t);
   if ((adjust || remove) !== !!item || (adjust && item.state !== "waiting") ||
       (follow && !job?.run) || (!item && occupied(t) && !job?.run)) return toast("Обновите журнал и проверьте очередь.");
@@ -2253,10 +2269,11 @@ function scheduleDialog(t, action) {
   const inHours = n => moscowField(Math.ceil((now() + n * 3600) / 60) * 60);
   const held = item?.state === "held";
   const label = remove ? held ? "Убрать из очереди" : "Отменить запуск" :
-    adjust ? "Перенести запуск" : follow ? "Поставить в очередь" : "Запланировать";
+    adjust ? "Перенести запуск" : follow || waitResource ? "Поставить в очередь" : "Запланировать";
   modal(label,
     `<strong>${key(t)} · ${esc(t.title)}</strong>
     <p class="textblock">${esc(text)}</p>
+    ${waitResource ? `<p>Запустить, когда освободится ресурс «${esc(resource.name)}». После перезапуска Диспетчер продолжит ждать.</p>` : ""}
     ${timed ? `<label>Время запуска · МСК
       <input type="datetime-local" id="schedule-at" required value="${item?.at > now() ? moscowField(item.at) : inHours(2)}">
       </label>
@@ -2286,7 +2303,7 @@ function scheduleDialog(t, action) {
       const result = await changeQueue(item ? {
         action: remove ? "cancel" : "reschedule", key:queueKey, version:item.version, ...(remove ? {} : {at}),
       } : {
-        action:"add", id:t.id, key:queueKey, rev:revision, text, at, after_run:after, question, workflow,
+        action:"add", id:t.id, key:queueKey, rev:revision, text, at, after_run:after, question, workflow, ...(waitResource ? {wait_resource:true} : {}),
         selection_version:version, agent_version:agentVersion,
       });
       if (!item && chatDrafts[t.id]?.trim() === text) delete chatDrafts[t.id];
@@ -2400,6 +2417,69 @@ function routeWork(projects, projectVersion, kickoff) {
   });
 }
 
+function importTracker() {
+  if (!allowActions()) return;
+  const journal = journalKey;
+  trackerDialog({ modal, apiRequest, journalKey, agentVersion:agent.settings.version,
+    imported: async result => {
+      if (journal !== journalKey || !allowActions()) return;
+      const latest = await fetchJournal();
+      if (journal !== journalKey || !allowActions()) return;
+      if (latest.data.rev >= data.rev) hydrate(latest);
+      dismiss();
+      go("inbox");
+      toast("Добавлено дел · " + result.created + " · Уже в журнале · " + result.existing);
+    },
+  });
+}
+
+function showTeam(t) {
+  if (!allowActions() || !t || !team) return;
+  const journal = journalKey;
+  let snapshot = team, revision = data.rev, version = agent.settings.version;
+  const same = () => journal === journalKey && allowActions() && task(t.id);
+  const stale = () => Error("Обновите журнал и заново откройте связи.");
+  teamDialog({t, tasks:() => tasks, key, team, modal, dismiss, toast,
+    draft:peer => drafts.work(t.id, "team", peer),
+    busy:id => !task(id) || occupied(task(id)) || queued.has(id) || needsRecovery(task(id)),
+    async change(body) {
+      if (!same()) throw stale();
+      const result = await apiRequest("team", {...body, journal_key:journal, agent_version:version,
+        rev:revision, version:snapshot.version});
+      if (!same()) throw stale();
+      return team = snapshot = result.team;
+    },
+    async reload() {
+      const latest = await fetchJournal();
+      if (!same() || latest.journal_key !== journal || latest.data.rev < data.rev) throw stale();
+      hydrate(latest);
+      if (!same() || !team) throw stale();
+      revision = data.rev;
+      version = agent.settings.version;
+      return snapshot = team;
+    },
+  });
+  $("#modal").addEventListener("close", () => { if (journal === journalKey && !dirty) route(true); }, {once:true});
+}
+
+function reviewDiff(t) {
+  if (mode !== "live" || !t?.project_id) return;
+  const selection = chatSelection.version, journal = journalKey;
+  return openDiff({id:t.id, modal, toast, dismiss, draft:drafts.work(t.id, "diff"),
+    read:() => apiRequest("changes/" + encodeURIComponent(t.id)),
+    canSend:allowActions() && !occupied(t) && !resourceFor(t.id)?.blocked_by,
+    send(text, changes_version) {
+      if (busy || !allowActions() || occupied(t) || cur() !== t || journal !== journalKey || selection !== chatSelection.version)
+        throw Error("Обновите карточку перед отправкой.");
+      // Close the modal at acceptance, so CLI questions remain reachable.
+      return new Promise((resolve, reject) => {
+        void sendChat(t, text, undefined, {keepDraft:true, changes_version, accepted:resolve})
+          .then(result => result?.error ? reject(Error(result.error)) : resolve(), reject);
+      });
+    },
+  });
+}
+
 function discuss(t, index, plan) {
   if (!allowActions() || !t) return;
   const source = plan ? t.reports?.[index]?.steps.map(s => s.text).join("\n") : t.messages[index]?.[1];
@@ -2429,6 +2509,8 @@ function updateAgentControls() {
   if (later) {
     const item = queued.get(chosen);
     const job = pendingChat(cur());
+    const wait = $('[data-do="wait-resource"]');
+    if (wait) wait.hidden = !!item || blocked;
     later.hidden = !!item;
     later.disabled = blocked && (!job?.run || !!job.stopping);
     follow.hidden = !!item || !job?.run || !!job.stopping;
@@ -2760,7 +2842,7 @@ function requireReviewer(t) {
   return message;
 }
 
-async function sendChat(t, text, resumed, { keepDraft = false, voice = false } = {}) {
+async function sendChat(t, text, resumed, { keepDraft = false, voice = false, changes_version, accepted } = {}) {
   const id = t.id;
   const verify = isReview(text);
   if (!resumed && !verify && allowActions()) {
@@ -2783,9 +2865,10 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false } =
   }
   try {
     if (!resumed) {
-      const accepting = fetchJournal({ action: "ask", id, text, background: true, voice, workflow: preferencesFor(t) });
+      const accepting = fetchJournal({ action: "ask", id, text, background: true, voice, changes_version, workflow: preferencesFor(t) });
       scrollChat();
       Object.assign(job, (await accepting).job);
+      accepted?.();
       if (chosen === id) fillModels();
       updateAgentControls();
     }
@@ -2879,6 +2962,7 @@ async function ask(t, action = "ask") {
     toast("Введите вопрос или выберите подсказку");
     return $("#msg").focus();
   }
+  if (text && allowActions() && resourceFor(t.id)?.blocked_by && !queued.has(t.id)) return scheduleDialog(t, "wait-resource");
   if (text) return sendChat(t, text);
   const job = { action, id: t.id, chat_selection: selectionSnapshot(t) };
   agentJobs.set(t.id, job);
@@ -3010,6 +3094,13 @@ function handle(command, button) {
         return toast("Напишите поручение или вопрос.");
       }
       return withProjects((projects, version) => routeWork(projects, version, n));
+    case "tracker":
+      return importTracker();
+    case "diff":
+      return reviewDiff(t);
+    case "team":
+      return showTeam(t);
+    case "wait-resource":
     case "follow-up":
     case "schedule":
     case "queue-edit":
@@ -3539,14 +3630,14 @@ async function refreshScheduled(checkAgent = false) {
           Number(registry.dataset.version) !== state.project_version)
         void loadProjects(registry);
       const journalUnchanged = mode === "demo" || (state.rev === data.rev && state.version === agent?.settings.version &&
-        (!allowActions() || state.queue_version === queueVersion));
+        (!allowActions() || (state.queue_version === queueVersion && state.team_version === team?.version)));
       if (!current() || journalUnchanged && state.selection_version === chatSelection.version &&
         state.chat_activity_version === chatActivityVersion) return;
     }
     const latest = await fetchJournal();
     if (!current() || latest.data.rev < data.rev) return;
     if (before.rev !== latest.data.rev || day !== latest.today || latest.chat_selection?.version > chatSelection.version ||
-      latest.chat_activity_version !== chatActivityVersion || latest.queue_version !== queueVersion ||
+      latest.chat_activity_version !== chatActivityVersion || latest.queue_version !== queueVersion || latest.team?.version !== team?.version ||
       agent?.settings.version !== latest.agent?.settings.version ||
       JSON.stringify(interrupted) !== JSON.stringify(latest.interrupted || [])) {
       undoItem = null;
