@@ -5,16 +5,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <title>Dispatcher</title>
     <sparkle:bundleIdentifier>io.github.standrei.dispatcher</sparkle:bundleIdentifier>
     <item>
-      <title>Dispatcher 0.4.0</title>
-      <pubDate>Mon, 28 Dec 2026 12:32:06 +0000</pubDate>
-      <sparkle:version>0.4.0</sparkle:version>
-      <sparkle:shortVersionString>0.4.0</sparkle:shortVersionString>
+      <title>Dispatcher 0.4.1</title>
+      <pubDate>Mon, 28 Dec 2026 15:34:09 +0000</pubDate>
+      <sparkle:version>0.4.1</sparkle:version>
+      <sparkle:shortVersionString>0.4.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
       <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-      <enclosure url="https://github.com/stAndrei/dispatcher/releases/download/v0.4.0/Dispatcher-0.4.0.zip" length="4019993" type="application/octet-stream" sparkle:edSignature="+pG1avlgLjnAE0dfwnNoZkbN3joR4cLKthcB9PAzVkRbRw2r1z8k/3F86ussk+67QE3Q/bMaKdQ8T7s+HKBGDQ=="></enclosure>
+      <enclosure url="https://github.com/stAndrei/dispatcher/releases/download/v0.4.1/Dispatcher-0.4.1.zip" length="5895920" type="application/octet-stream" sparkle:edSignature="7OWH6sj7+0LoGuKLnsDn6x1QSO3/p0RVg9NaSx5vZRcxKzYA1eFT/6VZ+jHFK/SuoQEyXv1LN3JqgZ9IoO4NDA=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: PAUd8BVOLXRKBPyt3kpIsAQwJPutBfqGAy0jl/qjAhuHBv91WnKIepiGsrsqeEH9vEXiTiAZn0SuWdANf+heBg==
+edSignature: PX4b8ZoZl13NSRLstsSqwEwnIyyxzKv3LjzssYT92/eznwqPRfwXdZpxPJIJ5JrQoi363SyZuXvgkGTs98zBCQ==
 length: 1187
 -->
