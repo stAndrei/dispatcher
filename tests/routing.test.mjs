@@ -113,3 +113,18 @@ test("В новом пакете проверка включена по умол
   await api(`live/chat/${job.run}/stop`, {}, 204);
   assert.ok((await poll(job)).cancelled);
 });
+
+test("Пакет позволяет выбрать автопилот отдельно для каждого дела. Разрешения остаются ручными", async t => {
+  const {api, poll} = await journal(t);
+  const body = request([{...create,autopilot:false}, {...existing,autopilot:true},
+    {...create,title:"Ещё одно дело"}]);
+  const {jobs} = await api("live", {...body, autopilot:true});
+  assert.deepEqual(jobs.map(job => job.workflow.autopilot), [false, true, true]);
+  const waiting = await Promise.all(jobs.map(job => poll(job, true)));
+  for (const job of waiting) {
+    assert.equal(job.approval?.kind, "command");
+    assert.equal(job.approval?.auto_at, null);
+    await api("live/chat/" + job.run + "/stop", {}, 204);
+    assert.ok((await poll(job)).cancelled);
+  }
+});

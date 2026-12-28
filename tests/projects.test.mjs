@@ -218,3 +218,56 @@ test("Рецензент получает проверяемый diff, новы�
   assert.doesNotMatch(prompt,/untracked_marker|private_marker/);
   assert.equal(await readFile(join(path,"note.txt"),"utf8"),"unsaved changes");
 });
+
+test("Десять параллельных дел в двух проектах. Каждый вопрос, ответ и рабочая копия принадлежат одному делу", {timeout:30000}, async t=>{
+  const ctx=await journal(t,{data:{owner:"actor",tasks:[]}});
+  const {dir,api,poll,stop,start,sqlite}=ctx;
+  const paths=[];
+  for(const project of ["Сайт","Витрина"]){
+    const path=await sample(dir,project);
+    paths.push(path);
+    await api("projects",{action:"add",name:project,path});
+  }
+  const routes=Array.from({length:10},(_,i)=>({
+    id:"",title:"Сверить сборку "+(i+1),text:"Проверь команду "+(i+1),
+    tag:"",project_id:i%2?"Сайт":"Витрина",autopilot:i%2===0,
+  }));
+  const batch=await api("live",{action:"route",rev:0,routes});
+  assert.equal(batch.jobs.length,10);
+  assert.deepEqual(batch.unsent,[]);
+  const waiting=await Promise.all(batch.jobs.map(j=>poll(j,true)));
+  for(const [i,job] of waiting.entries()){
+    assert.equal(job.approval?.kind,"command",job.error);
+    assert.equal(job.approval.auto_at,null);
+    assert.equal(job.workflow.autopilot,i%2===0);
+    assert.equal(job.workflow.reviewer,true);
+  }
+  const mid=await api();
+  assert.equal(mid.jobs.length,10);
+  assert.equal(mid.events.filter(e=>e.kind==="waiting").length,10);
+  const {bindings}=await api("projects");
+  assert.equal(new Set(Object.values(bindings).map(x=>x.path)).size,10);
+  assert.equal(new Set(Object.values(bindings).map(x=>x.branch)).size,10);
+  const respond=job=>api("live/chat/"+job.run+"/respond",{id:job.approval.id,accept:false},204);
+  await Promise.all(waiting.slice(0,8).map(respond));
+  for(const job of await Promise.all(waiting.slice(0,8).map(j=>poll(j)))) assert.ok(job.result,job.error);
+  const pair=await api();
+  assert.deepEqual(pair.jobs.map(j=>j.id).sort(),waiting.slice(-2).map(j=>j.id).sort());
+  assert.ok(pair.jobs.every(j=>j.approval));
+  await Promise.all(waiting.slice(-2).map(respond));
+  for(const job of await Promise.all(waiting.slice(-2).map(j=>poll(j)))) assert.ok(job.result,job.error);
+  await stop(); await start();
+  const saved=await api();
+  assert.deepEqual(saved.jobs,[]);
+  assert.deepEqual(saved.interrupted,[]);
+  assert.deepEqual((await api("projects")).bindings,bindings);
+  assert.equal(saved.events.filter(e=>e.kind==="answered").length,10);
+  for(const [i,id] of batch.routed.entries()){
+    const task=saved.data.tasks.find(task=>task.id===id);
+    assert.equal(task.project_id,routes[i].project_id);
+    assert.deepEqual(task.messages,[[routes[i].text,"Ответ на "+routes[i].text]]);
+    assert.equal(task.reports[0].review,"Проверил ответ независимо");
+  }
+  for(const path of paths)assert.equal(await readFile(join(path,"note.txt"),"utf8"),"unsaved changes");
+  assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
+});

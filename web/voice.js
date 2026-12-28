@@ -5,6 +5,7 @@ const bridge = window.webkit?.messageHandlers?.dispatcherVoice;
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 const lang = "ru-RU";
 let send, speaker, operation, timer, sequence = 0;
+let dictating = false;
 
 const errors = {
   "not-allowed": bridge
@@ -158,7 +159,9 @@ function receive({ id, type, text = "", code }) {
     return;
   }
   if (type === "ready") {
-    state("listening", "Слушаю", "Сделайте паузу в конце вопроса. Фраза отправится автоматически.", "Пауза");
+    state("listening", "Слушаю", dictating
+      ? "Когда закончите, сделайте паузу. Текст появится в общем поле."
+      : "Сделайте паузу в конце вопроса. Фраза отправится автоматически.", "Пауза");
     clearTimeout(timer);
     timer = setTimeout(() => pause("Речи не слышно. Микрофон выключен."), 20000);
   } else if (type === "partial") {
@@ -171,14 +174,19 @@ function receive({ id, type, text = "", code }) {
   } else if (type === "final" && text.trim()) {
     cancel();
     transcript("Вы", text.trim());
-    void ask(text.trim());
+    if (dictating) {
+      const write = send;
+      closeVoice();
+      write(text.trim());
+    } else void ask(text.trim());
   } else {
     pause("Не расслышал вопрос. Микрофон выключен.");
   }
 }
 
-export function openVoice(title, onQuestion, assistantName) {
+export function openVoice(title, onQuestion, assistantName, dictate = false) {
   if (dialog.open) return;
+  dictating = dictate;
   send = onQuestion;
   speaker = assistantName;
   field("task").textContent = title;
@@ -186,8 +194,10 @@ export function openVoice(title, onQuestion, assistantName) {
   const notice = bridge
     ? "Если Mac не поддерживает локальное распознавание речи, звук может обрабатывать Apple."
     : "Браузер может передавать звук и текст ответа в свои речевые сервисы.";
-  if (!bridge && !(Recognition && window.speechSynthesis && window.SpeechSynthesisUtterance))
+  if (!bridge && !(Recognition && (dictating || window.speechSynthesis && window.SpeechSynthesisUtterance)))
     state("error", "Голосовой режим недоступен", "Откройте обновлённое приложение для macOS или Google Chrome с поддержкой речи.");
+  else if (dictating)
+    state("intro", "Продиктуйте поручение", "Фраза дополнит черновик. Вы сможете проверить текст перед отправкой. " + notice);
   else
     state("intro", "Задайте вопрос голосом", "После паузы текст вопроса и данные дела получит " + speaker + ". Ответ прозвучит вслух. " + notice);
   dialog.showModal();

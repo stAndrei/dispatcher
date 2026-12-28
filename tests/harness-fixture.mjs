@@ -34,6 +34,10 @@ if (agent === "codex") {
     send({ type: "item.completed", item: { type: "agent_message", text } });
   } else {
     assert.equal(args[0], "app-server");
+    assert.ok(args.includes("--stdio"));
+    if (!native) {
+      assert.ok(!args.some(arg=>arg.startsWith("sandbox_mode=") || arg.startsWith("approval_policy=")));
+    }
     const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
     const read = async () => JSON.parse((await lines.next()).value);
     const start = await read();
@@ -61,14 +65,20 @@ if (agent === "codex") {
     const plan = status => send({ method: "turn/plan/updated", params: {
       threadId, turnId, plan: [{ step: "Проверка", status }] } });
     plan("inProgress");
+    const item = { type:"commandExecution", id:randomUUID() };
+    send({method:"item/started", params:{threadId,turnId,item}});
+    send({method:"item/commandExecution/outputDelta", params:{
+      threadId,turnId,itemId:item.id,delta:"private_command_output",
+    }});
     const id = randomUUID();
     send({ method: "item/commandExecution/requestApproval", id, params: {
       threadId, turnId, command: "cargo test", itemId: randomUUID() } });
     assert.deepEqual(await read(), { id, result: { decision: "accept" } });
+    send({method:"item/completed", params:{threadId,turnId,item}});
     plan("completed");
-    const item = { type: "agentMessage", text: "Ответ Codex" };
+    const final = { type: "agentMessage", text: "Ответ Codex" };
     send({ method: "turn/completed", params: {
-      threadId, turn: { id: turnId, status: "completed", items: [item] } } });
+      threadId, turn: { id: turnId, status: "completed", items: [final] } } });
   }
 } else {
   assert.equal(agent, "claude");
@@ -96,11 +106,13 @@ if (agent === "codex") {
   const review = args.includes("--no-session-persistence");
   if (review) {
     record(input.startsWith("Предложи короткий план") ? "claude draft" :
+      input.startsWith("Независимо проверь условия") ? "claude preflight" :
       input.startsWith("Независимо проверь план") ? "claude critique" : "claude review");
     assert.match(input, /^(Предложи короткий план|Независимо проверь)/);
     if (input.includes("Сравнить")) {
       assert.equal(value("--model"), null);
-      assert.match(input, /План Codex/);
+      assert.doesNotMatch(input, /План Codex/);
+      assert.match(input, /Независимо проверь (условия|результат)/);
     }
     assert.equal(value("--tools"), "");
     assert.ok(args.includes("--strict-mcp-config"));
@@ -125,6 +137,7 @@ if (agent === "codex") {
       { type: "tool_use", name: "TodoWrite", input: { todos: [{ content: "Тесты", status }] } },
     ] } });
     todo("in_progress");
+    send({type:"tool_progress",session_id,tool_use_id:randomUUID(),tool_name:"private_tool_output"});
     const decision = await request("Bash", command);
     assert.equal(decision.behavior, resume ? "deny" : "allow");
     if (!resume) {
@@ -139,5 +152,5 @@ if (agent === "codex") {
   send({ type: "result", subtype: "success", is_error: false, session_id,
     result: !review ? "Ответ Claude Code" :
       input.startsWith("Предложи короткий план") ? "План Claude" :
-      input.startsWith("Независимо проверь план") ? "Критика Claude" : "Проверено в Claude Code" });
+      /^Независимо проверь (план|условия)/.test(input) ? "Критика Claude" : "Проверено в Claude Code" });
 }

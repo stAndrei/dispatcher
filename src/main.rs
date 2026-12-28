@@ -6,6 +6,7 @@ mod macos;
 mod model;
 mod platform;
 mod projects;
+mod queue;
 mod sources;
 mod storage;
 use axum::{
@@ -123,6 +124,8 @@ async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<V
     } else {
         app.chats.interrupted(&mode, &data)
     };
+    chat::events::read(&app, &mode, &data, &mut result.0)?;
+    queue::read(&app, &mode, &data, &mut result.0)?;
     Ok(result)
 }
 #[derive(Deserialize)]
@@ -260,14 +263,10 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
         Action::Ask { id, .. } | Action::Options { id } | Action::Verify { id } => Some(id),
         _ => None,
     };
-    let mut cur = if chat_id.is_some() {
-        // Concurrent starts only serialize the short snapshot and reservation.
-        store.lock().await
-    } else {
-        store
-            .try_lock()
-            .map_err(|_| (StatusCode::CONFLICT, "Дождитесь завершения обновления"))?
-    };
+    // A concurrent reader or queue tick does not invalidate a user edit.
+    // Wait for the short snapshot, then compare the actual revision below.
+    // All CLI calls release this lock before starting work.
+    let mut cur = store.lock().await;
     app.refresh(&mode, &mut cur)?;
     if mode == "live" {
         let changes_data = matches!(
@@ -375,6 +374,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                 .ok_or_else(|| invalid("Шаг уже выполнен или отсутствует."))?;
             step.done = true;
             step.active = false;
+            t.edited = chrono::Utc::now().to_rfc3339();
             t.events
                 .push(format!("Шаг подтверждён вручную · {}", step.text));
         }
@@ -656,8 +656,10 @@ fn commit_with(
         }
     }
     d.rev += 1;
+    let completion =
+        finished.map(|run| (run, app.chats.get(run).map(|p| p.borrow().last_question)));
     app.db
-        .save(mode, cur, &d, requests, finished)
+        .save(mode, cur, &d, requests, completion)
         .map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
                 return (
@@ -726,6 +728,8 @@ async fn serve() -> io::Result<()> {
         .route("/",asset!("index.html","text/html"))
         .route("/style.css",asset!("style.css","text/css"))
         .route("/app.js",asset!("app.js","text/javascript"))
+        .route("/hub.js",asset!("hub.js","text/javascript"))
+        .route("/recall.js",asset!("recall.js","text/javascript"))
         .route("/actions.js",asset!("actions.js","text/javascript"))
         .route("/annotations.js",asset!("annotations.js","text/javascript"))
         .route("/router.js",asset!("router.js","text/javascript"))
@@ -739,6 +743,7 @@ async fn serve() -> io::Result<()> {
         .route("/api/chat-selection",get(chat::selection::read).post(chat::selection::update))
         .route("/api/{mode}/drafts",get(drafts::list).post(drafts::save))
         .route("/api/projects",get(projects::list).post(projects::save))
+        .route("/api/queue",post(queue::change))
         .route("/api/route-preview",post(chat::preview::preview))
         .route("/api/agent",get(agent::state).post(agent::configure))
         .route("/api/{mode}/chat/{run}/{stage}", get(chat::progress))
@@ -759,6 +764,7 @@ async fn serve() -> io::Result<()> {
         .route("/api/{mode}", get(read).post(change));
     #[cfg(target_os = "macos")]
     let (router, shutdown) = macos::attach(router, &lock, &lock_path)?;
+    tokio::spawn(queue::run(app.clone()));
     let router = router
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app);

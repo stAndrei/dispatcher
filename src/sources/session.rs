@@ -271,7 +271,19 @@ impl Session {
                 _ if p["turnId"] != turn => continue,
                 "error" if p["willRetry"] != true => return Err(error(&p["error"])),
                 "turn/plan/updated" if solve => chat::workflow::plan(progress, &p["plan"]),
+                // Only timing survives these events, never output or reasoning.
+                "item/commandExecution/outputDelta"
+                | "item/fileChange/outputDelta"
+                | "item/mcpToolCall/progress"
+                | "item/reasoning/summaryTextDelta"
+                | "item/reasoning/textDelta"
+                | "item/plan/delta"
+                    if solve =>
+                {
+                    progress.pulse()
+                }
                 "item/started" if solve => {
+                    progress.pulse();
                     let tool = &p["item"];
                     let label = match field(tool, "type") {
                         "commandExecution" => "Выполняю команду…",

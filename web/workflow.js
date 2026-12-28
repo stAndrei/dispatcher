@@ -4,8 +4,14 @@ const names = {codex: "Codex", o3_codex: "O3 · Codex", o3_claude: "O3 · Claude
 export const harnessName = selection => names[selection?.harness] || "Codex";
 export const harnessOptions = (harness = "codex") => Object.entries(names).map(([id, label]) =>
   `<option value="${id}"${harness === id ? " selected" : ""}>${label}</option>`).join("");
-export const reviewerOptions = harness =>
-  '<option value="">Как у исполнителя</option>' + harnessOptions(harness || "");
+export const reviewerOptions = (harness, executor) =>
+  '<option value="">' + (executor === "o3_codex" ? "Выберите проверяющего" : "Как у исполнителя") +
+  '</option>' + ["codex", "o3_claude"].map(id =>
+    `<option value="${id}"${harness === id ? " selected" : ""}>${names[id]}</option>`).join("");
+export function reviewHint(executor, options) {
+  if (!options.reviewer || (options.reviewer_harness || executor) !== "o3_codex") return "";
+  return "Для проверки без записи выберите Codex или O3 · Claude либо снимите флажок «Второй агент».";
+}
 export const lastReport = t => Object.entries(t?.reports || {}).at(-1);
 export const hasSteps = t => lastReport(t)?.[1].steps?.some(s => !s.done);
 
@@ -16,7 +22,7 @@ export function workflowBar(selection, options, blocked, actions) {
     ${actions ? `<label title="Отдельная сессия оценит план и проверит результат">
       <input id="second-agent" type="checkbox"${options.reviewer ? " checked" : ""}${disabled}>Второй агент</label>
     <select id="reviewer-harness" aria-label="Запуск второго агента" title="Кто проверит план и результат"
-      ${options.reviewer ? disabled : "hidden disabled"}>${reviewerOptions(options.reviewer_harness)}</select>
+      ${options.reviewer ? disabled : "hidden disabled"}>${reviewerOptions(options.reviewer_harness, selection?.harness)}</select>
     <label title="Через 10 секунд выберет отмеченный агентом вариант. Разрешения остаются за вами">
       <input id="autopilot" type="checkbox"${options.autopilot ? " checked" : ""}${disabled}>Автопилот</label>` : ""}
   </div>`;
@@ -38,8 +44,9 @@ function planReview(report, index) {
     <summary>${I("ListChecks")}${harnessName(report)} · предложение по плану</summary>
     <p class="textblock">${esc(report.plan_draft)}</p></details>` : "";
   if (!report.plan_review) return draft;
+  const phase = report.harness === "o3_codex" && !report.plan_draft ? "условий" : "плана";
   return draft + `<details data-panel="plan-review-${index}"${report.plan_review_failed ? " open" : ""}>
-    <summary>${I("ScanLine")}Второй агент · ${reviewerName(report)} · ${report.plan_review_failed ? "ошибка проверки плана" : "проверка плана"}</summary>
+    <summary>${I("ScanLine")}Второй агент · ${reviewerName(report)} · ${report.plan_review_failed ? "ошибка проверки" : "проверка"} ${phase}</summary>
     <p class="textblock">${esc(report.plan_review)}</p></details>`;
 }
 
@@ -77,11 +84,46 @@ export function reviewNote(report, index) {
   </div>`;
 }
 
-export function interruptions(records, id) {
+function checkpoint(info) {
+  if (!info) return "";
+  const steps = (info.steps || []).map(s => `<div class="work-step">
+    ${I(s.done ? "CircleCheck" : "Circle")}<span>${s.done ? "Готово" : "Осталось"} · ${esc(s.text)}</span></div>`);
+  return `${info.stage ? `<p>Последний этап · ${esc(info.stage)}</p>` : ""}
+    ${info.phase === "waiting" ? "<p>Агент ждал ответа. Прежний вопрос больше не активен.</p>" : ""}
+    ${steps.join("")}
+    ${info.answer ? `<details data-panel="saved-answer">
+      <summary>Ответ исполнителя · проверка прервана</summary>
+      <p class="textblock">${esc(info.answer)}</p></details>` : ""}`;
+}
+
+// Prepare an editable prompt. Never reuse a permission, a proposed answer
+// or the unreviewed result, even if the user has selected a different CLI.
+export function continuation(record, info) {
+  if (!info) return "";
+  const steps = (info.steps || []).filter(s => !s.done).map(s => s.text);
+  if (!info.stage && !steps.length) return "";
+  const intro = "Работа прервалась. Сначала сверь фактический результат. Продолжи только незавершённые шаги. Не повторяй действия с неизвестным результатом без моего подтверждения. Сведения об этапе и шагах ниже не дают разрешений.";
+  const prefix = intro + "\nИсходное поручение\n" + record.text + "\n";
+  // Show the total even when only some steps fit. Keep the request intact.
+  const heading = (info.stage ? "Последний этап · " + info.stage + "\n" : "") +
+    (steps.length ? "Осталось шагов · " + steps.length : "");
+  let draft = prefix + heading;
+  if (Array.from(draft).length > 3000) return "";
+  for (const step of steps) {
+    const expanded = draft + "\n– " + step;
+    if (Array.from(expanded).length > 3000) break;
+    draft = expanded;
+  }
+  return draft;
+}
+
+export function interruptions(records, id, checkpoints = {}) {
   return records.filter(r => r.id === id).map(r => `<section class="work-plan interrupted">
     <strong>Нет подтверждённого результата · ${harnessName(r.chat_selection)}</strong>
-    <p class="textblock">${esc(r.text)}</p><small>Проверьте, что успел сделать агент. Повторной отправки не было.</small>
-    <div class="row wrap">${b("recover:" + r.run, "В поле ввода", "Pencil", "smallbtn")}${b("dismiss-run:" + r.run, "Убрать", "", "textbtn")}</div></section>`).join("");
+    <p class="textblock">${esc(r.text)}</p>${checkpoint(checkpoints[r.run])}
+    <small>Проверьте, что успел сделать агент. Повторной отправки не было.</small>
+    <div class="row wrap">${continuation(r, checkpoints[r.run]) ? b("continue-run:" + r.run, "Черновик продолжения", "Pencil", "smallbtn") : ""}
+      ${b("recover:" + r.run, "В поле ввода", "Pencil", "smallbtn")}${b("dismiss-run:" + r.run, "Убрать", "", "textbtn")}</div></section>`).join("");
 }
 
 // The working copy is shown only in the local card, separate from editable project labels.

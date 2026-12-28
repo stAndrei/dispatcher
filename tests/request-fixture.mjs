@@ -15,7 +15,7 @@ export async function journal(t, options = {}) {
   for (const mode of ["live", "demo"]) await save(mode + ".json", JSON.stringify(data));
   for (const [name, body] of Object.entries(options.legacy || {})) await save(name + ".json", JSON.stringify(body));
   const sqlite = (statement, ...params) => {
-    const db = new DatabaseSync(join(dir, "dispatcher.sqlite3"));
+    const db = new DatabaseSync(join(dir, "dispatcher.sqlite3"), {timeout:3000});
     try { return db.prepare(statement).all(...params); }
     finally { db.close(); }
   };

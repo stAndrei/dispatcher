@@ -48,6 +48,7 @@ if (process.argv[2] === "exec") {
     assert.equal(params.threadId,threadId);
     assert.equal(params.sandboxPolicy.type,"workspaceWrite");
     const question = params.input[0].text.split("\nВопрос: ").at(-1);
+    if (question === "Проверь через два часа") assert.match(params.input[0].text,/Время отложенного запуска .* уже наступило/);
     if (question === "План") assert.match(params.input[0].text,/Проверь крайний случай/);
     if (question === "Исправь текст") {
       const {writeFileSync} = await import("node:fs");

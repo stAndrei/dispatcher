@@ -125,10 +125,15 @@ impl Store {
                 for p in pending {
                     insert_pending(&tx, &p.mode, &p.owner, p.rev, &p.request)?;
                 }
-                tx.pragma_update(None, "user_version", 1).map_err(sql)?;
+                upgrade(&tx)?;
                 tx.commit().map_err(sql)?;
             }
-            1 => (),
+            1 => {
+                let tx = db.transaction().map_err(sql)?;
+                upgrade(&tx)?;
+                tx.commit().map_err(sql)?;
+            }
+            2 => (),
             _ => {
                 return Err(io::Error::other(
                     "Версия базы не поддерживается. Обновите Dispatcher.",
@@ -231,7 +236,7 @@ impl Store {
         old: &Data,
         data: &Data,
         requests: &[Request],
-        finished: Option<i64>,
+        finished: Option<(i64, Option<u64>)>,
     ) -> io::Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
@@ -249,7 +254,11 @@ impl Store {
         for request in requests {
             insert_pending(&tx, mode, &data.owner, data.rev, request)?;
         }
-        if let Some(run) = finished {
+        if let Some((run, question)) = finished {
+            if mode == "live" {
+                crate::queue::answered(&tx, data, run, question).map_err(sql)?;
+            }
+            crate::chat::events::answered(&tx, mode, &data.owner, run, data).map_err(sql)?;
             tx.execute("DELETE FROM pending WHERE run=?", [run])
                 .map_err(sql)?;
         }
@@ -282,7 +291,13 @@ impl Store {
     }
 }
 
-fn insert_pending(
+fn upgrade(tx: &Transaction<'_>) -> io::Result<()> {
+    tx.execute_batch(crate::chat::events::SCHEMA).map_err(sql)?;
+    tx.execute_batch(crate::queue::SCHEMA).map_err(sql)?;
+    tx.pragma_update(None, "user_version", 2).map_err(sql)
+}
+
+pub(crate) fn insert_pending(
     db: &Connection,
     mode: &str,
     owner: &str,
@@ -299,7 +314,7 @@ fn insert_pending(
 
 // New tasks are prepended. Store their ordinal from the end so existing
 // numbers stay stable and a new task does not rewrite every other row.
-fn write_cards(
+pub(crate) fn write_cards(
     tx: &Transaction<'_>,
     mode: &str,
     data: &Data,

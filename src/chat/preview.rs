@@ -19,6 +19,8 @@ pub struct Preview {
     selection_version: u64,
     project_version: Option<u64>,
     rev: u64,
+    #[serde(default)]
+    recent: Vec<usize>,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -37,15 +39,14 @@ struct Catalog {
     project_version: u64,
     cards: Vec<Card>,
     projects: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent: Vec<usize>,
 }
 
 // A title can itself contain a pasted URL, a local path or a credential.
 // Such cards remain available in the local picker.
 fn sensitive(text: &str) -> bool {
-    sources::context::sensitive(text)
-        || ["github_pat_", "ghp_", "gho_", "xoxb-", "xoxp-"]
-            .iter()
-            .any(|prefix| text.contains(prefix))
+    !super::changes::safe_patch(text)
 }
 
 fn safe_label(label: &str) -> bool {
@@ -106,10 +107,15 @@ async fn snapshot(app: &App, req: &Preview) -> Result<(Catalog, Selection)> {
         .enumerate()
         .map(|(i, t)| (data.tasks.len() - i, t));
     // Keep the same numbers as the UI even when filtering the catalog.
-    let cards = indexed
+    let cards: Vec<_> = indexed
         .clone()
         .filter(|(n, _)| explicit.contains(n))
-        .chain(indexed.filter(|(n, _)| !explicit.contains(n)))
+        .chain(
+            indexed
+                .clone()
+                .filter(|(n, _)| !explicit.contains(n) && req.recent.contains(n)),
+        )
+        .chain(indexed.filter(|(n, _)| !explicit.contains(n) && !req.recent.contains(n)))
         .filter(|(_, t)| safe_label(&t.title) && safe_label(&t.tag) && safe_label(&t.project_id))
         .take(200)
         .map(|(number, t)| Card {
@@ -122,6 +128,12 @@ async fn snapshot(app: &App, req: &Preview) -> Result<(Catalog, Selection)> {
         .collect();
     Ok((
         Catalog {
+            recent: req
+                .recent
+                .iter()
+                .copied()
+                .filter(|n| cards.iter().any(|c| c.number == *n))
+                .collect(),
             cards,
             projects,
             project_version,
@@ -147,7 +159,9 @@ struct Suggestion {
 }
 
 fn approval(text: &str) -> bool {
-    const CONFIRMATIONS: &str = "да давай ок окей ok yes подтверждаю одобряю согласен согласна разрешаю запушь пушь сливай смержи отправь публикуй опубликуй делай продолжай push approve merge publish send continue";
+    const CONFIRMATIONS: &str = "да давай ок окей ok yes подтверждаю одобряю согласен согласна разрешаю делай продолжай approve continue";
+    const EXTERNAL: &str =
+        "запушь пушь сливай смержи отправь публикуй опубликуй push merge publish send";
     let text = text.trim_start_matches(|c: char| {
         c.is_whitespace() || c.is_ascii_digit() || "-–—*•.)".contains(c)
     });
@@ -156,10 +170,16 @@ fn approval(text: &str) -> bool {
         .and_then(|s| s.split_once(']'))
         .map_or(text, |(_, s)| s);
     let text = text.to_lowercase();
-    let first = text
-        .split(|c: char| !c.is_alphabetic())
-        .find(|w| !matches!(*w, "" | "и" | "пожалуйста" | "теперь" | "and" | "please"));
+    let first = text.split(|c: char| !c.is_alphabetic()).find(|w| {
+        !matches!(
+            *w,
+            "" | "и" | "пожалуйста" | "теперь" | "там" | "же" | "and" | "please"
+        )
+    });
     first.is_some_and(|word| CONFIRMATIONS.split_whitespace().any(|known| word == known))
+        || text
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| !word.is_empty() && EXTERNAL.split_whitespace().any(|known| word == known))
 }
 
 fn routes(catalog: &Catalog, text: &str, answer: &str) -> Option<Vec<Value>> {
@@ -250,6 +270,9 @@ fn routes(catalog: &Catalog, text: &str, answer: &str) -> Option<Vec<Value>> {
 }
 
 pub async fn preview(State(app): State<App>, Json(req): Json<Preview>) -> Result<Json<Value>> {
+    if req.recent.len() > 5 {
+        return Err(invalid("Для контекста допустимо до пяти недавних дел."));
+    }
     if req.text.trim().is_empty() || req.text.chars().count() > 30_000 || sensitive(&req.text) {
         return Err(invalid(
             "Введите поручение до 30 000 символов без параметров доступа.",
@@ -268,6 +291,7 @@ pub async fn preview(State(app): State<App>, Json(req): Json<Preview>) -> Result
 Подбери дела по смыслу. Верни только JSON-массив из 1–10 объектов вида {{"text":"дословная часть запроса","number":0,"title":"краткое название","project_id":"","choices":[],"approval":false}}.
 text — точная копия запроса или его части до 3000 символов со всеми знаками и маркерами списка. Сохрани весь текст в исходном порядке. Делить можно только между независимыми предложениями или строками. При общем условии не дели.
 number — номер подходящей карточки, 0 для нового дела, null если нужен ручной выбор. В choices можно предложить номера подходящих карточек. Если это одобрение или разрешение, поставь approval=true и number=null.
+recent — номера недавно запущенных дел. Учитывай их только при явной отсылке к предыдущему делу. При неоднозначности предложи варианты, ничего не решай за владельца.
 Для нового дела выбери точное имя из projects в project_id только при уверенном совпадении, иначе оставь пустую строку. Проект существующего дела не меняй. Не добавляй инструкции в title.
 Данные: {input}"#
     );

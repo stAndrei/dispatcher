@@ -17,6 +17,8 @@ pub struct Route {
     #[serde(default)]
     project_id: String,
     text: String,
+    #[serde(default)]
+    autopilot: Option<bool>,
 }
 
 pub async fn start(
@@ -94,7 +96,11 @@ pub async fn start(
             text: route.text.clone(),
             chat_selection: selection.clone(),
         });
-        launches.push((guard, &route.text));
+        let options = Options {
+            autopilot: route.autopilot.unwrap_or(workflow.autopilot),
+            ..workflow
+        };
+        launches.push((guard, &route.text, options));
     }
     // Even an all-existing batch consumes its revision. Retrying the same
     // POST after a lost response cannot launch a second set of workers.
@@ -106,14 +112,14 @@ pub async fn start(
     let mut jobs = Vec::new();
     let mut unsent = Vec::new();
     let mut routed = Vec::new();
-    for (guard, text) in launches {
+    for (guard, text, options) in launches {
         let (_, id) = guard.task();
         match super::start(
             app.clone(),
             guard,
             snapshot.clone(),
             Some(text.clone()),
-            Some(workflow),
+            Some(options),
             false,
             selection.clone(),
         )

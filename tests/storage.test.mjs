@@ -29,7 +29,7 @@ test("Первый запуск переносит все пять JSON, вто�
   assert.equal(initial.chat_selection.harness,"o3_codex");
   assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
   assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
-  assert.equal(sqlite("PRAGMA user_version")[0].user_version,1);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,2);
   if (process.platform!=="win32") assert.equal((await stat(join(dir,"dispatcher.sqlite3"))).mode & 0o777,0o600);
   await api("agent",{...initial.agent.settings,browser:"chrome"});
   await api("chat-selection",{...initial.chat_selection,harness:"codex"});
@@ -89,4 +89,36 @@ test("Черновики SQLite переживают перезапуск, ра�
   await api("live/drafts",draft,403);
   assert.equal(sqlite("SELECT count(*) AS n FROM drafts")[0].n,1);
   assert.equal((await api()).data.rev,0);
+});
+
+test("Обновление SQLite с версии 1 откатывается целиком при сбое и сохраняет диалог, черновик и прерванную работу",async t=>{
+  const data={owner:"actor",rev:4,tasks:[{id:"review",title:"Сборка",messages:[["Вопрос","Итог"]]}]};
+  const request={run:81,id:"review",index:1,text:"Сверь",chat_selection:{provider:"codex",model:"",effort:""}};
+  const legacy={"chat-recovery":[{mode:"live",owner:data.owner,rev:data.rev,request}]};
+  const {dir,api,sqlite,stop,start,read}=await journal(t,{data,legacy});
+  const state=await api();
+  await api("live/drafts",{owner:data.owner,journal_key:state.journal_key,expected:"",key:"task:review",value:"Пример"},204);
+  await stop();
+  // Keep a v1 database and inject a name conflict halfway through the upgrade.
+  sqlite("DROP TRIGGER queue_superseded");
+  for (const table of ["run_checkpoints","task_events","outbox","queue_revision"]) sqlite("DROP TABLE "+table);
+  sqlite("PRAGMA user_version=1");
+  sqlite("CREATE TABLE outbox(dummy TEXT)");
+  const before=sqlite("SELECT name FROM sqlite_master ORDER BY name");
+  const failed=spawnSync(resolve("target/debug/dispatcher"),[],{timeout:4000,
+    env:{HOME:dir,PATH:process.env.PATH,DISPATCHER_DATA:dir,DISPATCHER_PORT:"0"}});
+  assert.equal(failed.status,1);
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,1);
+  assert.deepEqual(sqlite("SELECT name FROM sqlite_master ORDER BY name"),before);
+  sqlite("DROP TABLE outbox");
+  await start();
+  const restored=await api();
+  assert.deepEqual(restored.data,state.data);
+  assert.deepEqual(restored.interrupted,[request]);
+  assert.deepEqual(restored.queue,[]);
+  assert.deepEqual((await api("live/drafts")).drafts,{"task:review":"Пример"});
+  assert.equal(sqlite("PRAGMA user_version")[0].user_version,2);
+  assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
+  assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
+  assert.equal(await read("live.json"),JSON.stringify(data));
 });

@@ -8,7 +8,7 @@ const bindings = {
   edit: ["E", "Изменить дело"],
   snooze: ["B", "Выбрать срок отсрочки"],
   assign: ["A", "Делегировать"],
-  reply: ["R", "Перейти в поле чата"],
+  reply: ["R", "Перейти к ответу на вопрос агента или в чат"],
 };
 const commands = new Map(Object.entries(bindings).map(([name, [key]]) => [key, name]));
 const modifier = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform) ? "⌘" : "Ctrl";
@@ -45,8 +45,8 @@ export function shortcutHelp(singleKeys) {
     <h3>Карточка дела</h3>
     ${row(doneKeys, "Завершить дело («Готово»)")}
     ${rows("edit", "snooze", "assign", "reply")}
-    ${row("Enter", "Отправить вопрос в чате")}
-    ${row("Shift + Enter", "Новая строка в чате")}
+    ${row("Enter", "Подобрать дело в общем поле или отправить сообщение в чате")}
+    ${row("Shift + Enter", "Новая строка")}
     <label><input type="checkbox" id="single-keys" ${singleKeys ? "checked" : ""}>Одиночные клавиши</label>
     <small>Буквы, / и ? действуют вне полей ввода. В русской раскладке нажимайте те же клавиши.</small>
   </div>`;

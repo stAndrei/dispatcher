@@ -1,5 +1,7 @@
 pub mod approval;
 mod changes;
+pub mod events;
+mod idle;
 pub mod preview;
 pub mod recovery;
 mod registry;
@@ -39,17 +41,21 @@ pub struct Job {
     // Keep the browser selected when this turn was accepted.
     #[serde(skip)]
     pub browser: crate::agent::Browser,
-    chat_selection: Selection,
+    pub(crate) chat_selection: Selection,
     read_only: bool,
     run: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_at: Option<i64>,
     id: String,
-    index: usize,
+    pub(crate) index: usize,
     text: String,
     thread: String,
     stage: String,
     partial: String,
     activity: &'static str,
     approval: Option<approval::Request>,
+    #[serde(skip)]
+    pub(crate) last_question: u64,
     workflow: Option<workflow::Work>,
     #[serde(skip)]
     version: u64,
@@ -58,9 +64,15 @@ pub struct Job {
     cancelled: bool,
     result: Option<Value>,
     error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_error: Option<&'static str>,
 }
 
 impl Job {
+    pub(crate) fn question(&self) -> Option<u64> {
+        self.approval.as_ref().map(|a| a.id)
+    }
+
     pub fn active(&self, mode: &str) -> bool {
         self.mode == mode && self.stage != "finished"
     }
@@ -160,6 +172,7 @@ pub async fn start(
         read_only,
         mode: mode.clone(),
         run: guard.run,
+        scheduled_at: guard.scheduled_at,
         id: id.clone(),
         index: task.messages.len(),
         text: text.clone().ok_or_else(|| invalid("Введите вопрос"))?,
@@ -177,11 +190,13 @@ pub async fn start(
         partial: String::new(),
         activity: "",
         approval: None,
+        last_question: 0,
         version: 0,
         turn,
         cancelled: false,
         result: None,
         error: None,
+        checkpoint_error: None,
     };
     let progress = app.chats.register(job, &app.db, &d)?;
     let accepted = Json(json!({"job": &*progress.borrow()}));
@@ -192,7 +207,6 @@ pub async fn start(
             _ = control.wait_for(|turn| *turn == Turn::Stopping) => Err(STOPPED),
             result = answer(&app, (mode, id), d, text, voice, &selection, Some(&progress)) => result,
         };
-        drop(guard);
         progress.send_modify(|job| {
             job.stage = "finished".into();
             job.partial.clear();
@@ -208,11 +222,12 @@ pub async fn start(
         });
         let run = progress.borrow().run;
         app.chats.finish(run, &app.db);
+        drop(guard);
     });
     Ok(accepted)
 }
 
-pub type Progress = watch::Sender<Job>;
+pub use events::Progress;
 
 // Only an interactive request in the working journal can use tools.
 pub fn can_solve(progress: &Progress) -> bool {
@@ -254,10 +269,7 @@ pub fn activity(progress: &Progress, label: &'static str) {
 // Long polls resume from the last visible snapshot, even if several deltas
 // arrived between requests. Only the finished pair goes into the journal.
 pub fn partial(progress: &Progress, answer: &str) {
-    progress.send_modify(|job| {
-        job.advance();
-        answer.clone_into(&mut job.partial);
-    });
+    progress.partial(answer);
 }
 
 async fn answer(
@@ -285,15 +297,21 @@ async fn answer(
     } else {
         label.clone()
     };
-    let solve = progress.is_some_and(can_solve);
-    let duration = Duration::from_secs(if solve { 1800 } else { 150 });
-    let (thread, answer) = timeout(
-        duration,
-        sources::ask(original, &question, app, selection, progress),
-    )
-    .await
-    .map_err(|_| upstream("Время ожидания ответа истекло"))?
-    .map_err(upstream)?;
+    let working = progress.filter(|p| can_solve(p));
+    let request = sources::ask(original, &question, app, selection, progress);
+    let (thread, answer) = if let Some(live) = working {
+        tokio::select! {
+            biased;
+            result = request => result,
+            _ = live.inactivity.expired() => {
+                return Err(upstream("Агент не сообщал о ходе работы 30 минут. Проверьте результат перед повторной отправкой."));
+            }
+        }
+    } else {
+        timeout(Duration::from_secs(150), request)
+            .await
+            .map_err(|_| upstream("Время ожидания ответа истекло"))?
+    }.map_err(upstream)?;
     if temporary {
         if let Some(p) = progress {
             finish_consultation(p)?;
@@ -324,7 +342,7 @@ async fn answer(
     if review {
         t.review_index = Some(t.messages.len());
     }
-    if solve {
+    if working.is_some() {
         t.thread_harness = selection.harness;
         t.thread = thread;
     }
@@ -365,6 +383,7 @@ fn stop_is_scoped_to_one_active_turn_and_excludes_commit() {
         mode: "demo".into(),
         workflow: None,
         run: 42,
+        scheduled_at: None,
         id: "a".into(),
         index: 0,
         text: "Вопрос".into(),
@@ -373,11 +392,13 @@ fn stop_is_scoped_to_one_active_turn_and_excludes_commit() {
         partial: String::new(),
         activity: "",
         approval: None,
+        last_question: 0,
         version: 0,
         turn: watch::channel(Turn::Active).0,
         cancelled: false,
         result: None,
         error: None,
+        checkpoint_error: None,
     };
     assert!(!job.stop("live", 42));
     assert!(!job.stop("demo", 41));

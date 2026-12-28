@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 #[derive(Clone, Serialize)]
 pub(super) struct Request {
-    id: u64,
+    pub(super) id: u64,
     kind: &'static str,
     auto_at: Option<i64>,
     title: String,
@@ -446,6 +446,9 @@ impl Queue {
                 id: job.version,
                 ..request.clone()
             });
+            if let Some(request) = job.approval.as_ref() {
+                job.last_question = request.id;
+            }
             if let Some(request) = job.approval.as_mut()
                 && job.workflow.as_ref().is_some_and(|w| w.options.autopilot)
                 && request.recommended().is_some()

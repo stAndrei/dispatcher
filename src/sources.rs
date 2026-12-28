@@ -29,7 +29,9 @@ fn field<'a>(v: &'a Value, k: &str) -> &'a str {
 // Do not expose raw CLI messages, which may include private request data.
 fn codex_error(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
-    if message.contains("reasoning_effort")
+    if message.contains("sandbox workspace-write") || message.contains("sandbox_mode для o3") {
+        "Этот профиль O3 Codex поддерживает только рабочие поручения. Для запросов без записи выберите Codex или O3 · Claude."
+    } else if message.contains("reasoning_effort")
         || message.contains("reasoning effort")
         || message.contains("reasoning.effort")
     {
@@ -78,8 +80,9 @@ async fn cli_diagnostic(stderr: tokio::process::ChildStderr) -> &'static str {
     let mut lines = BufReader::new(stderr).lines();
     let mut reason = CODEX;
     while let Ok(Some(line)) = lines.next_line().await {
-        if line.starts_with("Error:") || line.starts_with("error:") {
-            reason = codex_error(&line);
+        let diagnostic = codex_error(&line);
+        if diagnostic != CODEX {
+            reason = diagnostic;
         }
     }
     reason
@@ -186,16 +189,18 @@ pub async fn ask(
         if let Some(dir) = &cwd {
             cmd.current_dir(dir);
         }
-        cmd.args([
-            "app-server",
-            "--stdio",
-            "-c",
-            "notify=[]",
-            "-c",
-            r#"sandbox_mode="workspace-write""#,
-            "-c",
-            r#"approval_policy="on-request""#,
-        ]);
+        cmd.args(["app-server", "--stdio", "-c", "notify=[]"]);
+        // The optional launcher owns its process policy and refuses overrides.
+        // Session::open still requires confirmation of workspace isolation,
+        // restricted network access and manual approvals before sending text.
+        if selection.harness == Harness::Codex {
+            cmd.args([
+                "-c",
+                r#"sandbox_mode="workspace-write""#,
+                "-c",
+                r#"approval_policy="on-request""#,
+            ]);
+        }
         let mut server = timeout(Duration::from_secs(20), session::Session::connect(cmd))
             .await
             .map_err(|_| "Не удалось открыть сессию. Проверьте CLI.")??;

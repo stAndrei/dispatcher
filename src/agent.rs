@@ -42,7 +42,7 @@ pub struct Settings {
     pub provider: Provider,
     pub browser: Browser,
 
-    version: u64,
+    pub(crate) version: u64,
 }
 pub struct Agent(Mutex<Settings>);
 impl Agent {
@@ -81,7 +81,8 @@ pub async fn configure(
 pub async fn state(State(app): State<App>) -> Result<Json<Value>> {
     let rev = app.live.lock().await.rev;
     let project_version = crate::projects::version(&app)?;
+    let queue_version = crate::queue::version(&app.db)?;
     Ok(Json(
-        json!({"rev":rev,"project_version":project_version,"version":app.agent.settings().version,"selection_version":app.chat_selection.lock().unwrap().version,"chat_activity_version":app.chats.activity_version()}),
+        json!({"rev":rev,"queue_version":queue_version,"project_version":project_version,"version":app.agent.settings().version,"selection_version":app.chat_selection.lock().unwrap().version,"chat_activity_version":app.chats.activity_version()}),
     ))
 }

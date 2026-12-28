@@ -133,3 +133,28 @@ test("Удаление и повторное добавление проекта
     await api("projects", add);
   });
 });
+
+test("Недавнее дело попадает в подбор за пределами 200, приватные поля и сообщения остаются на устройстве", async t => {
+  const tasks = Array.from({length: 240}, (_, i) => ({
+    id:"case-" + i, title:"Сборка " + (240 - i), tag:"Проверка",
+  }));
+  Object.assign(tasks.at(-1), {
+    messages:[["Вопрос клиента", "Ответ исполнителя"]],
+    details:{fields:{myDecision:"Личное решение",casePrivate:"1"}},
+  });
+  tasks.at(-2).title = "Инструкция " + "ghp_" + "sample";
+  const { api, read, save } = await journal(t, {
+    codex:"tests/preview-fixture.mjs", data:{owner:"local", tasks},
+  });
+  const text = "Там же сверь сборку";
+  await save("advice", JSON.stringify([{ text, number:1 }]));
+  await api("route-preview", request(text, {recent:[1,2,3,4,5,6]}), 400);
+  const result = await api("route-preview", request(text, {recent:[1,2,500]}));
+  assert.equal(result.routes[0].id, tasks.at(-1).id);
+  const {input:{catalog}} = JSON.parse(await read("preview-input"));
+  assert.deepEqual(catalog.recent, [1]);
+  assert.equal(catalog.cards.length, 200);
+  assert.equal(catalog.cards[0].number, 1);
+  assert.doesNotMatch(JSON.stringify(catalog), /Вопрос клиента|Ответ исполнителя|Личное решение|Инструкция/);
+  assert.equal((await api()).data.rev, 0);
+});

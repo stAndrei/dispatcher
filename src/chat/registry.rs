@@ -1,7 +1,7 @@
 //! Hold the journal lock only while reserving a task or merging a result.
 //! A slow turn, approval or long poll never holds the registry lock.
 use super::{
-    Job, Progress, Selection,
+    Job, Progress, Selection, events,
     recovery::{Queue, Request},
 };
 use crate::{Data, Result, Task, storage::Store};
@@ -9,9 +9,12 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
 
 const RECENT: usize = 64;
 
@@ -41,6 +44,7 @@ pub struct Activity {
 
 pub struct Registry {
     state: Mutex<State>,
+    events: Arc<AtomicU64>,
     // Leave browser connections available for new messages, approvals and Stop.
     pub long_polls: Semaphore,
 }
@@ -49,13 +53,15 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            events: Arc::new(AtomicU64::new(0)),
             long_polls: Semaphore::new(3),
         }
     }
 }
 
 pub struct Permit {
-    pub(super) run: i64,
+    pub(crate) run: i64,
+    pub(crate) scheduled_at: Option<i64>,
     registry: Arc<Registry>,
     key: (String, String),
 }
@@ -104,7 +110,7 @@ impl Registry {
         let mut registry = Self::default();
         let state = registry.state.get_mut().unwrap();
         state.recovery = Queue::load(db)?;
-        state.last_run = state.recovery.last_run();
+        state.last_run = state.recovery.last_run().max(events::recover(db)?);
         Ok(registry)
     }
 
@@ -123,15 +129,19 @@ impl Registry {
     }
 
     pub fn activity_version(&self) -> u64 {
-        self.state.lock().unwrap().activity_version
+        self.state.lock().unwrap().activity_version + self.events.load(Ordering::Relaxed)
     }
     pub fn has_live(&self) -> bool {
+        self.live_count() > 0
+    }
+    pub(crate) fn live_count(&self) -> usize {
         self.state
             .lock()
             .unwrap()
             .busy
             .keys()
-            .any(|(mode, _)| mode == "live")
+            .filter(|(mode, _)| mode == "live")
+            .count()
     }
     pub fn busy(&self, mode: &str, task: &Task) -> bool {
         self.state.lock().unwrap().busy(mode, task)
@@ -167,19 +177,20 @@ impl Registry {
         state.activity_version += 1;
         Ok(Permit {
             run,
+            scheduled_at: None,
             registry: self.clone(),
             key,
         })
     }
 
-    pub(super) fn committed_routes(&self, data: &Data, requests: Vec<Request>) {
+    pub(crate) fn committed_routes(&self, data: &Data, requests: Vec<Request>) {
         let mut state = self.state.lock().unwrap();
         for request in requests {
             state.recovery.add("live", &data.owner, data.rev, request);
         }
     }
 
-    pub(super) fn register(&self, job: Job, db: &Store, data: &Data) -> Result<Progress> {
+    pub(super) fn register(&self, job: Job, db: &Arc<Store>, data: &Data) -> Result<Progress> {
         let mut state = self.state.lock().unwrap();
         let run = job.run;
         if !job.read_only && !state.recovery.contains(run) {
@@ -194,7 +205,7 @@ impl Registry {
                 .recovery
                 .remember(db, &job.mode, &data.owner, data.rev, request)?;
         }
-        let progress = watch::channel(job).0;
+        let progress = Progress::new(job, db, &data.owner, self.events.clone())?;
         state.runs.insert(run, progress.clone());
         state.activity_version += 1;
         Ok(progress)
@@ -254,13 +265,19 @@ impl Registry {
             })
             .collect();
         Activity {
-            version: state.activity_version,
+            version: state.activity_version + self.events.load(Ordering::Relaxed),
             models,
             jobs,
         }
     }
 
-    pub(super) fn get(&self, run: i64) -> Option<Progress> {
+    pub(crate) fn queue_source(&self, id: &str, run: i64) -> Option<Job> {
+        let progress = self.get(run)?;
+        let job = progress.borrow();
+        (!job.read_only && job.active("live") && job.id == id).then(|| job.clone())
+    }
+
+    pub(crate) fn get(&self, run: i64) -> Option<Progress> {
         self.state.lock().unwrap().runs.get(&run).cloned()
     }
 

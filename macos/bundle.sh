@@ -54,7 +54,7 @@ set_key CFBundleDevelopmentRegion string ru
 set_key CFBundleShortVersionString string "$version"
 set_key CFBundleVersion string "$version"
 set_key LSMinimumSystemVersion string "$minimum"
-set_key NSMicrophoneUsageDescription string "Микрофон нужен для голосового вопроса в чате дела."
+set_key NSMicrophoneUsageDescription string "Микрофон нужен для диктовки поручений и голосовых вопросов в чате дела."
 set_key NSSpeechRecognitionUsageDescription string "Dispatcher преобразует речь в текст. Если локальное распознавание недоступно, звук может обрабатывать Apple."
 set_key NSAppTransportSecurity json '{"NSAllowsLocalNetworking":true}'
 set_key SUFeedURL string https://standrei.github.io/dispatcher/appcast.xml

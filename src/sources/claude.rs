@@ -251,9 +251,29 @@ pub(super) async fn ask(
                     approvals.queue.resolved(p, &event["request_id"]);
                 }
             }
-            "assistant" => {
+            "assistant" | "tool_progress" | "tool_use_summary" | "stream_event" | "user"
+                if !session.is_empty()
+                    && event["session_id"].as_str().is_none_or(|s| s == session) =>
+            {
                 if let Some(p) = progress {
-                    assistant(p, &event);
+                    match field(&event, "type") {
+                        "assistant" => {
+                            p.pulse();
+                            assistant(p, &event);
+                        }
+                        "tool_progress" => {
+                            p.pulse();
+                            chat::activity(p, "Claude Code выполняет действие…");
+                        }
+                        "tool_use_summary" | "user" => {
+                            p.pulse();
+                            chat::activity(p, "");
+                        }
+                        "stream_event" if event["event"]["type"] == "content_block_delta" => {
+                            p.pulse()
+                        }
+                        _ => {}
+                    }
                 }
             }
             "result" => {

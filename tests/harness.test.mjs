@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -76,6 +78,8 @@ test("O3 Claude сохраняет сессию и отдельно провер
   assert.ok(job.workflow.steps[0].active);
   assert.equal(job.approval?.kind, "command", job.error);
   assert.equal(job.approval.detail, "cargo test");
+  assert.match(job.activity,/Claude Code выполняет/);
+  assert.doesNotMatch(JSON.stringify(job), /private_tool_output/);
   assert.ok(!job.approval.auto_at && !job.approval.can_always);
   await select("o3_codex");
   const question = await respond(job, true);
@@ -102,6 +106,8 @@ test("При смене запуска Codex не передаёт иденти�
   await select("o3_codex");
   const job = await ask("Проверить код");
   assert.equal(job.chat_selection.harness, "o3_codex");
+  assert.match(job.activity,/Выполняю команду/);
+  assert.doesNotMatch(JSON.stringify(job), /private_command_output/);
   assert.notEqual(job.thread, "native-thread");
   assert.equal(job.approval?.kind, "command", job.error);
   assert.ok(!job.approval.auto_at);
@@ -123,12 +129,56 @@ test("Исполнитель учитывает замечания другог�
   const { read, select, ask, respond }=await server(t);
   await select("o3_codex","model-for-codex");
   const job=await ask("Сравнить",true,"o3_claude");
-  assert.equal(job.workflow.plan_draft,"План Codex");
+  assert.equal(job.workflow.plan_draft,"");
   assert.equal(job.workflow.plan_review,"Критика Claude");
   assert.equal(job.workflow.plan_review_failed,false);
   await select("codex");
   const done=await respond(job,true);
   assert.equal(done.result.delta.report.review,"Проверено в Claude Code");
   assert.equal(done.result.delta.report.reviewer_harness,"o3_claude");
-  assert.equal(await read("o3-calls"),"codex exec\nclaude critique\ncodex app-server\nclaude review\n");
+  assert.equal(await read("o3-calls"),"claude preflight\ncodex app-server\nclaude review\n");
+});
+
+test("Смена вопроса O3 Claude удерживает уточнение и исключает ответ за человека", {timeout:15000}, async t => {
+  const {api,read,select,ask,respond} = await server(t);
+  await select("o3_claude","sonnet");
+  const command = await ask("Проверь документ",false);
+  assert.equal(command.approval.kind,"command");
+  assert.equal(command.approval.auto_at,null);
+  assert.equal(command.workflow.autopilot,true);
+  const state = await api("live");
+  const req = {
+    action:"add", key:randomUUID(), journal_key:state.journal_key, id:command.id,
+    rev:state.data.rev, text:"Уточнение после ответа", selection_version:state.chat_selection.version,
+    at:0, agent_version:state.agent.settings.version, after_run:command.run, question:command.approval.id, workflow:{reviewer:false},
+  };
+  const queued = await api("queue",req);
+  assert.equal(queued.state,"waiting");
+  await delay(600);
+  assert.equal((await api("live")).job.approval.id,command.approval.id);
+  const question = await respond(command,true);
+  assert.equal(question.approval.kind,"input");
+  assert.notEqual(question.approval.id,command.approval.id);
+  const url = `live/chat/${question.run}`;
+  await api(url + "/takeover",{},204);
+  await api(url + "/respond",{id:command.approval.id,accept:true},409);
+  let next = await api("live");
+  for (let n=0; n<35 && next.queue[0]?.state==="waiting"; n++) {
+    await delay(50);
+    next = await api("live");
+  }
+  assert.equal(next.queue[0]?.state,"held");
+  assert.match(next.queue[0].reason,/вопрос/);
+  assert.equal(next.queue[0].text,req.text);
+  assert.equal(next.job.approval.id,question.approval.id);
+  assert.equal(next.job.approval.auto_at,null);
+  assert.deepEqual(next.job.workflow.automatic,[]);
+  const done = await respond(question,true,{0:"Локально"});
+  assert.ok(done.result,done.error);
+  assert.deepEqual(done.result.delta.report.automatic,[]);
+  const last = await api("live");
+  assert.equal(last.queue[0].state,"held");
+  assert.deepEqual(last.jobs,[]);
+  assert.doesNotMatch(JSON.stringify(last.events),/Как проверить|cargo test|private_tool_output/);
+  assert.equal(await read("o3-calls"),"claude start\n");
 });

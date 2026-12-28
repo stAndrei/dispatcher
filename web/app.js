@@ -3,9 +3,10 @@ import { esc, I, b, ib, quickAgent, cardButtons, planButton, adjacent, isReview,
 import { decisionDialog, decisionSummary, decisionContext, questionsDialog } from "./decision.js";
 import { projectOptions, routeDialog } from "./router.js";
 import { annotate } from "./annotations.js";
-import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo } from "./workflow.js";
+import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo, continuation, reviewHint } from "./workflow.js";
 import { draftsFor } from "./retro.js";
 import { closeVoice, openVoice } from "./voice.js";
+import { generalComposer, hubList, timeline, queueCard, moscowField, scheduleTime, workflowSummary } from "./hub.js";
 import { highlightShortcut, searchKeys, shortcut, shortcutHelp, showShortcutHints } from "./shortcuts.js";
 
 const a = (to, text, ic = "", cls = "") => `<a class="${cls}" href="#${esc(to)}">${I(ic)}${text}</a>`;
@@ -40,6 +41,7 @@ const statuses = {
 };
 const stat = (s) => badge(statuses[s][0], statuses[s][2], statuses[s][1]);
 const sections = {
+  hub: ["Поручения", "Activity"],
   today: ["Сегодня", "Sun"],
   inbox: ["Входящие", "Inbox"],
   important: ["Мои важные", "Star"],
@@ -203,6 +205,8 @@ const preferencesFor = t => workPreferences.get(t.id) || { reviewer: true, autop
 const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
 let interrupted = [];
 const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
+let hubFilter = "open", journalEvents = [], checkpoints = {}, queued = new Map(), queueVersion;
+const previousAnswers = new Map();
 
 const hasDialog = (t) => needsRecovery(t) || t.thread || t.messages.length || agentJobs.has(t.id) || readReplies.has(t.id);
 const chatUpdates = new Map();
@@ -227,6 +231,7 @@ const forReview = () => mode === "live" && !workQueue().length
   ? tasks.filter(t => t.s === "inbox" && eligible(t)).slice(0, 3) : [];
 const tasksDay = () => workQueue().filter((t) => t.due && t.due <= day);
 function getQueue(k) {
+  if (k === "hub") return tasks.filter(t => eligible(t) || agentJobs.has(t.id) || queued.has(t.id) || needsRecovery(t));
   if (k === "today") return workQueue();
   if (k === "closed")
     return tasks
@@ -278,7 +283,16 @@ function hydrate(result) {
   if (result.chat_selection) setChatSelection(result.chat_selection);
   if (busy === "switch" || data?.owner !== result.data.owner) {
     workPreferences.clear();
-    interrupted = [];
+    agent = undefined;
+    readReplies.clear();
+    resetHub();
+  }
+  if (mode === "live" && result.agent) setAgent(result.agent);
+  if (result.events) journalEvents = result.events;
+  if (result.checkpoints) checkpoints = result.checkpoints;
+  if (result.queue) {
+    queued = new Map(result.queue.map(item => [item.id, item]));
+    queueVersion = result.queue_version;
   }
   if (result.interrupted) interrupted = result.interrupted;
   if ("jobs" in result && result.active_models) {
@@ -286,13 +300,6 @@ function hydrate(result) {
     chatActivityVersion = result.chat_activity_version;
   }
   if (busy === "switch") chatUpdates.clear();
-  if (busy === "switch" || data?.owner !== result.data.owner) {
-    agent = undefined;
-    readReplies.clear();
-  }
-  if (mode === "live" && result.agent) {
-    setAgent(result.agent);
-  }
   data = result.data;
   if (result.drafts) selectDrafts(result.drafts);
   inheritedParents = result.parents || {};
@@ -373,6 +380,7 @@ function setAgent(next) {
     readReplies.clear();
     choices.clear();
     agentErrors.clear();
+    resetHub();
   }
   agent = next;
   if (previous && previous.access !== next.settings.access) workPreferences.clear();
@@ -382,7 +390,7 @@ async function updateAgent(patch) {
   busy = "agent";
   document.body.classList.add("busy");
   try {
-    if (patch.access && $("#msg")) $("#msg").readOnly = true;
+    if (patch.access && $("#msg, #hub-input")) $("#msg, #hub-input").readOnly = true;
     if (patch.access) await drafts.flush();
     const response = await fetch("/api/agent", {
       method: "POST",
@@ -485,7 +493,7 @@ function go(to) {
   else location.hash = to;
 }
 function topBar() {
-  return `<header class="top">${ib("menu", "Menu", "Меню", "hamb")}<nav class="mainnav">${a("today", "Диспетчер", "PanelsTopLeft", page !== "calendar" ? "active" : "")}${a("calendar", "Календарь", "CalendarDays", page === "calendar" ? "active" : "")}</nav>
+  return `<header class="top">${ib("menu", "Menu", "Меню", "hamb")}<nav class="mainnav">${a(mode === "live" ? "hub" : "today", "Диспетчер", "PanelsTopLeft", page !== "calendar" ? "active" : "")}${a("calendar", "Календарь", "CalendarDays", page === "calendar" ? "active" : "")}</nav>
  <div class="topsearch">${b("search", `<span>Найти дело или человека</span><kbd>${searchKeys}</kbd>`, "Search", "searchbtn", "Поиск")}</div><div class="right row">
  ${b("shortcuts", "<kbd>?</kbd>", "Keyboard", "ib shortcut-button", "Горячие клавиши")}
  ${routeBtn("guide", "Как работать", "BookOpen", "guidebtn quiet")}
@@ -502,7 +510,7 @@ function nav() {
     );
   return `<aside class="sidebar" aria-label="Разделы">${b("new", "Новое дело", "Plus", "primary add")}
  ${allowActions() ? b("route-work", "Дать поручение", "Split", "route-work") : ""}
- <nav>${["today", "inbox", "important", "tasks", "waiting", "verify", "later", "closed"].map(row).join("")}</nav>
+ <nav>${mode === "live" ? row("hub") : ""}${["today", "inbox", "important", "tasks", "waiting", "verify", "later", "closed"].map(row).join("")}</nav>
  <nav>${["projects", "people", "agent"].map(row).join("")}</nav>
  <div class="nav-label">Сохранённые виды</div><nav>${row("focus")}${row("replies")}${custom.map((v) => a(v.id, esc(v.name), "Bookmark", page === v.id ? "cur" : "")).join("")}</nav>
  <div class="lower"><nav>${a("health", "<span>Настройки</span>", "Radio", page === "health" ? "cur" : "")}${row("guide")}</nav>
@@ -943,7 +951,8 @@ function openPicker(anchor) {
 
 const waitingForUser = (job) => job?.approval && !job.stopping;
 const runLabel = (t) => waitingForUser(agentJobs.get(t.id)) ? "Нужен ответ"
-  : agentJobs.has(t.id) ? "В работе" : needsRecovery(t) ? "Прервано" : hasSteps(t) ? "Остались шаги" : readReplies.has(t.id) ? "Временный чат" : hasDialog(t) ? "Есть диалог" : "—";
+  : agentJobs.has(t.id) ? "В работе" : needsRecovery(t) || queued.get(t.id)?.state === "held" ? "Прервано"
+  : queued.has(t.id) ? "В очереди" : hasSteps(t) ? "Остались шаги" : readReplies.has(t.id) ? "Временный чат" : hasDialog(t) ? "Есть диалог" : "—";
 function pendingChat(t) {
   const job = agentJobs.get(t.id);
   return t.messages.length === job?.index ? job : null;
@@ -1019,6 +1028,12 @@ function composer(t) {
   const ready = readyPrompts(t);
   const show = !ready && open(t) && readPrefs("suggestions", true);
   return `<footer class="composer">
+    ${mode === "live" ? `<div class="row wrap composer-address">
+      <label for="msg">${I("MessageSquare")}Дело ${key(t)}</label>
+      ${a("hub", "Общий ввод", "ArrowLeft", "link")}
+      ${allowActions() ? b("schedule", "По времени", "AlarmClock", "textbtn") +
+        b("follow-up", "После ответа", "Clock3", "smallbtn") : ""}
+    </div>` : ""}
     ${promptActions(t, ready, show)}
     ${workflowBar(activeSelection(t) || chatSelection, workOptions(t), !!occupied(t), allowActions())}
     <div class="composebox">
@@ -1530,10 +1545,13 @@ function health() {
 function guide() {
   return title("Как работать", "Диспетчер") +
     `<section class="box background"><h2>Начните с поручения</h2>
-      <p>Нажмите «Дать поручение», выберите агента и опишите задачу. Номер дела, ссылка или название помогут найти нужную карточку.</p>
+      <p>Откройте «Поручения». В общем поле опишите задачу или продиктуйте её. Enter подберёт дело локально. При открытой карточке сообщение уходит прямо её агенту.</p>
+      <p>Фильтр «Ждут меня» собирает вопросы агента и открытые вопросы карточек. «Новые ответы» показывает результаты до просмотра в переписке.</p>
+      <p>В карточке напишите уточнение и выберите «После ответа» или «По времени». Вопросы агента требуют отдельного ответа. Отложенные запуски проверяются при работающем Диспетчере. В карточке можно перенести или отменить запуск.</p>
       <p>«Подобрать локально» работает на этом компьютере. «Подобрать с ИИ» отправляет агенту текст и краткий список дел и проектов. Проверьте предложенные карточки перед запуском.</p>
+      <p>Если ваш O3 · Codex работает только с правом записи в рабочую папку, используйте локальный подбор и выберите Codex или O3 · Claude для проверки. Проверяющий оценит условия и риски перед запуском, а затем сверит результат.</p>
       <p>В настройках добавьте проект Git. Выберите его при создании дела, чтобы работать в отдельной копии репозитория.</p>
-      <p>Второй агент оценивает план и проверяет результат. Например, поручите работу Codex, а проверку — O3 · Claude. Для проверки второй агент получит отрывки изменений в отслеживаемых файлах Git. Автопилот выбирает рекомендацию через 10 секунд. Разрешения на команды остаются за вами.</p>
+      <p>Второй агент оценивает план и проверяет результат. Например, поручите работу Codex, а проверку — O3 · Claude. Для проверки второй агент получит отрывки изменений в отслеживаемых файлах Git. Автопилот выбирает рекомендацию через 10 секунд. Чтобы перехватить управление, нажмите в карточке во время отсчёта. Разрешения на команды остаются за вами.</p>
       <p>В карточке откройте «Замечания» под ответом. Нажмите строку и добавьте комментарий. Кнопка «Позже» сохраняет черновик.</p>
       <p>Если связь прервалась, проверьте результат перед повторным запуском. Незаконченные шаги доступны в карточке.</p>
       ${routeBtn("health","Настройки","Radio")} ${b("shortcuts","Горячие клавиши","Keyboard")}
@@ -1541,7 +1559,87 @@ function guide() {
 }
 
 
+function resetHub() {
+  hubFilter = "open";
+  interrupted = [];
+  queued.clear();
+  queueVersion = undefined;
+  checkpoints = {};
+  journalEvents = [];
+  previousAnswers.clear();
+}
+
+// Display preferences contain only message counts. Neither prompts nor answers
+// leave the journal. Only the final bubble reaching the viewport marks it read.
+const readKey = id => "seen-" + journalKey + "-" + id;
+const unread = t => mode === "live" && t.messages.length > readPrefs(readKey(t.id), 0);
+let replyObserver;
+function watchReply() {
+  replyObserver?.disconnect();
+  const t = cur(), reply = [...document.querySelectorAll("#messages .bubble.bot")].at(-1);
+  if (!reply || !unread(t) || document.hidden || !window.IntersectionObserver) return;
+  const count = t.messages.length;
+  replyObserver = new window.IntersectionObserver(entries => {
+    if (!entries.some(e => e.isIntersecting) || !reply.isConnected || document.hidden || $("dialog[open]") ||
+        cur() !== t || count !== t.messages.length || !$("#dialogue")?.open) return;
+    replyObserver.disconnect();
+    try { pref(readKey(t.id), count); } catch { return; }
+    updateHubRows();
+  });
+  replyObserver.observe(reply);
+}
+
+function hubRows() {
+  const events = new Map();
+  for (const event of journalEvents) if (!events.has(event.id)) events.set(event.id, event);
+  const fresh = new Set(tasks.filter(unread).map(t => t.id));
+  return hubList(tasks, hubFilter, { chosen, key, jobs: agentJobs, queued, events, today:day, unread:t => fresh.has(t.id),
+    pending: new Set(interrupted.map(record => record.id)) });
+}
+
+function hub() {
+  const writing = allowActions();
+  const questions = decisionQueue();
+  return `<div class="hub-shell${chosen ? " viewing" : ""}">
+    <section class="hub-list">
+      <div class="row between wrap hub-heading"><h1>Поручения</h1>
+        ${chosen ? routeBtn("hub", "Общий ввод", "ArrowLeft", "smallbtn") : b("new","Новое дело","Plus","smallbtn")}
+      </div>
+      ${questions.length ? b("resolve-questions", "Ответить на вопросы карточек · " + questions.length, "MessageSquare", "textbtn") : ""}
+      <div id="hub-rows">${hubRows()}</div>
+      ${!tasks.length ? `<div class="welcome hub-start">
+        <h2>Начните с одного дела</h2>
+        <p>Создайте карточку для себя или опишите поручение в общем поле. План, вопросы и результат останутся в деле.</p>
+        <div class="row wrap">${b("new", "Новое дело", "Plus")}${writing ? b("route-work", "Дать поручение", "Split") : ""}</div>
+        ${b("demo", "Посмотреть примеры", "BookOpen", "textbtn")}</div>` : ""}
+    </section>
+    ${chosen ? "" : `<div class="hub-composer">${generalComposer(chatSelection, writing ? drafts.work("route").read() || "" : "", writing)}</div>
+      <section class="hub-log"><div class="row between"><h2>Журнал</h2><small>МСК</small></div>
+        ${timeline(journalEvents, task, key, day)}</section>`}
+  </div>`;
+}
+
+function restoreHubFocus(slot, focus) {
+  if (!slot || !focus) return;
+  const next = [...slot.querySelectorAll("button, a")].find(el =>
+    focus.dataset.do ? el.dataset.do === focus.dataset.do : el.href === focus.href);
+  next?.focus({ preventScroll:true });
+}
+
+// Streaming updates should never replace the general draft, move the caret or dismiss a question.
+function updateHubRows() {
+  const slot = $("#hub-rows");
+  if (!slot) return;
+  const focus = slot.contains(document.activeElement) ? document.activeElement : null;
+  const markup = hubRows();
+  if (slot.lastRows === markup) return;
+  slot.lastRows = markup;
+  slot.innerHTML = markup;
+  restoreHubFocus(slot, focus);
+}
+
 function center() {
+  if (page === "hub") return hub();
   if (page === "calendar") return calendar();
   if (isDay(page)) return dailyContent();
   if (complex()) return { inbox, people, health, guide }[page]();
@@ -1657,8 +1755,13 @@ function restorePanels(panels) {
 }
 function render(keep = false) {
   const openingChat = !keep || scrollKey !== chosen;
-  const input = keep && scrollKey === chosen && document.activeElement.id === "msg" ? $("#msg") : null;
+  const input = keep && scrollKey === chosen && document.activeElement.matches("#msg, #hub-input") ? document.activeElement : null;
   const selection = input && [input.selectionStart, input.selectionEnd, input.selectionDirection];
+  const enteringHub = page === "hub" && !chosen && !$("#hub-input");
+  const hubFocus = keep && scrollKey === chosen && page === "hub" &&
+    document.activeElement.closest(".hub-list button, .hub-list a, .hub-log a");
+  const listPosition = keep ? $(".hub-list")?.scrollTop : 0;
+  const logPosition = keep ? $(".hub-log")?.scrollTop : 0;
   const approvalInput = keep && scrollKey === chosen && $("#chat-approval :focus");
   const t = cur(),
     side = $(".sidebar")?.scrollTop || 0,
@@ -1699,14 +1802,21 @@ function render(keep = false) {
   document.querySelectorAll(".kanban,.tablewrap").forEach((el, i) => (el.scrollLeft = scroll[i] || 0));
   if ($(".schedule,.leftpane")) $(".schedule,.leftpane").scrollTop = position || 0;
   if (profile && profile === $("#people-list")?.dataset.selected) $(".reader").scrollTop = profileScroll;
-  if (openingChat && t && (pendingChat(t) || page === "agent")) {
+  if (openingChat && t && (pendingChat(t) || page === "agent" || page === "hub" && unread(t))) {
     if (pendingChat(t)?.approval) scrollApproval();
     else scrollChat();
   }
+  watchReply();
   if (approvalInput?.isConnected) approvalInput.focus({ preventScroll: true });
-  if (selection && $("#msg")) {
-    $("#msg").focus({ preventScroll: true });
-    $("#msg").setSelectionRange(...selection);
+  if ($(".hub-list")) $(".hub-list").scrollTop = listPosition || 0;
+  if ($(".hub-log")) $(".hub-log").scrollTop = logPosition || 0;
+  restoreHubFocus($(".hub-shell"), hubFocus);
+  if (selection && $("#" + input.id)) {
+    const restored = $("#" + input.id);
+    restored.focus({ preventScroll: true });
+    restored.setSelectionRange(...selection);
+  } else if (enteringHub && !$("#modal").open && innerWidth > 700) {
+    $("#hub-input")?.focus({ preventScroll: true });
   }
 }
 function route(keep = false, preview = "") {
@@ -1717,9 +1827,9 @@ function route(keep = false, preview = "") {
   if (isDay(prior) && $("#center"))
     dayPositions[prior] = { chosen, scroll: $("#center").scrollTop, expanded: !!$("#extra")?.open, groups: dayGroups() };
   page =
-    Object.hasOwn(sections, next) || views.includes(next) || custom.some((c) => c.id === next)
+    (Object.hasOwn(sections, next) && (next !== "hub" || mode === "live")) || views.includes(next) || custom.some((c) => c.id === next)
       ? next
-      : "today";
+      : mode === "live" ? "hub" : "today";
   if (page !== "people") peopleQuery = "";
   const saved = custom.find((v) => v.id === page);
   if (custom.some((v) => v.id === prior) && page === "tasks") clearFilters();
@@ -1738,7 +1848,7 @@ function route(keep = false, preview = "") {
   const list = queueIds();
   const savedDay = dayPositions[page];
   chosen =
-    complex() || id === "none"
+    complex() || id === "none" || page === "hub" && !task(id)
       ? ""
       : task(id)
         ? id
@@ -1760,14 +1870,14 @@ function route(keep = false, preview = "") {
     if (group) group.open = true;
   }
   if (id && id !== "none" && !keep && innerWidth > 900) {
-    $(".taskrow.sel, tr.highlight, .tile.selected, .gline.selected, .mailrow.sel")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    $(".taskrow.sel, .hub-task.sel, tr.highlight, .tile.selected, .gline.selected, .mailrow.sel")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   if (page === "calendar" && m && innerWidth <= 700) $(".briefing")?.scrollIntoView();
   if ((page === "people" || page === "inbox") && part && innerWidth <= 700) $(".reader")?.scrollIntoView();
 }
 function navigate() {
   if (busy || (dirty && !confirm("Выйти без сохранения заметок?"))) {
-    history.replaceState(null, "", currentHash || "#today");
+    history.replaceState(null, "", currentHash || (mode === "live" ? "#hub" : "#today"));
     if ($("#date")) $("#date").value = calendarDay;
     return;
   }
@@ -2054,7 +2164,14 @@ function showMode() {
 }
 function workState(t) {
   const job = pendingChat(t);
-  return (readOnly() ? "" : interruptions(interrupted, t.id)) +
+  const old = previousAnswers.get(t.id);
+  const recalled = old?.length ? `<section class="work-plan interrupted">
+    <strong>Предыдущий вопрос закрыт или изменился</strong>
+    <small>Текст остался только в этом окне. Проверьте историю. Повторной отправки не было.</small>
+    ${old.map(entry => `<p>${esc(entry.question)}</p><blockquote class="textblock">${esc(entry.value)}</blockquote>`).join("")}
+    ${b("clear-answers", "Убрать", "X", "textbtn")}</section>` : "";
+  return recalled + (readOnly() ? "" : interruptions(interrupted, t.id, checkpoints) + queueCard(queued.get(t.id))) +
+    (job?.checkpoint_error ? hint(esc(job.checkpoint_error), "ClockAlert", "warn") : "") +
     planPanel(t, job, allowActions() && !occupied(t));
 }
 
@@ -2065,6 +2182,8 @@ async function takeOver(job) {
     const r = await fetch(`/api/${mode}/chat/${job.run}/takeover`, { method:"POST", headers:{"X-Dispatcher":"local"} });
     if (!r.ok) throw Error();
     if (agentJobs.get(job.id) === job) {
+      job.workflow.autopilot = false;
+      if (job.approval) job.approval.auto_at = null;
       job.panel?.querySelector(".auto-timer")?.remove();
     }
   } catch {
@@ -2088,22 +2207,159 @@ async function dismissRun(record) {
   }
 }
 
-function routeWork(projects, projectVersion) {
+// A disconnected POST can be committed. Re-read the queue and keep this
+// dialog's idempotency key if the server hasn't confirmed the outcome yet.
+async function changeQueue(change) {
+  let result;
+  try {
+    result = await apiRequest("queue", { journal_key: journalKey, ...change }, AbortSignal.timeout(15000));
+  } catch (error) {
+    if (error.status && error.status < 500) throw error;
+  }
+  try {
+    const latest = await fetchJournal();
+    if (latest.data.rev >= data.rev) hydrate(latest);
+    const row = latest.queue?.find(item => item.key === change.key);
+    if (!result && change.action === "add" && row) result = row;
+  } catch {
+    throw Error("Не удалось сверить очередь. Обновите журнал перед повтором.");
+  }
+  if (!result) throw Error("Нет подтверждения. Проверьте очередь и переписку перед повторной отправкой.");
+  return result;
+}
+
+function scheduleDialog(t, action) {
+  if (!allowActions() || !t) return;
+  const item = queued.get(t.id);
+  const adjust = action === "queue-edit", remove = action === "queue-remove";
+  const follow = action === "follow-up", timed = !follow && !remove;
+  const job = pendingChat(t);
+  if ((adjust || remove) !== !!item || (adjust && item.state !== "waiting") ||
+      (follow && !job?.run) || (!item && occupied(t) && !job?.run)) return toast("Обновите журнал и проверьте очередь.");
+  const text = item?.unreadable ? item.reason : item?.text || $("#msg").value.trim();
+  if (!text) {
+    toast("Напишите поручение в поле дела.");
+    return $("#msg").focus();
+  }
+  const after = job?.run || 0, question = job?.approval?.id ?? null;
+  const queueKey = item?.key || crypto.randomUUID(), revision = data.rev, version = chatSelection.version;
+  const agentVersion = agent.settings.version;
+  const workflow = after ? {
+    reviewer: job.workflow?.reviewer ?? true, reviewer_harness: job.workflow?.reviewer_harness || null,
+    autopilot: false,
+  } : preferencesFor(t);
+  if (!item && !after && !isReview(text) && requireReviewer(t)) return;
+  const now = () => Math.floor(Date.now() / 1000);
+  const inHours = n => moscowField(Math.ceil((now() + n * 3600) / 60) * 60);
+  const held = item?.state === "held";
+  const label = remove ? held ? "Убрать из очереди" : "Отменить запуск" :
+    adjust ? "Перенести запуск" : follow ? "Поставить в очередь" : "Запланировать";
+  modal(label,
+    `<strong>${key(t)} · ${esc(t.title)}</strong>
+    <p class="textblock">${esc(text)}</p>
+    ${timed ? `<label>Время запуска · МСК
+      <input type="datetime-local" id="schedule-at" required value="${item?.at > now() ? moscowField(item.at) : inHours(2)}">
+      </label>
+      <div class="row wrap">${[1,2,24].map(h => `<button type="button" class="btn smallbtn" data-hours="${h}">Через ${h} ч</button>`).join("")}</div>
+      <small>Если Диспетчер закрыт, проверка срока пройдёт при следующем запуске.</small>` : ""}
+    ${!item ? `<p>${assistantName(t)} · ${workflowSummary({...workflow, harness:harness(t)})}</p>` : ""}
+    ${!remove && (item ? item.after_run : after) ? "<p>Уточнение пойдёт отдельным сообщением после текущего хода. На открытый вопрос ответьте отдельно в карточке.</p>" : ""}
+    ${remove ? "<p>Текст исчезнет из очереди. Уже выполняемое поручение продолжит работу.</p>" : ""}
+    <p id="schedule-error" class="failure" role="alert"></p>`,
+    b("dismiss", "Назад", "", "quiet") + `<button type="button" id="schedule-save" class="btn primary">${label}</button>`);
+  const save = $("#schedule-save"), field = $("#schedule-at"), error = $("#schedule-error");
+  const hours = [...document.querySelectorAll("#modal [data-hours]")];
+  for (const button of hours) button.onclick = () => field.value = inHours(+button.dataset.hours);
+  save.onclick = async () => {
+    if (busy || save.disabled) return;
+    const at = timed ? scheduleTime(field.value) : 0;
+    if (timed && at <= now()) return error.textContent = "Выберите время в будущем.";
+    const current = pendingChat(t);
+    if (!item && (revision !== data.rev || version !== chatSelection.version || agentVersion !== agent.settings.version ||
+        after !== (current?.run || 0) || question !== (current?.approval?.id ?? null)))
+      return error.textContent = "Состояние изменилось. Проверьте дело и время запуска заново.";
+    busy = "queue";
+    save.disabled = true;
+    if (field) field.disabled = true;
+    for (const button of hours) button.disabled = true;
+    try {
+      const result = await changeQueue(item ? {
+        action: remove ? "cancel" : "reschedule", key:queueKey, version:item.version, ...(remove ? {} : {at}),
+      } : {
+        action:"add", id:t.id, key:queueKey, rev:revision, text, at, after_run:after, question, workflow,
+        selection_version:version, agent_version:agentVersion,
+      });
+      if (!item && chatDrafts[t.id]?.trim() === text) delete chatDrafts[t.id];
+      workPreferences.delete(t.id);
+      dismiss();
+      render(true);
+      $("#work-state")?.scrollIntoView({block:"nearest"});
+      toast(remove ? "Запись убрана из очереди" : result.state === "held" ? "Проверьте очередь дела" :
+        result.state === "sent" ? "Поручение уже отправлено" : "Поручение в очереди");
+    } catch (e) {
+      if ($("#modal").open) error.textContent = e.message;
+      else toast(e.message);
+    } finally {
+      busy = "";
+      save.disabled = false;
+      if (field) field.disabled = false;
+      for (const button of hours) button.disabled = false;
+    }
+  };
+}
+
+function routeWork(projects, projectVersion, kickoff) {
   if (!allowActions()) return;
   if (dirty) return toast("Сначала сохраните заметки встречи");
   document.body.classList.remove("showmenu");
-  const draft = drafts.work("route"), revision = data.rev;
+  const draft = drafts.work("route"), revision = data.rev, agentVersion = agent.settings.version;
   let version = chatSelection.version, uncertain = false;
-  const stale = () => version !== chatSelection.version || revision !== data.rev;
+  const stale = () => version !== chatSelection.version || revision !== data.rev || agentVersion !== agent.settings.version;
   routeDialog(draft.read() || "", tasks, {
-    modal, key, toast, projects, harness:harness(null), onDraft:draft.write,
-    async preview(text, harness) {
+    modal, key, toast, projects, kickoff, harness:harness(null), events:journalEvents,
+    onDraft(value) {
+      draft.write(value);
+      if ($("#hub-input")) $("#hub-input").value = value;
+    },
+    stateFor: t => runLabel(t) === "—" ? statuses[t.s][0] : runLabel(t),
+    activeJob: id => agentJobs.get(id), isQueued: id => queued.has(id),
+    openTask(id) {
+      if (!task(id)) return toast("Обновите журнал.");
+      dismiss();
+      go("hub/" + id);
+    },
+    async preview(text, harness, recent = []) {
       if (busy || stale() || !allowActions()) throw Error("Обновите журнал перед подбором.");
       const result = await apiRequest("route-preview", {
-        text, harness, selection_version: version, rev: revision, project_version: projectVersion,
+        text, harness, recent, selection_version: version, rev: revision, project_version: projectVersion,
       });
       if (stale()) throw Error("Журнал изменился. Проверьте поручения заново.");
       return result;
+    },
+    async schedule(row, {harness:launcher, reviewer, reviewer_harness, autopilot, key:queueKey, at, after_run, question}) {
+      if (busy || stale() || uncertain || !allowActions()) throw Error("Обновите журнал и проверьте назначение.");
+      const switching = !after_run && launcher !== harness(null);
+      busy = "queue";
+      try {
+        if (switching) {
+          version = await persistSelection(defaultSelection(launcher), version);
+          if (stale()) throw Error("Обновите журнал и проверьте назначение.");
+        }
+        const result = await changeQueue({
+          ...row, action:"add", key:queueKey, at, after_run, question:question ?? null, rev:revision,
+          selection_version:version, project_version:projectVersion, agent_version:agentVersion,
+          workflow:{reviewer, reviewer_harness, autopilot},
+        });
+        uncertain = true;
+        draft.write("");
+        dismiss();
+        busy = "";
+        go("hub/" + result.id);
+        toast(result.state === "held" ? "Проверьте очередь дела" : "Поручение в очереди");
+      } catch (error) {
+        if (switching) render(true);
+        throw error;
+      } finally { busy = ""; }
     },
     async send(routes, {harness:launcher, reviewer, reviewer_harness, autopilot}) {
       if (busy || uncertain || stale())
@@ -2132,7 +2388,7 @@ function routeWork(projects, projectVersion) {
         draft.write(result.unsent.map(row => "- " + row.text).join("\n"));
         dismiss();
         busy = "";
-        go("agent/" + (result.unsent[0]?.id || result.routed[0]));
+        go("hub/" + (result.unsent[0]?.id || result.routed[0]));
         toast(result.unsent.length ? "Не запущено поручений · " + result.unsent.length : "Запущено поручений · " + result.jobs.length);
       } catch (e) {
         if (switching) render(true);
@@ -2169,6 +2425,15 @@ function discuss(t, index, plan) {
 function updateAgentControls() {
   const active = agentJobs.get(chosen);
   const blocked = !!occupied(cur());
+  const later = $('[data-do="schedule"]'), follow = $('[data-do="follow-up"]');
+  if (later) {
+    const item = queued.get(chosen);
+    const job = pendingChat(cur());
+    later.hidden = !!item;
+    later.disabled = blocked && (!job?.run || !!job.stopping);
+    follow.hidden = !!item || !job?.run || !!job.stopping;
+    $("#msg").placeholder = item ? "Сообщение в дело" : job?.run ? "Уточнение для следующего хода" : "Что нужно сделать?";
+  }
   const repair = $(".repair-tools");
   if (cur() && $(".work-options")) {
     const options = workOptions(cur());
@@ -2241,6 +2506,7 @@ function updateChat(id) {
     line.textContent = agentJobs.has(id) || needsRecovery(t) || hasSteps(t) ? label + " · " : "";
   const count = $('.sidebar [href="#agent"] .n');
   if (count) count.textContent = tasks.filter(hasDialog).length || "";
+  updateHubRows();
 }
 
 function scrollChat() {
@@ -2266,6 +2532,7 @@ function approvalField(q, index) {
 
 function approvalPanel(request, job) {
   const panel = document.createElement("fieldset");
+  const owner = data.owner, scope = journalKey, journal = mode;
   panel.dataset.id = request.id;
   panel.setAttribute("aria-labelledby", "approval-title");
   const accept = request.kind === "input" ? "Отправить ответ" : "Разрешить один раз";
@@ -2281,11 +2548,22 @@ function approvalPanel(request, job) {
       ${request.can_always ? b("approve-always:" + request.id, "Разрешить всегда") : ""}
       ${b("approve:" + request.id, accept, "", "primary")}
     </div>`;
-  if (request.auto_at) {
-    const interrupt = () => { if (job.approval?.id === request.id) void takeOver(job); };
-    panel.addEventListener("pointerdown", interrupt, {once:true});
-    panel.addEventListener("keydown", interrupt, {once:true});
-  }
+  // Never carry a reply over to a replacement question. Browser-only text
+  // survives navigation between cases. Passwords and tool forms never do.
+  if (request.kind === "input") panel.retain = () => {
+    if (panel.sending || panel.sent || panel.retained || mode !== journal || journalKey !== scope ||
+        data.owner !== owner || !task(job.id)) return;
+    const values = request.questions.flatMap((q,i) => {
+      if (q.secret) return [];
+      const value = panel.querySelector("#answer-" + i).value;
+      return value.trim() ? [{ question:q.question, value }] : [];
+    });
+    if (values.length) {
+      previousAnswers.set(job.id, [...previousAnswers.get(job.id) || [], ...values]);
+      panel.retained = true;
+      toast(key(task(job.id)) + " · Вопрос изменился. Ваш текст остался в этом окне.");
+    }
+  };
   panel.querySelectorAll(".approval-pick").forEach((option) => {
     option.onclick = () => {
       const input = panel.querySelector("#answer-" + option.dataset.answer);
@@ -2299,6 +2577,7 @@ function approvalPanel(request, job) {
 function syncApproval(job = agentJobs.get(chosen)) {
   const request = job?.approval;
   // Keep this node outside the streaming reply. In-progress answers stay in memory only.
+  if (job?.panel && job.panel.dataset.id !== String(request?.id)) job.panel.retain?.();
   if (request && job.panel?.dataset.id !== String(request.id)) {
     if (job.id === chosen) closeVoice();
     job.panel = approvalPanel(request, job);
@@ -2348,6 +2627,7 @@ async function respondToApproval(id, action) {
   const error = panel.querySelector(".failure");
   error.textContent = "";
   panel.disabled = true;
+  panel.sending = true;
   try {
     const response = await fetch(`/api/${mode}/chat/${job.run}/respond`, {
       method: "POST", headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
@@ -2357,10 +2637,16 @@ async function respondToApproval(id, action) {
     else if (!response.ok) {
       panel.disabled = false;
       error.textContent = (await response.text()).slice(0, 250) || "Проверьте ответы.";
-    }
+    } else panel.sent = true;
   } catch {
     panel.disabled = false;
     error.textContent = "Не удалось передать ответ. Проверьте соединение.";
+  } finally {
+    panel.sending = false;
+    if (!panel.sent && (job.panel !== panel || agentJobs.get(job.id) !== job)) {
+      panel.retain?.();
+      updateChat(job.id);
+    }
   }
 }
 
@@ -2442,7 +2728,10 @@ function reconcileChatUpdates() {
 
 function finishJob(job) {
   if (agentJobs.get(job.id) !== job) return;
+  job.panel?.retain?.();
   agentJobs.delete(job.id);
+  // A queued continuation can have taken this slot before the last long poll returned.
+  chatActivityVersion = undefined;
   delete activeModels[job.id];
   if (chosen === job.id && (job.chat_selection?.harness || "codex") !== harness()) render(true);
   else if (chosen === job.id) fillModels();
@@ -2462,9 +2751,22 @@ function finishJob(job) {
   }).catch(() => toast(notice));
 }
 
+function requireReviewer(t) {
+  const message = reviewHint(harness(t), preferencesFor(t));
+  if (message) {
+    toast(message);
+    $("#reviewer-harness")?.focus();
+  }
+  return message;
+}
+
 async function sendChat(t, text, resumed, { keepDraft = false, voice = false } = {}) {
   const id = t.id;
   const verify = isReview(text);
+  if (!resumed && !verify && allowActions()) {
+    const error = requireReviewer(t);
+    if (error) return {error};
+  }
   const job = { action: "ask", id, text, index: t.messages.length, stage: "sending", chat_selection: selectionSnapshot(t), ...resumed };
   agentJobs.set(id, job);
   let follow = false, shown, approvalId, activity, workflowState;
@@ -2528,6 +2830,7 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false } =
       reconcileChatUpdates();
       if (append) {
         $("#messages").insertAdjacentHTML("beforeend", chatPair(delta.message, job.index));
+        watchReply();
       }
     }
     if (voice && chosen === id && $("#voice").open) {
@@ -2565,7 +2868,10 @@ function agentError(err, action) {
 }
 
 async function ask(t, action = "ask") {
-  if (occupied(t)) return toast("В этом деле уже идёт запрос. Можно работать с другими делами.");
+  if (occupied(t)) {
+    if (action === "ask" && allowActions() && pendingChat(t)?.run && !queued.has(t.id)) return scheduleDialog(t, "follow-up");
+    return toast("В этом деле уже идёт запрос. Можно работать с другими делами.");
+  }
   if (action === "verify")
     return sendChat(t, "Проверить", undefined, { keepDraft: true });
   const text = action === "ask" ? $("#msg").value.trim() : undefined;
@@ -2615,7 +2921,7 @@ function handle(command, button) {
       if (!waiting.length) return;
       const next = waiting[(waiting.findIndex((job) => job.id === chosen) + 1) % waiting.length];
       if (chosen === next.id && $("#chat-approval")?.getClientRects().length) return scrollApproval();
-      return go("tasks/" + next.id);
+      return go((page === "hub" ? "hub/" : "tasks/") + next.id);
     }
     case "approve":
     case "approve-always":
@@ -2656,7 +2962,7 @@ function handle(command, button) {
           chosen = "";
           $("#root").replaceChildren();
           $("#toast").hidden = true;
-          history.replaceState(null, "", "#today");
+          history.replaceState(null, "", mode === "live" ? "#hub" : "#today");
           route();
         })
         .catch((e) => {
@@ -2685,15 +2991,50 @@ function handle(command, button) {
     case "save-project":
       return saveProject(n);
     case "route-work":
-      return withProjects(routeWork);
+      return withProjects((projects, version) => routeWork(projects, version));
+    case "hub-filter":
+      hubFilter = n;
+      return updateHubRows();
+    case "hub-voice":
+      return openVoice("Общий ввод", text => {
+        const input = $("#hub-input");
+        if (!input || !allowActions()) return;
+        const value = input.value + (input.value ? "\n" : "") + text;
+        input.value = value;
+        drafts.work("route").write(value);
+        input.focus();
+      }, "", true);
+    case "intake":
+      if (n !== "history" && !$("#hub-input").value.trim()) {
+        $("#hub-input").focus();
+        return toast("Напишите поручение или вопрос.");
+      }
+      return withProjects((projects, version) => routeWork(projects, version, n));
+    case "follow-up":
+    case "schedule":
+    case "queue-edit":
+    case "queue-remove":
+      return scheduleDialog(t, op);
+    case "queue-copy": {
+      const item = queued.get(t.id);
+      if (item?.state === "held") fillPrompt(t, item.text);
+      return;
+    }
+    case "clear-answers":
+      previousAnswers.delete(t.id);
+      return updateChat(t.id);
     case "takeover":
       return takeOver(pendingChat(t));
     case "annotate":
     case "annotate-plan":
       return discuss(t, n, op === "annotate-plan");
+    case "continue-run":
     case "recover": {
       const record = interrupted.find(r => r.id === t.id && String(r.run) === n);
-      if (record) fillPrompt(t, record.text);
+      if (record) {
+        const text = op === "recover" ? record.text : continuation(record, checkpoints[n]);
+        if (text) fillPrompt(t, text);
+      }
       return;
     }
     case "dismiss-run":
@@ -3008,6 +3349,13 @@ function handle(command, button) {
     }
   }
 }
+function reclaimQuestion(event) {
+  if (!event.target.closest(".sheet")) return;
+  const job = agentJobs.get(chosen);
+  if (job?.approval?.auto_at) void takeOver(job);
+}
+document.addEventListener("pointerdown", reclaimQuestion, true);
+document.addEventListener("keydown", reclaimQuestion, true);
 document.addEventListener("click", (e) => {
   const action = e.target.closest("[data-do]"),
     anchor = e.target.closest('a[href^="#"]');
@@ -3071,6 +3419,7 @@ document.addEventListener("input", (e) => {
     chatDrafts[chosen] = el.value;
     sizePrompt();
   }
+  if (el.id === "hub-input" && allowActions()) drafts.work("route").write(el.value);
   if (el.id === "find") lookup(el.value);
   if (el.id === "find-person") {
     peopleQuery = el.value;
@@ -3095,6 +3444,7 @@ function moveSelection(step) {
 document.addEventListener("keydown", (e) => {
   if (busy || !data || $("#voice").open || e.isComposing || e.defaultPrevented) return;
   if (e.key === "Escape") {
+    if (e.target.id === "hub-input") return e.target.blur();
     if ($("#modal").open) return;
     if (e.target.closest("#prompt-list, [data-do=suggestions]") && !$("#prompt-list").hidden) return showPrompts(false);
     if (document.body.classList.contains("showmenu")) document.body.classList.remove("showmenu");
@@ -3107,6 +3457,10 @@ document.addEventListener("keydown", (e) => {
     if (e.target.closest("a[href]")) return;
     // Never submit a form or chat draft when the user intended to finish the card.
     e.preventDefault();
+  } else if (e.target.id === "hub-input" && e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    if (!e.repeat) handle("intake:local");
+    return;
   } else if (e.target.id === "msg" && e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     if (!e.repeat) ask(cur());
@@ -3123,7 +3477,14 @@ document.addEventListener("keydown", (e) => {
   if (["done", "edit", "snooze", "assign", "reply"].includes(command)) {
     if (!cur() || !$(".sheet")?.getClientRects().length || document.body.classList.contains("showmenu")) return;
     if (command === "done") return $('.quick-actions [data-do^="done:"]')?.click();
-    if (command === "reply") return $("#msg").focus();
+    if (command === "reply") {
+      const field = $("#chat-approval input, #chat-approval select");
+      if (!field) return $("#msg").focus();
+      const job = pendingChat(cur());
+      if (job?.approval?.auto_at) void takeOver(job);
+      scrollApproval();
+      return field.focus({ preventScroll:true });
+    }
     if (command !== "edit") return $(`.quick-actions [data-do="${command}"]`)?.click();
   }
   handle(command);
@@ -3163,7 +3524,7 @@ let checking = false;
 async function refreshScheduled(checkAgent = false) {
   const ready = () => data && !document.hidden && !busy && !dirty && !drag &&
     !$(".divider.moving") && !$("dialog[open]") &&
-    !document.activeElement.matches("input, textarea:not(#msg), select");
+    !document.activeElement.matches("input, textarea:not(#msg, #hub-input), select");
   if (checking || !ready()) return;
   checking = true;
   const before = data, previous = agent;
@@ -3177,14 +3538,15 @@ async function refreshScheduled(checkAgent = false) {
       if (current() && registry?.dataset.version && state.project_version !== undefined &&
           Number(registry.dataset.version) !== state.project_version)
         void loadProjects(registry);
-      const journalUnchanged = mode === "demo" || (state.rev === data.rev && state.version === agent?.settings.version);
+      const journalUnchanged = mode === "demo" || (state.rev === data.rev && state.version === agent?.settings.version &&
+        (!allowActions() || state.queue_version === queueVersion));
       if (!current() || journalUnchanged && state.selection_version === chatSelection.version &&
         state.chat_activity_version === chatActivityVersion) return;
     }
     const latest = await fetchJournal();
     if (!current() || latest.data.rev < data.rev) return;
     if (before.rev !== latest.data.rev || day !== latest.today || latest.chat_selection?.version > chatSelection.version ||
-      latest.chat_activity_version !== chatActivityVersion ||
+      latest.chat_activity_version !== chatActivityVersion || latest.queue_version !== queueVersion ||
       agent?.settings.version !== latest.agent?.settings.version ||
       JSON.stringify(interrupted) !== JSON.stringify(latest.interrupted || [])) {
       undoItem = null;
@@ -3196,10 +3558,20 @@ async function refreshScheduled(checkAgent = false) {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) void drafts?.flush();
-  else refreshScheduled();
+  else {
+    watchReply();
+    refreshScheduled();
+  }
 });
+window.addEventListener("storage", event => {
+  if (event.key?.startsWith("dispatcher-local-seen-" + journalKey + "-")) updateHubRows();
+});
+document.addEventListener("close", watchReply, true);
 setInterval(elapsedTime, 1000);
-setInterval(refreshScheduled, 60000);
+setInterval(() => {
+  if (!document.hidden && agentJobs.size) updateHubRows();
+  refreshScheduled();
+}, 60000);
 setInterval(() => refreshScheduled(true), 4000);
 window.addEventListener("hashchange", navigate);
 document.documentElement.classList.toggle("dark", readPrefs("dark", false));

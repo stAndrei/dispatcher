@@ -2,7 +2,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { journal } from "./request-fixture.mjs";
-import { workflowBar, etaText, planPanel, reviewNote, interruptions } from "../web/workflow.js";
+import { workflowBar, etaText, planPanel, reviewNote, interruptions, continuation } from "../web/workflow.js";
+
+test("Черновик продолжения сохраняет исходный запрос, без закрытых шагов и сведений о разрешении", () => {
+  const record={id:"case", run:31, text:"Проверь сборку"};
+  const info={stage:"Подготовка", answer:"Не проверен", approval:"Прежнее разрешение",
+    steps:[{done:true,text:"Собрать"}, {done:false,text:"Проверить"}]};
+  const text=continuation(record,info);
+  for(const part of [record.text, info.stage, "Проверить"]) assert.ok(text.includes(part));
+  assert.doesNotMatch(text,/Собрать|Не проверен|Прежнее разрешение/);
+  assert.match(interruptions([record],record.id,{31:info}),/continue-run:31/);
+  assert.equal(continuation({...record,text:"x".repeat(3000)},info),"");
+  assert.equal(continuation(record,undefined),"");
+});
 
 async function start(ctx, text, workflow) {
   const { job } = await ctx.api("live", {action:"ask", id:"review", rev:(await ctx.api()).data.rev, text, background:true, workflow}, 202);
