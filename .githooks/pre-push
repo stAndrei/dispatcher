@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+# Check the full history, including files removed from the latest snapshot.
+set -- --history
+if [ "$(git config --local --bool --get dispatcher.checkAuthor || true)" = true ]; then
+    set -- "$@" --check-author
+fi
+deny=$(git config --local --get dispatcher.denyFile || true)
+if [ -n "$deny" ]; then
+    set -- "$@" --deny-file "$deny"
+fi
+exec python3 -I scripts/privacy.py "$@"

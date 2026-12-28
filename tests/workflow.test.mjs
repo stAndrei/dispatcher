@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { journal } from "./request-fixture.mjs";
+import { workflowBar, etaText, planPanel, reviewNote, interruptions } from "../web/workflow.js";
+
+async function start(ctx, text, workflow) {
+  const { job } = await ctx.api("live", {action:"ask", id:"review", rev:(await ctx.api()).data.rev, text, background:true, workflow}, 202);
+  const pending = await ctx.poll(job, true);
+  assert.equal(pending.approval?.kind, "input", pending.error);
+  assert.equal(pending.workflow.stage, "Проверка");
+  assert.ok(pending.workflow.eta > Date.now()/1000);
+  assert.equal(pending.workflow.steps.length, 2);
+  return pending;
+}
+
+async function answer(ctx, pending) {
+  await ctx.api(`live/chat/${pending.run}/respond`, { id:pending.approval.id, accept:true, answers:{type:"Сводка"} }, 204);
+  return ctx.poll(pending);
+}
+
+test("Оставшийся шаг блокирует закрытие до подтверждения. Проверяющий включён по умолчанию", async t => {
+  const ctx = await journal(t);
+  const job = await start(ctx, "План");
+  assert.ok(job.workflow.reviewer);
+  assert.equal(job.approval.auto_at, null);
+  const move = rev => ({action:"move", id:"review", status:3, rev});
+  await ctx.api("live", move(0), 409);
+  const finished = await answer(ctx, job);
+  const delta = finished.result?.delta;
+  assert.equal(delta.report.review, "Проверил ответ независимо");
+  assert.deepEqual(delta.report.steps.map(s => s.done), [true, false]);
+  await ctx.stop();
+  await ctx.start();
+  await ctx.api("live", move(1), 409);
+  await ctx.api("live", { action:"complete_step", id:"review", index:0, step:1, rev:1 });
+  const result = await ctx.api("live", move(2));
+  assert.equal(result.data.tasks[0].status, 3);
+});
+
+test("Автопилот через 10 секунд выбирает отмеченный второй вариант и оставляет запись", {timeout:20000}, async t => {
+  const ctx = await journal(t);
+  const started = Date.now();
+  const pending = await start(ctx, "Рекомендация", {autopilot:true, reviewer:false});
+  assert.ok(pending.approval.auto_at >= started + 10000);
+  await delay(9200);
+  assert.equal((await ctx.api()).job?.approval.id, pending.approval.id);
+  const done = await ctx.poll(pending);
+  assert.ok(Date.now()-started>=10000);
+  assert.deepEqual(done.result?.delta.report.automatic, ["Отчёт (Рекомендую)"]);
+  assert.equal(done.result.delta.report.review, "");
+});
+
+test("Перехват выключает таймер. Разрешения и вопросы без рекомендации остаются ручными", async t => {
+  const ctx = await journal(t);
+  const job = await start(ctx, "Перехват", {autopilot:true});
+  await ctx.api(`demo/chat/${job.run}/takeover`, {}, 409);
+  await ctx.api(`live/chat/${job.run}/takeover`, {}, 204);
+  const current = (await ctx.api()).job;
+  assert.equal(current.workflow.autopilot, false);
+  assert.equal(current.approval.auto_at, null);
+  assert.deepEqual((await answer(ctx,current)).result.delta.report.automatic, []);
+  const next = await start(ctx,"Без рекомендации", {autopilot:true});
+  assert.equal(next.approval.auto_at, null);
+  assert.ok((await answer(ctx,next)).result);
+  const request = await ctx.api("live", {action:"ask",id:"review",rev:2,text:"Разрешить команду",background:true,workflow:{autopilot:true}},202);
+  const command = await ctx.poll(request.job,true);
+  assert.equal(command.approval.kind,"command");
+  assert.equal(command.approval.auto_at,null);
+  await ctx.api(`live/chat/${command.run}/stop`,{},204);
+});
+
+test("При ошибке второй сессии сохраняются ответ исполнителя и предупреждение", async t => {
+  const ctx = await journal(t);
+  const done = await answer(ctx, await start(ctx,"Ошибка проверки"));
+  assert.equal(done.result.delta.message[1], "Ответ на Ошибка проверки");
+  assert.ok(done.result.delta.report.review_failed);
+});
+
+test("Видны выбор запуска, отметки, оставшееся время и прерванное поручение, данные экранируются", () => {
+  const bar = workflowBar({harness:"o3_claude"}, {reviewer:true}, false, true);
+  assert.match(bar,/o3_claude" selected/);
+  assert.match(bar,/second-agent" type="checkbox" checked/);
+  assert.doesNotMatch(bar,/autopilot" type="checkbox" checked/);
+  const report = {steps:[{text:"<img>",done:false}],automatic:["<img>"],review:"<script>"};
+  const state = planPanel({reports:{0:report}},null,true);
+  assert.match(state,/complete-step:0/);
+  const notice = interruptions([{id:"a",text:"<script>",run:2}],"a");
+  assert.match(notice,/recover:2/);
+  assert.doesNotMatch(state + reviewNote(report,0) + notice, /<script>|<img>/);
+  assert.match(etaText(125,true, 5000),/прошлым.*2 мин/);
+  assert.equal(etaText(5,false,6000),"Оценка истекла");
+});

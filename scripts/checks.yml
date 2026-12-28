@@ -1,0 +1,43 @@
+# Enable with a workflow-authorized account by copying this file to .github/workflows/checks.yml.
+name: Checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tracked files and history
+        run: |
+          python3 -I scripts/privacy.py --history
+          python3 -I -m unittest discover -s tests -p '*_test.py'
+      - name: Scan commits with Gitleaks
+        run: |
+          if ! docker run --rm --network none --user "$(id -u):$(id -g)" \
+              -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo \
+              ghcr.io/gitleaks/gitleaks:v8.24.3 git --log-opts=--all --no-banner --redact . >/dev/null 2>&1
+          then
+            echo 'Gitleaks failed or found a potential secret. Check locally before publishing.'
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked
+      - name: Test interface logic and local API
+        run: node --test --test-concurrency=1 tests/*.test.mjs

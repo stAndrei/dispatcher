@@ -1,0 +1,744 @@
+mod agent;
+mod chat;
+#[cfg(target_os = "macos")]
+mod macos;
+mod model;
+mod platform;
+mod sources;
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::NaiveDate;
+use model::{Data, Task, today};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use std::{env, fs, io, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, time::timeout};
+type Error = (StatusCode, &'static str);
+type Result<T> = std::result::Result<T, Error>;
+fn invalid(s: &'static str) -> Error {
+    (StatusCode::BAD_REQUEST, s)
+}
+fn upstream(s: &'static str) -> Error {
+    (StatusCode::BAD_GATEWAY, s)
+}
+#[derive(Clone)]
+struct App {
+    demo: Arc<Mutex<Data>>,
+    live: Arc<Mutex<Data>>,
+    dir: PathBuf,
+    host: String,
+    chats: Arc<chat::Registry>,
+    chat_selection: Arc<std::sync::Mutex<chat::selection::Preference>>,
+    agent: Arc<agent::Agent>,
+}
+impl App {
+    fn data(&self, mode: &str) -> Result<&Mutex<Data>> {
+        match mode {
+            "demo" => Ok(&self.demo),
+            "live" => Ok(&self.live),
+            _ => Err(invalid("Неверный режим")),
+        }
+    }
+    fn load(dir: &std::path::Path, name: &str) -> io::Result<Data> {
+        match fs::read(dir.join(format!("{name}.json"))) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(if name == "demo" {
+                Data::demo(today())
+            } else {
+                Data {
+                    owner: "local".into(),
+                    ..Default::default()
+                }
+            }),
+            Err(e) => Err(e),
+        }
+    }
+    // Reload the journal before merging a late reply.
+    // Do not hold it during potentially long MCP or CLI calls.
+    fn refresh(&self, mode: &str, current: &mut Data) -> Result<()> {
+        if mode == "live" {
+            let latest =
+                Self::load(&self.dir, mode).map_err(|_| upstream("Рабочий журнал недоступен"))?;
+            if latest.rev < current.rev {
+                return Err(upstream(
+                    "Версия журнала изменилась. Проверьте файл данных.",
+                ));
+            }
+            *current = latest;
+        }
+        Ok(())
+    }
+    fn save(&self, mode: &str, data: &Data) -> io::Result<()> {
+        let _lock = if mode == "live" {
+            // Windows cannot lock an append-only handle.
+            let file = platform::private_file()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(self.dir.join(".live.lock"))?;
+            file.lock()?;
+            if Self::load(&self.dir, mode)?.rev.checked_add(1) != Some(data.rev) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            Some(file)
+        } else {
+            None
+        };
+        platform::save_json(&self.dir.join(format!("{mode}.json")), data)
+    }
+}
+async fn protect(State(app): State<App>, req: Request<Body>, next: Next) -> Response {
+    let h = req.headers();
+    if h.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(app.host.as_str())
+        || (req.uri().path().starts_with("/api/")
+            && (h.get("x-dispatcher").is_none_or(|v| v != "local")
+                || h.get(header::ORIGIN)
+                    .is_some_and(|v| v != format!("http://{}", app.host).as_str())))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut res = next.run(req).await;
+    for (key, val) in [
+        ("cache-control", "no-store"),
+        ("x-dispatcher-build", env!("DISPATCHER_BUILD")),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+        ),
+    ] {
+        res.headers_mut().insert(key, val.parse().unwrap());
+    }
+    res
+}
+fn response(data: &Data, msg: &str) -> Json<Value> {
+    Json(json!({"data":data,"today":today().to_string(),"message":msg}))
+}
+async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<Value>> {
+    let mut data = app.data(&mode)?.lock().await;
+    app.refresh(&mode, &mut data)?;
+    let mut result = response(&data, "");
+    // Browser storage belongs to the port. A fresh installation can reuse it
+    // even when its journal is in another directory (including WKWebView).
+    {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut key = DefaultHasher::new();
+        app.dir.canonicalize().ok().hash(&mut key);
+        fs::metadata(&app.dir)
+            .and_then(|m| m.created())
+            .ok()
+            .hash(&mut key);
+        result.0["journal_key"] = json!(format!("{:016x}", key.finish()));
+    }
+    result.0["chat_selection"] = json!(&*app.chat_selection.lock().unwrap());
+    result.0["agent"] = json!({"settings":app.agent.settings()});
+    let active = app.chats.active(&mode);
+    result.0["active_models"] = json!(active.models);
+    result.0["chat_activity_version"] = json!(active.version);
+    if let Some(first) = active.jobs.first() {
+        // Older windows know only the single-job field.
+        result.0["job"] = json!(first);
+    }
+    result.0["jobs"] = json!(active.jobs);
+    result.0["interrupted"] = if mode == "live" && app.agent.read_only() {
+        json!([])
+    } else {
+        app.chats.interrupted(&mode, &data)
+    };
+    Ok(result)
+}
+#[derive(Deserialize)]
+struct Change {
+    access: Option<agent::Access>,
+    provider: Option<agent::Provider>,
+    selection_version: Option<u64>,
+    rev: u64,
+    #[serde(flatten)]
+    action: Action,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardAnswer {
+    id: String,
+    question: String,
+    answer: String,
+}
+fn default_reviewer() -> bool {
+    chat::workflow::Options::default().reviewer
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Action {
+    Route {
+        routes: Vec<chat::routing::Route>,
+        #[serde(default = "default_reviewer")]
+        reviewer: bool,
+        #[serde(default)]
+        autopilot: bool,
+    },
+    CompleteStep {
+        id: String,
+        index: usize,
+        step: usize,
+    },
+    ResolveQuestions {
+        answers: Vec<CardAnswer>,
+    },
+    Edit {
+        #[serde(default)]
+        id: String,
+        title: String,
+        step: String,
+        due: String,
+        status: u8,
+        tag: String,
+        details: Option<Box<model::Details>>,
+    },
+    Move {
+        id: String,
+        status: u8,
+    },
+    Notes {
+        id: String,
+        notes: String,
+        outcome: String,
+    },
+    Meeting {
+        title: String,
+        start: String,
+        end: String,
+    },
+    Ask {
+        id: String,
+        text: String,
+        #[serde(default)]
+        background: bool,
+        #[serde(default)]
+        voice: bool,
+        #[serde(default)]
+        workflow: chat::workflow::Options,
+    },
+    Verify {
+        id: String,
+    },
+    Options {
+        id: String,
+    },
+}
+fn valid_parent(data: &Data, id: &str, parent: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = parent.to_owned();
+    while !next.is_empty() {
+        if next == id || !seen.insert(next.clone()) {
+            return false;
+        }
+        let Some(task) = data.tasks.iter().find(|t| t.id == next) else {
+            return false;
+        };
+        next = task.details.parent.clone().unwrap_or_default();
+    }
+    true
+}
+fn date(d: &str) -> Result<NaiveDate> {
+    let day = NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| invalid("Проверьте дату"))?;
+    if !(10 == d.len() && day.to_string() == d && ("1900-01-01"..="2200-12-31").contains(&d)) {
+        return Err(invalid("Проверьте дату"));
+    }
+    Ok(day)
+}
+async fn change(
+    State(app): State<App>,
+    Path(mode): Path<String>,
+    Json(req): Json<Change>,
+) -> Result<Response> {
+    let status = match req.action {
+        Action::Ask {
+            background: true, ..
+        } => StatusCode::ACCEPTED,
+        _ => StatusCode::OK,
+    };
+    let result = if matches!(
+        req.action,
+        Action::Ask { .. } | Action::Verify { .. } | Action::Route { .. }
+    ) {
+        // A dropped HTTP connection must not cancel an accepted turn.
+        tokio::spawn(apply_change(app, mode, req))
+            .await
+            .map_err(|_| {
+                upstream("Не удалось завершить запрос. Проверьте результат перед повтором.")
+            })??
+    } else {
+        apply_change(app, mode, req).await?
+    };
+    Ok((status, result).into_response())
+}
+
+async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>> {
+    let store = app.data(&mode)?;
+    let chat_id = match &req.action {
+        Action::Ask { id, .. } | Action::Options { id } | Action::Verify { id } => Some(id),
+        _ => None,
+    };
+    let mut cur = if chat_id.is_some() {
+        // Concurrent starts only serialize the short snapshot and reservation.
+        store.lock().await
+    } else {
+        store
+            .try_lock()
+            .map_err(|_| (StatusCode::CONFLICT, "Дождитесь завершения обновления"))?
+    };
+    app.refresh(&mode, &mut cur)?;
+    if mode == "live" {
+        let changes_data = matches!(
+            req.action,
+            Action::Route { .. } | Action::CompleteStep { .. } | Action::ResolveQuestions { .. }
+        );
+        if (changes_data || chat_id.is_some())
+            && (req
+                .access
+                .is_some_and(|access| access != app.agent.access())
+                || req
+                    .provider
+                    .is_some_and(|p| p != app.agent.settings().provider))
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Режим агента изменился. Обновите журнал.",
+            ));
+        }
+        if changes_data && app.agent.read_only() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "В режиме «Только чтение» это действие недоступно.",
+            ));
+        }
+    }
+    if cur.rev != req.rev
+        && !chat_id.is_some_and(|id| app.chats.only_other_replies(&mode, id, req.rev, cur.rev))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Журнал изменился. Обновите страницу перед сохранением.",
+        ));
+    }
+    if let Action::Move { id, status: 3 } | Action::Edit { id, status: 3, .. } = &req.action
+        && let Some(task) = cur.tasks.iter().find(|t| t.id == *id && t.status != 3)
+        && app.chats.busy(&mode, task)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Дождитесь окончания поручения перед закрытием дела.",
+        ));
+    }
+    let mut d = cur.clone();
+    let mut msg = "Сохранено".to_string();
+    match req.action {
+        Action::Route {
+            routes,
+            reviewer,
+            autopilot,
+        } => {
+            let selection = app
+                .chat_selection
+                .lock()
+                .unwrap()
+                .snapshot(req.selection_version)?;
+            if mode != "live"
+                || app.agent.read_only()
+                || selection.provider != agent::Provider::Codex
+            {
+                return Err(invalid(
+                    "Выберите рабочий журнал, действия и запуск агента.",
+                ));
+            }
+            return chat::routing::start(
+                app.clone(),
+                d,
+                cur,
+                routes,
+                chat::workflow::Options {
+                    reviewer,
+                    autopilot,
+                },
+                selection,
+            )
+            .await;
+        }
+        Action::CompleteStep { id, index, step } => {
+            let t = d.task(&id).map_err(invalid)?;
+            if app.chats.busy(&mode, t)
+                || t.reports.last_key_value().map(|(i, _)| *i) != Some(index)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "План обновился или агент ещё работает.",
+                ));
+            }
+            let step = t
+                .reports
+                .get_mut(&index)
+                .and_then(|r| r.steps.get_mut(step))
+                .filter(|s| !s.done)
+                .ok_or_else(|| invalid("Шаг уже выполнен или отсутствует."))?;
+            step.done = true;
+            step.active = false;
+            t.events
+                .push(format!("Шаг подтверждён вручную · {}", step.text));
+        }
+        Action::ResolveQuestions { answers } => {
+            if mode != "live" || answers.is_empty() || answers.len() > d.tasks.len() {
+                return Err(invalid("Заполните ответы в рабочем журнале."));
+            }
+            // Mutate only this request's copy of the journal. If any question
+            // changed, none of the answers reach the single commit below.
+            let day = today().to_string();
+            let mut ids = std::collections::HashSet::new();
+            for entry in &answers {
+                let answer = entry.answer.trim();
+                if !ids.insert(&entry.id)
+                    || entry.question.trim().is_empty()
+                    || answer.is_empty()
+                    || answer.chars().count() > 1500
+                    || sources::context::sensitive(answer)
+                    || sources::context::sensitive(&entry.question)
+                {
+                    return Err(invalid(
+                        "Проверьте ответы. Уберите повторы и параметры доступа.",
+                    ));
+                }
+                let t = d.task(&entry.id).map_err(invalid)?;
+                let fields = &mut t.details.fields;
+                if matches!(t.status, 3 | 5)
+                    || t.details.snooze > day
+                    || fields.get("caseQuestion") != Some(&entry.question)
+                {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "Вопрос изменился. Ответы не сохранены.",
+                    ));
+                }
+                let result = fields.entry("myDecision".into()).or_default();
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str(&format!("{} — {answer}", entry.question.trim()));
+                fields.remove("caseQuestion");
+                fields.insert("casePrivate".into(), "1".into());
+                t.record(t.status);
+            }
+            msg = format!("Ответы сохранены в карточках · {}", answers.len());
+        }
+        Action::Meeting { title, start, end } => {
+            let parse = |time: &str| {
+                chrono::DateTime::parse_from_rfc3339(time)
+                    .map_err(|_| invalid("Проверьте время встречи."))
+            };
+            let (from, to) = (parse(&start)?, parse(&end)?);
+            if title.trim().is_empty() || title.chars().count() > 240 || from >= to {
+                return Err(invalid("Проверьте название и время встречи."));
+            }
+            d.meetings.push(model::Meeting {
+                id: format!("meeting-{}", d.rev + 1),
+                title: title.trim().into(),
+                start,
+                end,
+                ..Default::default()
+            });
+        }
+        Action::Edit {
+            id,
+            title,
+            step,
+            due,
+            status,
+            tag,
+            details,
+        } => {
+            if title.trim().is_empty()
+                || title.len() > 1024
+                || tag.len() > 96
+                || status > 7
+                || step.len() > 16000
+            {
+                return Err(invalid("Проверьте название, статус и описание"));
+            }
+            if !due.is_empty() {
+                date(&due)?;
+            }
+            if let Some(parent) = details.as_ref().and_then(|d| d.parent.as_deref())
+                && d.tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.details.parent.as_deref())
+                    != Some(parent)
+                && !valid_parent(&d, &id, parent)
+            {
+                return Err(invalid("Выберите существующее дело вне этой ветки"));
+            }
+            let t = if id.is_empty() {
+                d.tasks.insert(
+                    0,
+                    Task {
+                        id: format!("local-{}", d.rev + 1),
+                        author: "Я".into(),
+                        ..Default::default()
+                    },
+                );
+                &mut d.tasks[0]
+            } else {
+                d.task(&id).map_err(invalid)?
+            };
+            t.title = title.trim().into();
+            t.step = step.trim().into();
+            t.tag = tag;
+            t.due = due;
+            if let Some(info) = &details {
+                if status == 2 && !info.owner.is_empty() && info.owner != t.details.owner {
+                    msg = format!("Жду других · {}", info.owner);
+                }
+                if !info.follow_up.is_empty() {
+                    date(&info.follow_up)?;
+                }
+                if info.status_note.chars().count() > 2000
+                    || (info.owner.trim().is_empty()
+                        && (!info.follow_up.is_empty() || !info.status_note.is_empty()))
+                {
+                    return Err(invalid("Проверьте исполнителя и заметку к 1‑1"));
+                }
+                if !info.snooze.is_empty() && info.snooze != "forever" {
+                    date(&info.snooze)?;
+                }
+                if !info.clock.is_empty()
+                    && (t.due.is_empty()
+                        || chrono::NaiveTime::parse_from_str(&info.clock, "%H:%M").is_err())
+                {
+                    return Err(invalid("Укажите дату и время"));
+                }
+                if info.links.iter().any(|(_, link)| {
+                    !link.starts_with("https://")
+                        || link.contains(['?', '#', '@', '\\'])
+                        || link
+                            .parse::<axum::http::Uri>()
+                            .ok()
+                            .and_then(|uri| uri.host().map(str::is_empty))
+                            != Some(false)
+                }) {
+                    return Err(invalid("Проверьте ссылки без параметров доступа"));
+                }
+            }
+            t.record_edit(status, details.map(|info| *info))
+        }
+        Action::Move { id, status } => {
+            if status > 7 {
+                return Err(invalid("Неизвестный статус"));
+            }
+            d.task(&id).map_err(invalid)?.record(status)
+        }
+        Action::Notes { id, notes, outcome } => {
+            let e = d
+                .meetings
+                .iter_mut()
+                .find(|m| m.id == id)
+                .ok_or_else(|| invalid("Встреча не найдена"))?;
+            e.notes = notes;
+            e.outcome = outcome
+        }
+        Action::Options { id } => {
+            let run = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
+            let selection = app
+                .chat_selection
+                .lock()
+                .unwrap()
+                .snapshot(req.selection_version)?;
+            drop(cur);
+
+            run.set_model(&selection);
+            let t = d
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| invalid("Дело не найдено"))?;
+
+            let options = timeout(
+                Duration::from_secs(150),
+                sources::options(t, &app.dir, &selection),
+            )
+            .await
+            .map_err(|_| upstream("Время ожидания агента истекло"))?
+            .map_err(upstream)?;
+            return Ok(Json(json!({"options":options})));
+        }
+        Action::Ask {
+            id,
+            text,
+            background,
+            voice,
+            workflow,
+        } => {
+            if text.trim().is_empty() || text.chars().count() > 3000 {
+                return Err(invalid("Введите вопрос длиной до 3000 символов"));
+            }
+            let guard = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
+            let selection = app
+                .chat_selection
+                .lock()
+                .unwrap()
+                .snapshot(req.selection_version)?;
+            drop(cur);
+            return chat::start(
+                app,
+                guard,
+                d,
+                Some(text),
+                background.then_some(workflow),
+                voice,
+                selection,
+            )
+            .await;
+        }
+        Action::Verify { id } => {
+            let guard = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
+            let selection = app
+                .chat_selection
+                .lock()
+                .unwrap()
+                .snapshot(req.selection_version)?;
+            drop(cur);
+            return chat::start(app, guard, d, None, None, false, selection).await;
+        }
+    }
+    commit(&app, &mode, &mut cur, d)?;
+    Ok(response(&cur, &msg))
+}
+fn commit(app: &App, mode: &str, cur: &mut Data, mut d: Data) -> Result<()> {
+    for task in d
+        .tasks
+        .iter()
+        .filter(|t| t.status == 3 && chat::workflow::incomplete(t))
+    {
+        if cur.tasks.iter().any(|t| t.id == task.id && t.status != 3) {
+            return Err((
+                StatusCode::CONFLICT,
+                "В плане остались шаги. Завершите их в карточке дела.",
+            ));
+        }
+    }
+    d.rev += 1;
+    app.save(mode, &d).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            return (
+                StatusCode::CONFLICT,
+                "Фоновое задание обновило журнал. Обновите страницу и повторите изменение.",
+            );
+        }
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Не удалось записать журнал",
+        )
+    })?;
+    *cur = d;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--build-id")) {
+        println!("{}", env!("DISPATCHER_BUILD"));
+        return Ok(());
+    }
+    serve().await
+}
+
+async fn serve() -> io::Result<()> {
+    let host = format!(
+        "127.0.0.1:{}",
+        env::var("DISPATCHER_PORT")
+            .unwrap_or_else(|_| "8877".into())
+            .parse::<u16>()
+            .expect("Неверный порт")
+    );
+    let listener = tokio::net::TcpListener::bind(&host).await?;
+    let dir = platform::data_dir()?;
+    let lock_path = dir.join("dispatcher.lock");
+    let lock = platform::private_file()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Журнал уже открыт другим процессом"))?;
+    let app = App {
+        demo: Arc::new(Mutex::new(App::load(&dir, "demo")?)),
+        live: Arc::new(Mutex::new(App::load(&dir, "live")?)),
+        agent: Arc::new(agent::Agent::load(&dir)?),
+
+        chat_selection: Arc::new(std::sync::Mutex::new(chat::selection::Preference::load(
+            &dir,
+        )?)),
+        chats: Arc::new(chat::Registry::load(&dir)?),
+        dir,
+        host: host.clone(),
+    };
+    macro_rules! asset {
+        ($path:literal,$mime:literal) => {
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, concat!($mime, "; charset=utf-8"))],
+                    include_str!(concat!("../web/", $path)),
+                )
+            })
+        };
+    }
+    let router = Router::new()
+        .route("/",asset!("index.html","text/html"))
+        .route("/style.css",asset!("style.css","text/css"))
+        .route("/app.js",asset!("app.js","text/javascript"))
+        .route("/actions.js",asset!("actions.js","text/javascript"))
+        .route("/annotations.js",asset!("annotations.js","text/javascript"))
+        .route("/router.js",asset!("router.js","text/javascript"))
+        .route("/workflow.js",asset!("workflow.js","text/javascript"))
+        .route("/decision.js",asset!("decision.js","text/javascript"))
+        .route("/shortcuts.js",asset!("shortcuts.js","text/javascript"))
+        .route("/voice.js",asset!("voice.js","text/javascript"))
+        .route("/retro.js",asset!("retro.js","text/javascript"))
+
+        .route("/health",get(||async {Json(json!({"app":"dispatcher","pid":std::process::id(),"build":env!("DISPATCHER_BUILD")}))}))
+        .route("/api/chat-selection",get(chat::selection::read).post(chat::selection::update))
+        .route("/api/agent",get(agent::state).post(agent::configure))
+        .route("/api/{mode}/chat/{run}/{stage}", get(chat::progress))
+        .route(
+            "/api/{mode}/chat/{run}/takeover",
+            post(chat::approval::takeover),
+        )
+        .route("/api/{mode}/chat/{run}/stop", post(chat::stop))
+        .route(
+            "/api/{mode}/chat/{run}/dismiss",
+            post(chat::recovery::dismiss),
+        )
+        .route(
+            "/api/{mode}/chat/{run}/respond",
+            post(chat::approval::respond),
+        )
+
+        .route("/api/{mode}", get(read).post(change));
+    #[cfg(target_os = "macos")]
+    let (router, shutdown) = macos::attach(router, &lock, &lock_path)?;
+    let router = router
+        .layer(middleware::from_fn_with_state(app.clone(), protect))
+        .with_state(app);
+    println!("Диспетчер · http://{host}/");
+
+    let server = axum::serve(listener, router);
+    #[cfg(target_os = "macos")]
+    let server = server.with_graceful_shutdown(shutdown);
+    server.await
+}

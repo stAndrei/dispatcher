@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>Dispatcher</title>
+    <sparkle:bundleIdentifier>io.github.standrei.dispatcher</sparkle:bundleIdentifier>
+    <item>
+      <title>Dispatcher 0.1.0</title>
+      <pubDate>Mon, 28 Dec 2026 08:48:54 +0000</pubDate>
+      <sparkle:version>0.1.0</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <enclosure url="https://github.com/stAndrei/dispatcher/releases/download/v0.1.0/Dispatcher-0.1.0.zip" length="2580681" type="application/octet-stream" sparkle:edSignature="aax7qF2mEI4qPRfrpiIyZpBe2rO47z+IJZtrbF9XAhuVCZInJ87IR6g7udL59vsPTk6foWUPrxYcnkB0FRaGBw=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: 1yCVRnciBGlcb0KeBbWF0CVz8ILQF5dmDTjpCuED9Y0iX8C2XfDISuxq8Eg01GhBy2W2JdWebE3JBGJ4EunbAA==
+length: 1187
+-->

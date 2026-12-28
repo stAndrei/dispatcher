@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Dispatcher — личный журнал дел для Codex и o3 agent. Ведите несколько поручений параллельно, обсуждайте план и проверяйте ответы.">
+  <meta name="referrer" content="no-referrer">
+  <title>Dispatcher — личный журнал поручений</title>
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <header>
+    <strong class="brand"><span aria-hidden="true">↳</span> Dispatcher</strong>
+    <nav aria-label="Ссылки проекта">
+      <a href="#start">Установка</a>
+      <a href="https://github.com/stAndrei/dispatcher">GitHub ↗</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Личный журнал дел</p>
+        <h1>Вся работа<br>в одной<br>карточке<span>.</span></h1>
+        <p class="lead">Дайте поручение Codex или o3 agent. Следите за планом, уточняйте детали и получайте независимую проверку прямо в деле.</p>
+        <div class="links">
+          <a class="primary" href="https://github.com/stAndrei/dispatcher/releases/latest">Скачать для Mac ↓</a>
+          <a href="#start">Из исходников</a>
+        </div>
+        <p class="small">Версия 0.1.0 · Apple Silicon · macOS 13+<br>Без нотариального заверения Apple. <a href="#notice">Подробнее</a></p>
+      </div>
+      <div class="preview">
+        <div class="sheet">
+          <div class="line"><span>№ 024 &nbsp; / &nbsp; Сайт</span><span class="state">В работе</span></div>
+          <h2>Подготовить выпуск</h2>
+          <p>Сверь описание с новой версией и составь список изменений.</p>
+          <div class="line progress"><b>План</b><span>2 из 3</span></div>
+          <ul>
+            <li>Собрать изменения</li><li>Сравнить с описанием</li><li>Уточнить требования к установке</li>
+          </ul>
+          <div class="note"><b>Второй агент</b>В описании есть версия системы, но пропущен тип процессора.</div>
+          <div class="line base"><span>Codex</span><span>≈ 2 мин</span></div>
+        </div>
+        <div class="caption">Пример карточки</div>
+      </div>
+    </section>
+    <section class="features" aria-label="Работа с поручениями">
+      <article><span>01</span><h2>Распределите дела</h2><p>Вставьте список. Dispatcher предложит подходящие карточки по ссылкам, номерам и названиям. Подтвердите выбор и запустите до десяти поручений сразу.</p></article>
+      <article><span>02</span><h2>Уточните решение</h2><p>Оставьте замечания у нужных строк. Если включить автопилот, через 10 секунд он выберет рекомендацию агента. Разрешения останутся за вами.</p></article>
+      <article><span>03</span><h2>Проверьте итог</h2><p>Отдельная сессия сверит ответ с поручением. Незаконченные шаги останутся в плане. После сбоя вы сами решите, нужно ли отправить запрос снова.</p></article>
+    </section>
+    <section id="start">
+      <div>
+        <p class="eyebrow">Быстрый старт</p>
+        <h2>Запустите локально</h2>
+        <p>Установите Rust и Cargo. Для поручений настройте в терминале один из вариантов запуска — <code>codex</code>, <code>o3 agent codex</code> или <code>o3 agent claude</code>.</p>
+        <pre><code>git clone https://github.com/stAndrei/dispatcher.git
+cd dispatcher
+cargo run --locked</code></pre>
+        <p>Откройте адрес, который покажет терминал. Нажмите «Дать поручение» или попробуйте журнал с примерами в настройках.</p>
+      </div>
+      <div>
+        <h3 id="notice">Приложение для macOS</h3>
+        <p>Для сборки на своём Mac запустите <code>macos/bundle.sh</code>. Скачанная сборка 0.1.0 имеет локальную подпись без Developer ID. Gatekeeper может заблокировать её запуск.</p>
+        <p>Обновления через Sparkle используют подписанную <a href="appcast.xml">ленту</a> и подписанные архивы.</p>
+        <h3>Где хранятся данные</h3>
+        <p>Журнал хранится на компьютере. Когда вы даёте поручение, выбранный CLI получает запрос и контекст карточки. Условия обработки зависят от вашего провайдера.</p>
+      </div>
+    </section>
+  </main>
+  <footer><strong>Dispatcher</strong><a href="https://github.com/stAndrei/dispatcher#readme">Документация ↗</a></footer>
+</body>
+</html>

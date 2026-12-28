@@ -1,0 +1,3052 @@
+"use strict";
+import { esc, I, b, ib, quickAgent, cardButtons, planButton, adjacent, isReview, reviewPanel } from "./actions.js";
+import { decisionDialog, decisionSummary, decisionContext, questionsDialog } from "./decision.js";
+import { routeDialog } from "./router.js";
+import { annotate } from "./annotations.js";
+import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions } from "./workflow.js";
+import { draftsFor, hasUnsavedDrafts } from "./retro.js";
+import { closeVoice, openVoice } from "./voice.js";
+import { highlightShortcut, searchKeys, shortcut, shortcutHelp, showShortcutHints } from "./shortcuts.js";
+
+const a = (to, text, ic = "", cls = "") => `<a class="${cls}" href="#${esc(to)}">${I(ic)}${text}</a>`;
+const link = (to, text, ic = "") => a(to, text, ic, "link");
+const badge = (text, cls = "neutral", ic = "") => `<span class="badge ${cls}">${I(ic)}${text}</span>`;
+const options = (arr, v) =>
+  arr
+    .map(
+      ([k, s]) => `<option value="${esc(k)}" ${String(k) === String(v) ? "selected" : ""}>${esc(s)}</option>`,
+    )
+    .join("");
+const sel = (id, arr, v, label, cls = "") =>
+  `<select aria-label="${label}" class="${cls}" data-select="${id}">${options(arr, v)}</select>`;
+const types = {
+  reply: ["Ответ", "Send"],
+  access: ["Доступ", "KeyRound"],
+  assign: ["Поручение", "UserRoundCheck"],
+  decision: ["Решение", "Scale"],
+  meeting: ["Встреча", "CalendarDays"],
+  work: ["Работа", "ListChecks"],
+  goal: ["Цель", "Target"],
+};
+const statuses = {
+  inbox: ["Входящие", "Inbox", "neutral"],
+  working: ["В работе", "Play", "blue"],
+  mine: ["Мой ход", "Circle", "blue"],
+  promised: ["Обещал", "Bookmark", "violet"],
+  waiting: ["Жду других", "Clock3", "amber"],
+  check: ["Проверить", "CircleDashed", "amber"],
+  done: ["Готово", "CircleCheck", "green"],
+  skip: ["Не моё", "CircleMinus", "neutral"],
+};
+const stat = (s) => badge(statuses[s][0], statuses[s][2], statuses[s][1]);
+const sections = {
+  today: ["Сегодня", "Sun"],
+  inbox: ["Входящие", "Inbox"],
+  important: ["Мои важные", "Star"],
+  tasks: ["Все задачи", "ListTodo"],
+  waiting: ["Жду других", "Clock3"],
+  verify: ["Проверить", "ScanLine"],
+  later: ["Отложенные", "AlarmClock"],
+  closed: ["Завершённые", "CircleCheck"],
+  projects: ["Проекты", "Folders"],
+  people: ["Люди", "UsersRound"],
+  agent: ["Диалоги", "Sparkles"],
+  health: ["Настройки", "Radio"],
+  calendar: ["Календарь", "CalendarDays"],
+  focus: ["Мои обещания", "Bookmark"],
+  guide: ["Как работать", "BookOpen"],
+  replies: ["Мои ответы", "MessageSquare"],
+};
+
+const siteNames = { board: "Доска", tree: "Иерархия", gantt: "Гант", list: "Список" };
+const views = ["list", "board", "tree", "gantt"];
+const sub = (title, num = "", more = "") =>
+  `<div class="grouphead"><h3>${title}</h3>${num !== "" ? `<span class="count">${num}</span>` : ""}${more ? `<div class="spacer"></div>${more}` : ""}</div>`;
+const placeholder = (s) =>
+  `<div class="empty">${I("CheckCheck")}<b>${s}</b>${link("tasks", "Все задачи", "ArrowRight")}</div>`;
+const routeBtn = (to, label, icon = "", cls = "") => a(to, label, icon, "btn " + cls);
+const hint = (s, i = "Info", c = "") => `<div class="hint ${c}">${I(i)}<span>${s}</span></div>`;
+const quickLink = (t, from = "tasks", meta = "") =>
+  a(openTask(t, from), `<span>${esc(t.title)}${meta ? `<small>${esc(meta)}</small>` : ""}</span>${I("ChevronRight")}`, statuses[t.s][1], "quick");
+function title(s, sub = "", extra = "") {
+  return `<div class="page-title"><div>${sub ? `<div class="eyebrow">${sub}</div>` : ""}<h1>${esc(s)}</h1></div><div class="row">${extra}</div></div>`;
+}
+const daily = [
+  ["today", "На сегодня"],
+  ["focus", "Обещал"],
+  ["important", "Важные"],
+];
+const isDay = (p) => daily.some(([id]) => id === p);
+function dailyHead() {
+  return `<header class="day-head">${title("Сегодня", infoDate, routeBtn("calendar", "Календарь", "CalendarDays", "smallbtn"))}
+ <nav class="seg" aria-label="Списки на сегодня">${daily.map(([id, label]) => `<a href="#${id}" ${id === page ? 'class="active" aria-current="page"' : ""}>${label}</a>`).join("")}</nav></header>`;
+}
+function dailyContent() {
+  if (page === "today") return today();
+  const items = getQueue(page);
+  return (
+    sub(
+      page === "focus" ? "Мои обещания" : "Мои важные",
+      items.length,
+      link("tasks", "Все задачи", "ArrowUpRight"),
+    ) +
+    (items.map((t) => rowTask(t)).join("") ||
+      placeholder(page === "focus" ? "Открытых обещаний нет" : "Здесь появятся дела со звёздочкой"))
+  );
+}
+const $ = (s) => document.querySelector(s);
+const modal = (heading, body, footer = "") => {
+  const d = $("#modal");
+  delete d.dataset.edited;
+  d.innerHTML = `<div class="modalhead"><h2 id="modal-heading">${esc(heading)}</h2>${ib("dismiss", "X", "Закрыть")}</div><div class="modalbody">${body}</div>${footer ? `<div class="modalfoot">${footer}</div>` : ""}`;
+  showShortcutHints(singleKeys, d);
+  if (!d.open) d.showModal();
+  d.scrollTop = 0;
+};
+function dismiss() {
+  if ($("#modal").open) $("#modal").close();
+}
+let toastID;
+function toast(s, back = false) {
+  const n = $("#toast");
+  n.innerHTML = esc(s) + (back ? b("undo", "Отменить", "Undo2", "toastbtn") : "");
+  n.hidden = false;
+  clearTimeout(toastID);
+  toastID = setTimeout(() => (n.hidden = true), 5000);
+}
+
+// Rust journal status codes retain the first release's four values.
+const codes = ["mine", "working", "waiting", "done", "check", "skip", "promised", "inbox"];
+const orderKeys = ["inbox", "mine", "working", "promised", "waiting", "check", "done", "skip"];
+const optionsStatus = orderKeys.map((s) => [s, statuses[s][0]]);
+const kindOptions = Object.entries(types).map(([name, [label]]) => [name, label]);
+const shift = (day, n) => new Date(Date.parse(day + "T12:00Z") + 86400000 * n).toISOString().slice(0, 10);
+const stamp = (time, opt = { hour: "2-digit", minute: "2-digit" }) =>
+  new Date(time).toLocaleString("ru-RU", { ...opt, timeZone: "Europe/Moscow" });
+const dateText = (day, opt = { day: "numeric", month: "short" }) =>
+  day === "forever" ? "возврата вручную" : day ? stamp(day + "T12:00Z", opt).replace(/\.$/, "") : "";
+const cap = (s) => s[0].toUpperCase() + s.slice(1);
+const todayIso = () => new Date(Date.now() + 10800000).toISOString().slice(0, 10);
+const initials = (name) =>
+  esc(
+    (name || "Я")
+      .split(/[\s.]+/)
+      .map((x) => x[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase(),
+  );
+const ava = (name) => `<span class="avatar av${(name || "").length % 5}">${initials(name)}</span>`;
+const tagTier = (t) => (t.tier === 1 ? "Высокий приоритет" : t.tier === 2 ? "Средний приоритет" : t.project);
+const key = t => "№ " + String(t.no).padStart(3, "0");
+const open = (t) => !["done", "skip"].includes(t.s);
+const eligible = (t) => open(t) && !t.snooze;
+const openTask = (t, from = page) => from + "/" + t.id;
+const readPrefs = (name, otherwise) => {
+  try {
+    return JSON.parse(localStorage.getItem("dispatcher-local-" + name)) ?? otherwise;
+  } catch {
+    return otherwise;
+  }
+};
+const pref = (key, val) => localStorage.setItem("dispatcher-local-" + key, JSON.stringify(val));
+let singleKeys = readPrefs("singleKeys", true);
+let journalKey,
+  mode = readPrefs("journal", "live") === "demo" ? "demo" : "live",
+  day = todayIso(),
+  infoDate,
+  calendarDay = day;
+let data,
+  tasks = [],
+  contacts = [],
+  page = "today",
+  chosen = "",
+  part = "",
+  selectedPerson = "",
+  busy = "",
+  undoItem,
+  activeTab = "",
+  scrollKey = "";
+let filter = "all",
+  sort = "priority",
+  owner = "all",
+  project = "all",
+  period = "all",
+  grouped = false,
+  custom = [],
+  visibleCols = readPrefs("columns", ["owner", "due"]);
+let dayPositions = {},
+  chatDrafts = {},
+  monthShift = 0,
+  currentHash = "",
+  dirty = false,
+  historyMode = "all",
+  inboxHistory = false;
+let inheritedParents = {}, collapsed = new Set();
+const agentJobs = new Map();
+let agent, chatActivityVersion;
+let activeModels = {};
+let chatSelection = { provider: "codex", model: "", effort: "", version: 0 };
+const readReplies = new Map();
+const readOnly = () => mode === "live" && agent?.settings.access === "read";
+const allowActions = () => mode === "live" && agent?.settings.access === "actions";
+function activeSelection(t) {
+  const job = agentJobs.get(t?.id);
+  if (job?.run) return job.chat_selection;
+  return (t && Object.hasOwn(activeModels, t.id) && activeModels[t.id]) || job?.chat_selection;
+}
+const assistantName = (t = cur()) => harnessName(activeSelection(t) || chatSelection);
+const harness = (t = cur()) => (activeSelection(t) || chatSelection).harness || "codex";
+const workPreferences = new Map();
+const preferencesFor = t => workPreferences.get(t.id) || { reviewer: true, autopilot: false };
+const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
+let interrupted = [];
+const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
+
+const hasDialog = (t) => needsRecovery(t) || t.thread || t.messages.length || agentJobs.has(t.id) || readReplies.has(t.id);
+const chatUpdates = new Map();
+const agentErrors = new Map();
+const choices = new Map();
+const taskIndex = new Map();
+const task = (id) => taskIndex.get(id),
+  cur = () => task(chosen);
+const displayDue = (t) =>
+  t.due === day ? t.details.clock || "Сегодня" : t.due === shift(day, 1) ? "Завтра" : dateText(t.due);
+const rank = (t) =>
+  !open(t) ? 9 : t.snooze ? 8 : t.s === "waiting" ? 7 : t.due && t.due <= day ? 0 : t.tier || 3;
+const dueKey = (t) => t.due || "z";
+const order = (x, y) =>
+  rank(x) - rank(y) || Number(y.star) - Number(x.star) || (x.tier || 3) - (y.tier || 3) ||
+  dueKey(x).localeCompare(dueKey(y)) || y.no - x.no;
+// A suggestion belongs in the day view without accepting a request for the user.
+const plannedInbox = t => mode === "live" && t.s === "inbox" && (t.star || t.due);
+const workQueue = () => tasks.filter(t => eligible(t) && t.kind !== "goal" &&
+  (["mine", "promised", "working"].includes(t.s) || plannedInbox(t))).sort(order);
+const forReview = () => mode === "live" && !workQueue().length
+  ? tasks.filter(t => t.s === "inbox" && eligible(t)).slice(0, 3) : [];
+const tasksDay = () => workQueue().filter((t) => t.due && t.due <= day);
+function getQueue(k) {
+  if (k === "today") return workQueue();
+  if (k === "closed")
+    return tasks
+      .filter((t) => !open(t) && (historyMode === "all" || historyMode === t.s))
+      .sort((a, b) => b.edited.localeCompare(a.edited));
+  return tasks
+    .filter(
+      (t) =>
+        ({
+          inbox: t.s === "inbox",
+          important: t.star && eligible(t),
+          waiting: eligible(t) && t.s === "waiting",
+          verify: eligible(t) && t.s === "check",
+          focus: eligible(t) && t.s === "promised",
+          replies: open(t) && t.kind === "reply",
+          later: !!t.snooze,
+          agent: hasDialog(t),
+          projects: open(t),
+          tasks: true,
+        })[k],
+    )
+    .sort(order);
+}
+const tablePage = () => views.includes(page) || page === "tasks" || custom.some((v) => v.id === page);
+const complex = () => ["people", "health", "guide", "calendar", "inbox"].includes(page);
+let draftScope;
+const draftStorage = () => mode === "demo" || (allowActions() && data?.owner)
+  ? JSON.stringify([journalKey, mode, data?.owner]) : "";
+function selectDrafts() {
+  const scope = draftStorage();
+  const identity = JSON.stringify([mode, data?.owner, scope]);
+  if (draftScope === identity) return;
+  draftScope = identity;
+  chatDrafts = draftsFor(scope, data?.tasks || []);
+}
+function hydrate(result) {
+  if (result.journal_key) journalKey = result.journal_key;
+  if (result.chat_selection) setChatSelection(result.chat_selection);
+  if (busy === "switch" || data?.owner !== result.data.owner) {
+    workPreferences.clear();
+    interrupted = [];
+  }
+  if (result.interrupted) interrupted = result.interrupted;
+  if ("jobs" in result && result.active_models) {
+    activeModels = result.active_models || {};
+    chatActivityVersion = result.chat_activity_version;
+  }
+  if (busy === "switch") chatUpdates.clear();
+  if (busy === "switch" || data?.owner !== result.data.owner) {
+    agent = undefined;
+    readReplies.clear();
+  }
+  if (mode === "live" && result.agent) {
+    setAgent(result.agent);
+  }
+  data = result.data;
+  selectDrafts();
+  inheritedParents = result.parents || {};
+  collapsed = new Set(readPrefs(mode + "-collapsed", []));
+  day = result.today;
+  infoDate = cap(dateText(day, { weekday: "long", day: "numeric", month: "long" }));
+  tasks = data.tasks.map((t, i) => {
+    // A disconnected POST can finish successfully. Reconcile it on journal refresh.
+    const previous = task(t.id);
+    if (agentErrors.has(t.id) && previous && t.messages.length > previous.messages.length) {
+      agentErrors.delete(t.id);
+      if (t.messages.at(-1)[0] === chatDrafts[t.id]?.trim()) delete chatDrafts[t.id];
+    }
+    const d = t.details,
+      s = codes[t.status],
+      kind = Object.hasOwn(types, d.kind) ? d.kind : "work";
+    return {
+      ...t,
+      no: data.tasks.length - i,
+      s,
+      kind,
+      type: kind,
+      star: d.star,
+      tier: d.tier,
+      project: d.project || t.tag || "Без проекта",
+      parent: d.parent ?? inheritedParents[t.id] ?? "",
+      owner: d.owner || (s === "waiting" ? t.author : "Вы"),
+      snooze: open({ s }) && d.snooze > day ? d.snooze : "",
+      checks: d.checks,
+      next: t.step,
+    };
+  });
+  indexNames();
+  contacts = indexPeople();
+  taskIndex.clear();
+  for (const t of tasks) taskIndex.set(t.id, t);
+  // A bad imported link must never hide a whole branch.
+  for (const t of tasks) {
+    if (t.parent && (!task(t.parent) || ancestors(t).has(t.id))) t.parent = "";
+    if (!t.parent || t.s === "skip") continue;
+    const parent = task(t.parent);
+    parent.subtasks ??= { done: 0, total: 0 };
+    parent.subtasks.total++;
+    if (t.s === "done") parent.subtasks.done++;
+  }
+  custom = readPrefs(mode + "-views", []);
+  reconcileChatUpdates();
+  for (const job of result.jobs ?? (result.job ? [result.job] : [])) {
+    const t = task(job.id);
+    if (!t || agentJobs.has(job.id) || t.messages.length !== job.index) continue;
+    agentErrors.delete(t.id);
+    if (chatDrafts[t.id]?.trim() === job.text) delete chatDrafts[t.id];
+    void sendChat(t, job.text, job);
+  }
+}
+async function fetchJournal(action) {
+  const r = await fetch("/api/" + mode, {
+    method: action ? "POST" : "GET",
+    headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
+    body: action ? JSON.stringify({ ...action, rev: data.rev, access: agent?.settings.access, provider: agent?.settings.provider,
+      selection_version: ["ask", "verify", "options", "route"].includes(action.action) ? chatSelection.version : undefined }) : undefined,
+  });
+  if (!r.ok) throw Object.assign(Error((await r.text()).slice(0, 250)), { status: r.status });
+  return r.json();
+}
+function setAgent(next) {
+  const previous = agent?.settings;
+  if (previous && (previous.access !== next.settings.access || previous.provider !== next.settings.provider)) {
+    readReplies.clear();
+    choices.clear();
+    agentErrors.clear();
+  }
+  agent = next;
+  if (data && previous && previous.access !== next.settings.access) selectDrafts();
+  if (previous && previous.access !== next.settings.access) workPreferences.clear();
+}
+async function updateAgent(patch) {
+  if (busy || !agent || mode !== "live") return;
+  busy = "agent";
+  document.body.classList.add("busy");
+  try {
+    const response = await fetch("/api/agent", {
+      method: "POST",
+      headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
+      body: JSON.stringify({ ...agent.settings, ...patch }),
+    });
+    if (!response.ok) throw Error((await response.text()).slice(0, 250));
+    const updated = await response.json();
+    // On an explicit switch keep only the current unsent text on screen.
+    // Further edits in read mode never reach the persistent action draft.
+    const copy = patch.access === "read" && allowActions() && $("#msg")?.value;
+    setAgent(updated);
+    if (copy && readOnly()) chatDrafts[chosen] = copy;
+    if (patch.access) toast((readOnly() ? "Только чтение" : "Действия") + " · Для всех рабочих дел");
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    busy = "";
+    document.body.classList.remove("busy");
+    render(true);
+  }
+}
+async function request(action) {
+  const result = await fetchJournal(action);
+  // A later Codex response can reach the browser before this update.
+  if (!data || busy === "switch" || result.data.rev >= data.rev) hydrate(result);
+  return result.message;
+}
+async function apply(action, after, back) {
+  if (busy) return;
+  if (dirty && action?.action !== "notes") return toast("Сначала сохраните заметки встречи");
+  busy = "update";
+  document.body.classList.add("busy");
+  document.querySelectorAll("#notes, #outcome").forEach((el) => (el.readOnly = true));
+  try {
+    const msg = await request(action);
+    dismiss();
+    undoItem = back;
+    busy = "";
+    dirty = false;
+    if (after) after();
+    route(true);
+    if (msg) toast(msg, !!back);
+    return true;
+  } catch (err) {
+    if ($("#modal").open) {
+      const body = $(".modalbody");
+      body.querySelector(".failure")?.remove();
+      body.insertAdjacentHTML("beforeend", `<p class="failure">${esc(err.message)}</p>`);
+    } else toast(err.message);
+    return false;
+  } finally {
+    busy = "";
+    document.querySelectorAll("#notes, #outcome").forEach((el) => (el.readOnly = false));
+    document.body.classList.remove("busy");
+  }
+}
+let refreshTimer;
+async function refreshJournal() {
+  const button = $('[data-do="refresh"]');
+  clearTimeout(refreshTimer);
+  const started = performance.now();
+  button.setAttribute("aria-busy", "true");
+  document.body.classList.add("refreshing");
+  try {
+    await apply();
+  } finally {
+    button.removeAttribute("aria-busy");
+    // Resume the first turn on the redrawn button without delaying the data.
+    const elapsed = performance.now() - started;
+    const spin = $(".sidefoot .ic")?.getAnimations()[0];
+    if (spin) spin.currentTime = elapsed;
+    const remaining = Math.max(0, 650 - elapsed);
+    refreshTimer = setTimeout(() => document.body.classList.remove("refreshing"), remaining);
+  }
+}
+function payload(t, patch = {}, details = {}) {
+  return {
+    action: "edit",
+    id: t.id,
+    title: t.title,
+    step: t.step,
+    tag: t.tag,
+    due: t.due,
+    status: t.status,
+    ...patch,
+    details: { ...t.details, ...details },
+  };
+}
+function update(t, patch, extra, after) {
+  return apply(payload(t, patch, extra), after, payload(t));
+}
+function go(to) {
+  if (location.hash === "#" + to) {
+    if (!dirty) route();
+  }
+  else location.hash = to;
+}
+function topBar() {
+  return `<header class="top">${ib("menu", "Menu", "Меню", "hamb")}<nav class="mainnav">${a("today", "Диспетчер", "PanelsTopLeft", page !== "calendar" ? "active" : "")}${a("calendar", "Календарь", "CalendarDays", page === "calendar" ? "active" : "")}</nav>
+ <div class="topsearch">${b("search", `<span>Найти дело или человека</span><kbd>${searchKeys}</kbd>`, "Search", "searchbtn", "Поиск")}</div><div class="right row">
+ ${b("shortcuts", "<kbd>?</kbd>", "Keyboard", "ib shortcut-button", "Горячие клавиши")}
+ ${routeBtn("guide", "Как работать", "BookOpen", "guidebtn quiet")}
+ ${b("connection", `<i class="led unknown"></i><span>Codex CLI</span>${I("ChevronDown")}`, "", "connection", "Подключение Codex")}
+ ${ib("theme", "SunMoon", "Сменить тему")}${b("mode", mode === "demo" ? "Демо" : "Мои данные", "", "demo mode")}</div></header>`;
+}
+function nav() {
+  const row = (k) =>
+    a(
+      k,
+      `<span>${sections[k][0]}</span><span class="n">${["projects", "people", "guide"].includes(k) ? "" : (k === "today" ? tasksDay() : getQueue(k)).length || ""}</span>`,
+      sections[k][1],
+      (views.includes(page) ? "tasks" : page) === k ? "cur" : "",
+    );
+  return `<aside class="sidebar" aria-label="Разделы">${b("new", "Новое дело", "Plus", "primary add")}
+ ${allowActions() ? b("route-work", "Дать поручение", "Split", "route-work") : ""}
+ <nav>${["today", "inbox", "important", "tasks", "waiting", "verify", "later", "closed"].map(row).join("")}</nav>
+ <nav>${["projects", "people", "agent"].map(row).join("")}</nav>
+ <div class="nav-label">Сохранённые виды</div><nav>${row("focus")}${row("replies")}${custom.map((v) => a(v.id, esc(v.name), "Bookmark", page === v.id ? "cur" : "")).join("")}</nav>
+ <div class="lower"><nav>${a("health", "<span>Настройки</span>", "Radio", page === "health" ? "cur" : "")}${row("guide")}</nav>
+ <div class="sidefoot">${ava("Я")}<div><b>Личный трекер</b><small>${dateText(day)} · ${stamp(Date.now())} МСК</small></div>${ib("refresh", "RefreshCw", "Обновить журнал")}</div></div></aside>`;
+}
+// Include finished children even when the current filter or a collapsed branch hides them.
+function childProgress(t, label = "Подзадачи") {
+  if (!t?.subtasks) return "";
+  const { done, total } = t.subtasks;
+  return `<small class="child-progress"><span class="bar"><i style="width:${100 * done / total}%"></i></span>${esc(label)} · ${done} из ${total}</small>`;
+}
+function rowTask(t) {
+  const parent = task(t.parent);
+  const related = t.subtasks ? childProgress(t) : parent?.kind === "goal" ? childProgress(parent, parent.title) : "";
+  const urgent = open(t) && t.due && t.due <= day,
+    closed = !open(t);
+  const line = closed
+    ? statuses[t.s][0] +
+      " · " +
+      (t.edited
+        ? stamp(t.edited, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+        : t.project)
+    : t.snooze
+      ? "Отложено до " + dateText(t.snooze)
+      : types[t.kind][0] + " · " + (t.s === "waiting" ? personName(t.owner) : tagTier(t));
+  return `<div class="taskrow ${chosen === t.id ? "sel" : ""} ${closed ? "done" : ""}">
+ ${closed ? I(statuses[t.s][1]) : ib("done:" + t.id, "Circle", "Готово · " + t.title, "round")}
+ ${a(openTask(t), `<span class="tcopy"><b>${esc(t.title)}</b><small><span data-chat="${esc(t.id)}">${agentJobs.has(t.id) || needsRecovery(t) || hasSteps(t) ? runLabel(t) + " · " : ""}</span>${esc(line)}</small>${related}</span><span class="end">${closed ? I("ChevronRight") : urgent ? badge(esc(displayDue(t)), "amber", "Clock3") : esc(displayDue(t))}${t.star ? I("Star") : ""}</span>`, "", "tasklink")}</div>`;
+}
+const decisionQueue = () => allowActions()
+  ? tasks.filter((t) => eligible(t) && t.details.fields.caseQuestion?.trim()).sort(order)
+  : [];
+function today() {
+  if (!tasks.length) return `<section class="welcome">
+    <div class="eyebrow">${I("ListChecks")} Личный журнал</div>
+    <h2>С чего начнём?</h2>
+    <p>Запишите дело или поручите его агенту. В карточке останутся план, переписка и результат.</p>
+    <div class="welcome-launcher"><span>Агент</span>${workflowBar(chatSelection, {}, false, false)}</div>
+    <div class="row wrap">${allowActions() ? b("route-work", "Дать поручение", "Split", "primary") : routeBtn("health", "Настройки агента", "Radio")}
+    ${b("new", "Новое дело", "Plus")}</div>
+    ${mode === "live" ? b("demo", "Посмотреть пример журнала", "BookOpen", "textbtn") : ""}
+  </section>`;
+  const questions = decisionQueue();
+  const review = forReview();
+  const q = tasksDay(),
+    main = q.slice(0, 3),
+    undated = workQueue().filter((t) => !t.due),
+    upcoming = workQueue().filter((t) => t.due > day),
+    followUps = contacts.filter((p) => p.assigned.some((t) => eligible(t) && followUpDue(t))),
+    risk = getQueue("waiting").find((t) => t.due && t.due <= day),
+    done = getQueue("closed").filter((t) => t.edited.startsWith(day)),
+    verify = getQueue("verify");
+  const next = data.meetings
+    .filter((m) => !m.hidden && Date.parse(m.end) > Date.now())
+    .sort((a, b) => a.start.localeCompare(b.start))[0];
+  return `${risk ? `<div class="riskbar">${I("ClockAlert")}<div><div class="eyebrow">Срок под риском · ${esc(displayDue(risk))}</div>${a("today/" + risk.id, esc(risk.title))}<small>${esc(risk.step)}</small></div></div>` : ""}
+ ${questions.length ? sub("Нужны решения", questions.length, b("resolve-questions", "Ответить", "MessageSquare", "smallbtn")) : ""}
+ ${sub("На сегодня и просроченные", q.length, link("tasks", "Все задачи", "ArrowUpRight"))}${main.map(rowTask).join("") || hint("Дел с наступившим сроком нет.", "CheckCheck")}
+ ${q.length > 3 ? `<details id="extra"><summary>Ещё на сегодня · ${q.length - 3}</summary>${q.slice(3).map(rowTask).join("")}</details>` : ""}
+ ${review.length ? sub("Разобрать входящие", review.length, link("inbox", "Все входящие", "Inbox")) + review.map(rowTask).join("") : ""}
+ ${[["undated", "Без срока", undated], ["upcoming", "Предстоящие", upcoming]].map(([id, label, items]) => items.length ? `<details class="day-queue" data-day-group="${id}" ${items.some((t) => t.id === chosen) ? "open" : ""}><summary>${label} <span class="count">${items.length}</span>${I("ChevronDown")}</summary>${items.map(rowTask).join("")}</details>` : "").join("")}
+ ${followUps.length ? sub("Спросить статус", "", link("people", "Люди", "UsersRound")) +
+   `<div class="row wrap">${followUps.map((p) => routeBtn(personRoute(p.name), esc(personName(p.name)), "UserRoundCheck", "smallbtn")).join("")}</div>` : ""}
+ ${verify.length ? sub("Проверить", verify.length, link("verify", "К проверке", "ArrowUpRight")) + verify.slice(0, 3).map(rowTask).join("") : ""}
+ ${sub("Следующая встреча", "", link("calendar", "Календарь", "ArrowUpRight"))}
+ ${next ? a("calendar/" + next.start.slice(0, 10) + "/" + encodeURIComponent(next.id), `<span><b>${esc(next.title)}</b><small>${dateText(next.start.slice(0, 10))} · ${next.start.slice(11, 16)} – ${next.end.slice(11, 16)}</small></span>${I("ChevronRight")}`, "CalendarDays", "nextmeet") : a("calendar", "Открыть расписание дня", "CalendarDays", "nextmeet")}
+ ${done.length ? sub("Завершено сегодня", done.length, link("closed", "История")) + done.slice(0, 2).map(rowTask).join("") : ""}`;
+}
+function pageQueue() {
+  const list = getQueue(page);
+  if (page === "projects") return title("Проекты", "Открытые дела") + groups(list, rowTask);
+  return (
+    title(
+      sections[page][0],
+      list.length + " дел",
+      page === "verify" && list.length ? b("verifyall", "Условия дел", "ScanLine") : "",
+    ) +
+    (page === "closed"
+      ? sel(
+          "history",
+          [
+            ["all", "Все"],
+            ["done", "Готово"],
+            ["skip", "Не моё"],
+          ],
+          historyMode,
+          "История",
+        )
+      : "") +
+    (list
+      .map((t) =>
+        ["closed", "waiting", "verify"].includes(page)
+          ? `<section class="queuegroup">${rowTask(t)}<p>${esc(t.step)}</p><div class="row wrap">${followUpLabel(t)}${ref(t)}${open(t) ? "" : b("restore:" + t.id, "Вернуть в работу", "Undo2", "textbtn right")}</div></section>`
+          : rowTask(t),
+      )
+      .join("") || placeholder("Здесь пока нет дел"))
+  );
+}
+function groups(list, render) {
+  return (
+    Array.from(new Set(list.map((t) => t.project)))
+      .map((project) => {
+        const rows = list.filter((t) => t.project === project);
+        return sub(esc(project), rows.length) + rows.map(render).join("");
+      })
+      .join("") || placeholder("Проекты появятся после создания дел")
+  );
+}
+const countChecks = (t) => t.checks.filter((c) => c[1]).length;
+const progress = (t) =>
+  t.checks.length
+    ? `<div class="row"><span class="bar"><i style="width:${(100 * countChecks(t)) / t.checks.length}%"></i></span>${countChecks(t)} / ${t.checks.length}</div>`
+    : "—";
+const sizes = { owner: "Исполнитель", due: "Срок", progress: "Условия", agent: "Диалоги" };
+const distinct = (key) =>
+  Array.from(new Set(tasks.map((t) => t[key])))
+    .sort((a, b) => a.localeCompare(b, "ru"))
+    .map((k) => [k, k]);
+function tableData() {
+  const items = tasks.filter(
+    (t) =>
+      (filter === "all" || filter === t.s || (filter === "open" && open(t))) &&
+      (owner === "all" || owner === t.owner) &&
+      (project === "all" || project === t.project) &&
+      (period === "all" ||
+        (period === "today"
+          ? t.due === day
+          : period === "late"
+            ? open(t) && t.due && t.due < day
+            : t.due >= day && t.due <= shift(day, 6))),
+  );
+  return items.sort(
+    sort === "title"
+      ? (x, y) => x.title.localeCompare(y.title, "ru")
+      : sort === "due"
+        ? (x, y) => dueKey(x).localeCompare(dueKey(y))
+        : order,
+  );
+}
+function board(items) {
+  const render = (list) =>
+    `<div class="kanban">${orderKeys
+      .filter((s) => !["skip", "inbox"].includes(s) || list.some((t) => t.s === s))
+      .map((s) => {
+        const group = list.filter((t) => t.s === s);
+        return `<section class="lane" data-lane="${s}"><div class="row">${stat(s)}<small>${group.length}</small></div>${group.map((t) => `<div class="tile ${t.id === chosen ? "selected" : ""}" draggable="true" data-drag="${esc(t.id)}">${a(openTask(t), `<small>${key(t)} · ${types[t.kind][0]}</small><b>${esc(t.title)}</b><p>${esc(t.step)}</p><div class="row between">${ava(t.owner)}${esc(t.snooze ? dateText(t.snooze) : displayDue(t))}</div>`)}${sel("status-" + t.id, optionsStatus, t.s, "Статус " + key(t))}</div>`).join("") || "<small>Пусто</small>"}</section>`;
+      })
+      .join("")}</div>`;
+  return grouped
+    ? distinct("project")
+        .map(([key]) => {
+          const rows = items.filter((t) => t.project === key);
+          return rows.length ? sub(esc(key)) + render(rows) : "";
+        })
+        .join("")
+    : render(items);
+}
+function ancestors(t) {
+  const ids = new Set();
+  for (let id = t.parent; id && !ids.has(id); id = task(id)?.parent) ids.add(id);
+  return ids;
+}
+function treeRows(list) {
+  const visible = new Set(list.map((t) => t.id));
+  const roots = new Map(), children = new Map();
+  for (const t of list) {
+    const nested = visible.has(t.parent);
+    const group = nested ? children : roots;
+    const id = nested ? t.parent : t.project;
+    if (!group.has(id)) group.set(id, []);
+    group.get(id).push(t);
+  }
+  const rows = [];
+  function visit(t, depth, project) {
+    const branch = children.get(t.id) || [];
+    rows.push({ t, depth, project, count: branch.length });
+    if (!collapsed.has(t.id)) for (const child of branch) visit(child, depth + 1, project);
+  }
+  for (const [project, group] of roots) {
+    group.sort((x, y) => Number(y.kind === "goal") - Number(x.kind === "goal"));
+    for (const t of group) visit(t, 0, project);
+  }
+  return rows;
+}
+function table(list, tree) {
+  const row = (t, prefix = "", suffix = "") =>
+    `<tr class="${t.id === chosen ? "highlight" : ""}"><td>${prefix}${a(openTask(t), `<span><b>${esc(t.title)}</b><small><span data-chat="${esc(t.id)}">${agentJobs.has(t.id) || needsRecovery(t) || hasSteps(t) ? runLabel(t) + " · " : ""}</span>${key(t)} · ${esc(t.snooze ? "До " + dateText(t.snooze) : t.project)}</small>${childProgress(t)}</span>`, types[t.kind][1], "cell")}${suffix}</td><td>${stat(t.s)}</td>${visibleCols.map((c) => `<td>${{ owner: esc(personName(t.owner)), due: esc(displayDue(t)) || "—", progress: progress(t), agent: `<span data-run="${esc(t.id)}">${runLabel(t)}</span>` }[c]}</td>`).join("")}</tr>`;
+  const branchRow = ({ t, depth, project, count }, i, rows) => {
+    const group = project !== rows[i - 1]?.project
+      ? `<tr class="branch"><td colspan="${visibleCols.length + 2}">${I("Folders")} ${esc(project)}</td></tr>` : "";
+    const folded = collapsed.has(t.id);
+    const toggle = count
+      ? `<button class="btn ib" data-do="fold:${esc(t.id)}" aria-expanded="${!folded}" aria-label="${folded ? "Развернуть" : "Свернуть"} ветку ${key(t)}">${I(folded ? "ChevronRight" : "ChevronDown")}</button>`
+      : '<span class="leaf"></span>';
+    return group + row(t, `<div class="row tree-node" style="padding-left:${Math.min(depth, 8) * 18}px">${toggle}`, "</div>");
+  };
+  return `<div class="tablewrap"><table><thead><tr><th>Задача</th><th>Статус</th>${visibleCols.map((c) => "<th>" + sizes[c] + "</th>").join("")}</tr></thead><tbody>${
+    tree
+      ? treeRows(list).map(branchRow).join("")
+      : list.map((t) => row(t)).join("")
+  }</tbody></table></div>`;
+}
+function gantt(items) {
+  const dates = Array.from({ length: 7 }, (_, i) => shift(day, monthShift + i));
+  const rows = items.filter((t) => t.due && open(t) && t.due >= dates[0]);
+  return `<div class="row wrap padrow">${ib("earlier", "ChevronLeft", "Предыдущая неделя")}<b>${dateText(dates[0])} – ${dateText(dates[6])}</b>${ib("laterweek", "ChevronRight", "Следующая неделя")}${monthShift ? b("thisweek", "Сегодня", "", "textbtn") : ""}${badge("Мой ход", "blue")}${badge("Жду", "amber")}${badge("Цель", "green")}</div><div class="tablewrap"><div class="gwrap"><div class="gline gheader"><b>Дело</b><div class="timeline">${dates.map((d) => `<span>${dateText(d, { weekday: "short", day: "numeric" })}</span>`).join("")}</div></div>
+ ${!rows.length ? hint("Нет открытых дел со сроком в эту неделю или позже.") : rows.map((t) => `<div class="gline ${t.id === chosen ? "selected" : ""}">${a(openTask(t), `<span>${esc(t.title)}${childProgress(t)}</span>`, types[t.kind][1], "cell")}<div class="timeline"><span class="stripe ${t.s === "waiting" ? "await" : t.kind === "goal" ? "goal" : ""}" style="grid-column:1 / span ${dates.filter((d) => d <= t.due).length}">${dateText(t.due)}</span></div></div>`).join("")}</div></div>${hint("Полосы показывают время до срока. Задачи без срока и завершённые дела в график не входят.", "CalendarRange")}`;
+}
+function workspace() {
+  const saved = custom.find((v) => v.id === page),
+    k = views.includes(page) ? page : saved?.view || "list",
+    l = tableData();
+  return (
+    title(
+      saved?.name || "Все задачи",
+      "Личный журнал · " + l.length + " из " + tasks.length,
+      b("saveview", "Сохранить вид", "BookmarkPlus"),
+    ) +
+    `<div class="toolbar"><div class="seg">${views.map((v, i) => a(v, siteNames[v], ["List", "Columns3", "Network", "ChartGantt"][i], k === v ? "active" : "")).join("")}</div>
+ <div class="row">${ib("search", "Search", "Поиск по журналу")}${["list", "tree"].includes(k) ? ib("cols", "Columns3", "Столбцы") : k === "board" ? b("group", grouped ? "Без групп" : "По проектам", "Layers2", "quiet") : ""}${saved ? ib("dropview", "X", "Удалить вид") : ""}</div></div>
+ <div class="filters row wrap">${sel("filter", [["all", "Все статусы"], ["open", "Открытые"], ...optionsStatus], filter, "По статусу")}${sel("owner", [["all", "Все исполнители"], ...distinct("owner").map(([name]) => [name, personName(name)])], owner, "Исполнитель")}${sel("project", [["all", "Все проекты"], ...distinct("project")], project, "Проект")}${sel(
+   "period",
+   [
+     ["all", "Все сроки"],
+     ["today", "Сегодня"],
+     ["week", "За 7 дней"],
+     ["late", "Просрочено"],
+   ],
+   period,
+   "Срок",
+ )}${sel(
+   "sort",
+   [
+     ["priority", "По приоритету"],
+     ["due", "По сроку"],
+     ["title", "По названию"],
+   ],
+   sort,
+   "Порядок",
+ )}${b("clear", "Сбросить", "", "textbtn")}</div>` +
+    (l.length
+      ? k === "board"
+        ? board(l)
+        : k === "gantt"
+          ? gantt(l)
+          : table(l, k === "tree")
+      : placeholder("Нет совпадений"))
+  );
+}
+
+function ref(t) {
+  if (t.source?.startsWith("#")) return b("excerpt:" + t.id, "Пример сообщения", "MessagesSquare", "textbtn");
+  return external("Ссылка", t.source);
+}
+const external = (label, url) =>
+  url?.startsWith("https://")
+    ? `<a class="btn source" target="_blank" rel="noopener noreferrer" href="${esc(url)}">${I("ArrowUpRight")}${esc(label)}</a>`
+    : "";
+const allLinks = (t) => ref(t) + t.details.links.map(([label, url]) => external(label, url)).join("");
+function conditions(t) {
+  if (!t.checks.length) return open(t) ? b("conditions", "Добавить условия", "Plus", "textbtn") : "";
+  const done = countChecks(t), total = t.checks.length;
+  return `<details class="case-group evidence" data-panel="checks" ${t.s === "check" ? "open" : ""}>
+    <summary>${I("ListChecks")}Условия закрытия
+      <span class="bar right"><i style="width:${100 * done / total}%"></i></span>
+      <small>${done} из ${total}</small>${I("ChevronDown")}</summary>
+    <div class="facts">${t.checks.map(([label, ok], i) =>
+      `<button type="button" class="fact ${ok ? "ok" : ""}" aria-pressed="${ok}" data-do="check:${i}">${I(ok ? "CircleCheck" : "CircleDashed")}<span>${esc(label)}</span></button>`).join("")}</div>
+    ${b("conditions", "Изменить условия", "Pencil", "textbtn")}
+  </details>`;
+}
+const kindFields = {
+  reply: ["Адресат и ветка", "Черновик ответа"],
+  access: ["Система и учётная запись", "Какие права проверить"],
+  assign: ["Результат для исполнителя"],
+  decision: ["Варианты решения", "Риски"],
+  meeting: ["Цель и участники", "Решения и договорённости"],
+  goal: ["Этапы", "Критерий приёмки"],
+  work: ["План работы", "Как проверить результат"],
+};
+function prompts(t) {
+  const name = t.author === "Я" ? "" : t.author;
+  const missing = t.checks.filter(([, done]) => !done).map(([label]) => label);
+  const meeting = data.meetings.find((m) => m.id === t.details.meeting && !m.hidden);
+  const items = {
+    access: [
+      ["Проверить права", "Оцени основание для доступа и минимальные права. Раздели подтверждённые факты и то, что нужно сверить в системе."],
+      ["Уточнить права", "Составь краткий вопрос инициатору о нужной роли, проектах и сроке доступа."],
+      ["Ответ по заявке", "Предложи решение по заявке и черновик ответа. Не утверждай, что права выданы, без подтверждения."],
+    ],
+    meeting: [
+      ["Повестка", "Составь повестку с целью, участниками и решениями, которые нужно принять."],
+      ["Вопросы", "Подготовь вопросы к участникам и перечисли недостающие данные."],
+      ["Итоги", "Выдели из заметок договорённости, ответственных и сроки. Отметь открытые вопросы."],
+    ],
+    reply: [
+      [t.details.fields.reply1 ? "Доработать ответ" : "Черновик ответа", "Подготовь короткий ответ по сути обращения с учётом сохранённого черновика."],
+      ["Что уточнить", "Что мешает ответить? Сформулируй один вопрос адресату."],
+      ["Обещания", "Выдели обещания в переписке и проверь, есть ли подтверждение сроков."],
+    ],
+    decision: [
+      ["Сравнить", "Сравни возможные решения по выгоде, затратам и обратимости."],
+      ["Рекомендация", "Предложи одно решение. Обоснуй его и назови условия, при которых стоит изменить выбор."],
+      ["Согласование", "Составь список условий и вопросов перед согласованием."],
+    ],
+    assign: [
+      ["Поручение", "Составь поручение с результатом и сроком."],
+      ["Приёмка", "Предложи измеримые условия приёмки результата."],
+      ["Запрос статуса", "Подготовь короткий запрос о ходе работы и препятствиях."],
+    ],
+    goal: [
+      ["Этапы", "Разложи цель на этапы и предложи первый шаг."],
+      ["Метрики", "Подбери показатели для проверки достижения цели."],
+      ["Зависимости", "Найди зависимости и риски для срока."],
+    ],
+    work: [
+      [t.s === "waiting" ? "Снять блокировку" : "Следующий шаг", "Какой один шаг сейчас важнее всего с учётом статуса, срока и зависимостей?"],
+      [missing.length ? "Что осталось" : "Как проверить", "Определи, как проверить результат по условиям закрытия и что осталось сделать."],
+      ["План работы", "Подготовь конкретный план действий по задаче."],
+    ],
+  }[t.kind];
+  if (t.kind === "work" && /ошиб|сбо[йя]|инцидент|падени|баг\b/i.test(t.title)) {
+    items[0] = ["Найти причину", "Раздели симптомы, возможные причины и проверки, которые их различат."];
+    items[1] = ["Шаги проверки", "Предложи безопасный сценарий воспроизведения и проверку исправления."];
+  }
+  if (t.kind === "work" && /метрик|статистик|отч[её]т/i.test(t.title)) {
+    items[0] = ["Показатели", "Определи период, показатели и источники для сравнения."];
+    items[2] = ["Сводка", "Подготовь сводку на основе имеющихся данных и укажи пробелы."];
+  }
+  const context = t.kind === "meeting" ? meeting?.title : t.kind === "assign" ? t.owner : t.kind === "reply" ? name : "";
+  return items.map(([label, question]) => [label, question + "\nДело «" + t.title + "»" + (context ? " · " + context : "")]);
+}
+
+const occupied = t => t && (agentJobs.has(t.id) || Object.hasOwn(activeModels, t.id));
+const optionContext = t => JSON.stringify([mode, t.title, t.step, t.due, t.excerpt, t.details]);
+function variantsFor(t) {
+  const options = choices.get(t.id);
+  return open(t) && options && options.context === optionContext(t) ? options.items : [];
+}
+
+function fillPrompt(t, text) {
+  const input = $("#msg");
+  if (input.value.trim() && input.value !== text && !prompts(t).some(([, value]) => value === input.value) &&
+      !variantsFor(t).some(([, , value]) => value === input.value) &&
+      !confirm("Заменить ваш черновик предложенным текстом?")) return;
+  input.value = chatDrafts[t.id] = text;
+  sizePrompt();
+  input.focus();
+}
+
+const effortNames = {
+  none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max",
+};
+function modelChoice(t) {
+  const {model, effort} = activeSelection(t) || chatSelection;
+  return {provider: "codex", id: model, name: model || "Модель CLI", level: effort};
+}
+function selectionSnapshot(t) {
+  const { provider, id, level } = modelChoice(t);
+  return { provider, model: id, effort: level, harness:harness(t) };
+}
+function setChatSelection(next) {
+  if (next.version < chatSelection.version) return;
+  if (next.provider !== chatSelection.provider || next.harness !== chatSelection.harness) {
+    for (const id of readReplies.keys()) if (!agentJobs.has(id)) readReplies.delete(id);
+  }
+  chatSelection = next;
+}
+const defaultSelection = harness => ({provider:"codex", harness, model:"", effort:""});
+async function persistSelection(selection, version) {
+  const response = await fetch("/api/chat-selection", {
+    method: "POST",
+    headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
+    body: JSON.stringify({ ...selection, version }),
+  });
+  if (!response.ok) {
+    if (response.status === 409) {
+      const latest = await fetch("/api/chat-selection", { headers: { "X-Dispatcher": "local" } });
+      if (latest.ok) setChatSelection(await latest.json());
+    }
+    throw Error((await response.text()).slice(0, 250));
+  }
+  const saved = await response.json();
+  setChatSelection(saved);
+  return saved.version;
+}
+async function saveChatSelection(t, selection) {
+  busy = "model";
+  document.body.classList.add("busy");
+  try {
+    await persistSelection(selection, chatSelection.version);
+    if (t) agentErrors.delete(t.id);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    busy = "";
+    document.body.classList.remove("busy");
+    render(true);
+  }
+}
+function pickerButton(kind, label, value) {
+  return `<button type="button" data-picker="${kind}" aria-haspopup="dialog"
+    aria-label="${esc(label)}" title="${esc(label)}">${esc(value)}</button>`;
+}
+function fillModels() {
+  const button = $('[data-picker="model"]');
+  if (!button) return;
+  const { name, level } = modelChoice(cur());
+  button.textContent = name;
+  button.title = name + " · " + assistantName();
+  button.setAttribute("aria-label", "Выбрать модель · " + button.title);
+  const effort = $('[data-picker="effort"]');
+  if (effort) {
+    effort.textContent = effortNames[level] || "Auto";
+    effort.setAttribute("aria-label", "Уровень рассуждения · " + effort.textContent);
+  }
+}
+
+function openPicker(anchor) {
+  if (anchor.dataset.picker === "access") {
+    modal("Режим работы", hint(accessDescription()) +
+      `<div class="actionlist">${b("access:actions", "Действия", "Play", readOnly() ? "" : "primary")}
+      ${b("access:read", "Только чтение", "Eye", readOnly() ? "primary" : "")}</div>`);
+    return;
+  }
+  const t = cur();
+  const claude = harness(t) === "o3_claude";
+  const levels = claude ? ["low", "medium", "high", "max"] : Object.keys(effortNames);
+  const model = claude
+    ? `<select id="model-name">${options([["", "По умолчанию"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]], chatSelection.model)}</select>`
+    : `<input id="model-name" value="${esc(chatSelection.model)}" maxlength="180" placeholder="По умолчанию" autofocus>`;
+  modal("Модель · " + assistantName(t),
+    `<label>Название модели${model}</label>
+    <label>Уровень рассуждения<select id="model-effort">${options([["", "По умолчанию"], ...levels.map(k => [k, effortNames[k]])], chatSelection.effort)}</select></label>
+    <p>По умолчанию агент использует настройки командной строки. Выбор действует для следующих запросов.</p>`, saveBtn("save-model"));
+}
+
+
+const waitingForUser = (job) => job?.approval && !job.stopping;
+const runLabel = (t) => waitingForUser(agentJobs.get(t.id)) ? "Нужен ответ"
+  : agentJobs.has(t.id) ? "В работе" : needsRecovery(t) ? "Прервано" : hasSteps(t) ? "Остались шаги" : readReplies.has(t.id) ? "Временный чат" : hasDialog(t) ? "Есть диалог" : "—";
+function pendingChat(t) {
+  const job = agentJobs.get(t.id);
+  return t.messages.length === job?.index ? job : null;
+}
+function chatTitle(t) {
+  const thread = harness(t) === "o3_claude" ? "" : pendingChat(t)?.thread || ((t.thread_harness || "codex") === harness(t) ? t.thread : "");
+  const count = t.messages.length + (readReplies.get(t.id)?.length || 0);
+  return I("Sparkles") + "Чат с " + assistantName() + (count ? `<span class="count">${count}</span>` : "") +
+    '<span class="spacer"></span>' + (thread && !readOnly()
+      ? `<a class="link" href="codex://threads/${encodeURIComponent(thread)}" title="Открыть в приложении Codex">В Codex ${I("ArrowUpRight")}</a>`
+      : "") + I("ChevronDown");
+}
+// Only render a small subset of Markdown. Never interpret model HTML or load remote assets.
+function replyText(text) {
+  const inline = (line) => line.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https:\/\/[^\s)]+\))/g)
+    .map((part, i) => {
+      if (!(i % 2)) return esc(part);
+      if (part.startsWith("`")) return "<code>" + esc(part.slice(1, -1)) + "</code>";
+      if (part.startsWith("**")) return "<strong>" + esc(part.slice(2, -2)) + "</strong>";
+      const split = part.indexOf("](");
+      return `<a href="${esc(part.slice(split + 2, -1))}" target="_blank" rel="noopener noreferrer">${esc(part.slice(1, split))}</a>`;
+    }).join("");
+  return text.split(/^```[^\n]*\n?/m).map((block, i) => {
+    if (i % 2) return `<pre><code>${esc(block.trimEnd())}</code></pre>`;
+    return block.split("\n").map((line) => {
+      if (/^#{1,6} /.test(line)) return "<strong>" + inline(line.replace(/^#+ /, "")) + "</strong>";
+      return inline(line.replace(/^(\s*)[-*] /, "$1• "));
+    }).join("\n");
+  }).join("");
+}
+const chatPair = ([q, r], i) =>
+  `<div class="bubble user">${esc(q)}</div><div class="bubble bot">${replyText(r)}</div>` +
+  (Number.isInteger(i) ? reviewNote(cur()?.reports?.[i], i) : "") +
+  `<div class="reply-tools">${allowActions() && Number.isInteger(i) ? b("annotate:" + i, "Замечания", "Pencil", "textbtn") : ""}${allowActions() && Number.isInteger(i) ? b("decision:" + i, "В карточку", "Bookmark", "textbtn") : ""}${ib("copy-reply:" + i, "Copy", "Скопировать ответ")}${ib("reuse:" + i, "Pencil", "Изменить вопрос")}</div>`;
+const readPair = (pair, i) => chatPair(pair, "read-" + i);
+const replyAt = (t, index) => index.startsWith("read-")
+  ? readReplies.get(t.id)?.[index.slice(5)] : t.messages[index];
+function chatTail(t) {
+  const job = pendingChat(t);
+  if (job) {
+    const label = job.stopping ? "Останавливаю…" :
+      job.activity ? esc(job.activity) : job.partial ? "Пишет…" : isReview(job.text) ? "Проверяю выполнение…" :
+      job.stage === "sending" ? "Отправляю вопрос…" : job.stage === "starting" ? "Открываю диалог…" : assistantName() + " готовит ответ…";
+    return `<div class="bubble user">${esc(job.text)}</div>` +
+      (job.partial ? `<div class="bubble bot stream">${esc(job.partial)}</div>` : "") +
+      (job.approval && !job.stopping ? "" : `<div class="pending">${I("LoaderCircle")}${label}<span data-elapsed aria-hidden="true"></span></div>`);
+  }
+  const error = agentErrors.get(t.id);
+  if (error?.question) return `<div class="bubble user">${esc(error.question)}</div>` + hint(esc(error.message), "ClockAlert", "warn");
+  if (t.messages.length || readReplies.has(t.id)) return "";
+  return t.thread && t.thread_harness !== "o3_claude" && !readOnly() ? "<small>Предыдущие сообщения доступны по ссылке «В Codex».</small>" :
+    `<small>${assistantName()} получит контекст этого дела вместе с первым вопросом.</small>`;
+}
+
+const doTask = "Выполни безопасную часть следующего шага этого дела. Сначала проверь по данным дела, что уже сделано. Учитывай согласованные решения и ограничения. Не отправляй сообщения или приглашения, не выдавай доступ, не публикуй, не изменяй внешние данные и не выполняй необратимые действия без отдельного явного подтверждения. Верни готовый результат с основанием. Только если не хватает данных, собери оставшиеся вопросы вместе.";
+function readyPrompts(t) {
+  const variants = variantsFor(t);
+  if (!variants.length) return "";
+  const chips = variants.map(([label, reason], i) => b("variant:" + i, esc(label), "", "agent-action", label + " · " + reason)).join("");
+  return `<div id="ready-prompts" role="group" aria-label="Готовые варианты">${chips}</div>`;
+}
+
+function promptActions(t, ready, show) {
+  return `<div class="agent-actions">
+    ${quickAgent(open(t), allowActions(), !!ready)}
+    ${ready}
+    <div id="prompt-list" role="group" aria-label="Подсказки для дела" ${show ? "" : "hidden"}>
+      ${prompts(t).map(([label], i) => b("suggest:" + i, esc(label), "", "agent-action")).join("")}
+    </div>
+  </div>`;
+}
+function composer(t) {
+  const ready = readyPrompts(t);
+  const show = !ready && open(t) && readPrefs("suggestions", true);
+  return `<footer class="composer">
+    ${promptActions(t, ready, show)}
+    ${workflowBar(activeSelection(t) || chatSelection, workOptions(t), !!occupied(t), allowActions())}
+    <div class="composebox">
+      <textarea id="msg" rows="1" maxlength="3000" aria-label="Задание ${assistantName()}" placeholder="${readOnly() ? "Что хотите уточнить?" : "Что нужно сделать?"}">${esc(chatDrafts[t.id] || "")}</textarea>
+      <div class="composebottom">
+        <button type="button" class="btn ib" data-do="suggestions" aria-expanded="${show}"
+          aria-controls="prompt-list" aria-label="Подсказки" title="Подсказки">${I("Sparkles")}</button>
+        ${b("chat-context", "<span>Контекст</span>", "Info", "textbtn", "Контекст запроса")}
+        ${accessPicker()}
+        ${occupied(t) && !activeSelection(t) ? "" : `<span class="model-pill">
+          ${pickerButton("model", "Выбрать модель", "")}
+          ${pickerButton("effort", "Уровень рассуждения", "")}
+        </span>`}
+        ${ib("voice", "Mic", "Голосовой режим", "voice-button")}
+        ${ib("chat", "ArrowUp", "Отправить запрос в " + assistantName(), "agent-primary")}
+      </div>
+    </div>
+  </footer>`;
+}
+
+function showPrompts(show) {
+  const list = $("#prompt-list"), button = $('[data-do="suggestions"]');
+  list.hidden = !show;
+  if ($("#ready-prompts")) $("#ready-prompts").hidden = show;
+  button.setAttribute("aria-expanded", String(show));
+  (show ? list.querySelector("button:not(:disabled)") : button).focus({ preventScroll: true });
+}
+
+function sizePrompt() {
+  const el = $("#msg");
+  if (!el) return;
+  // WKWebView versions without field-sizing still need multiline input.
+  el.style.height = "auto";
+  el.style.height = el.scrollHeight + "px";
+}
+
+function agentStatus(t) {
+  const job = agentJobs.get(t.id);
+  if (job?.action === "options")
+    return hint(assistantName() + " подбирает варианты для этого дела…", "Sparkles", "pending");
+  if (isReview(job?.text))
+    return hint("Проверяю выполнение. Можно перейти к другим делам.", "ScanLine", "pending");
+  const error = agentErrors.get(t.id);
+  const warning = error?.message;
+  const notice = warning ? hint(esc(warning) + ib("copy-error", "Copy", "Скопировать ошибку"), "ClockAlert", "warn") : "";
+  return notice + reviewPanel(t.messages[t.review_index], readOnly() ? readReplies.get(t.id) : undefined, error?.question);
+}
+function meetingTime(m) {
+  return dateText(m.start.slice(0, 10), { weekday: "short", day: "numeric", month: "short" }) +
+    " · " + stamp(m.start) + "–" + stamp(m.end);
+}
+function meetingTools(t, meeting) {
+  if (mode !== "live") return "";
+  if (meeting) return hint(link("calendar/" + meeting.start.slice(0, 10) + "/" + encodeURIComponent(meeting.id),
+    esc(meeting.title + " · " + meetingTime(meeting) + " МСК")), "CalendarDays");
+  return "";
+}
+
+function planner() {
+  modal("Новая встреча", `<label>Название<input id="meeting-title" required maxlength="240" autofocus></label>
+    <label>Дата<input id="meeting-date" type="date" value="${calendarDay}" required min="1900-01-01" max="2200-12-31"></label>
+    <div class="formpair"><label>Начало, МСК<input type="time" required id="meeting-start" value="10:00"></label>
+    <label>Конец, МСК<input type="time" required id="meeting-end" value="10:30"></label></div>
+    <p>Встреча появится в календаре Диспетчера. Приглашения не отправляются.</p>`,
+    saveBtn("save-meeting", "Добавить встречу"));
+}
+
+function saveMeeting() {
+  for (const el of document.querySelectorAll('.modalbody input')) {
+    el.setCustomValidity("");
+    if (!el.reportValidity()) return;
+  }
+  const date = $("#meeting-date").value;
+  const time = name => date + "T" + $("#meeting-" + name).value + ":00+03:00";
+  const start = time("start"), end = time("end");
+  if (end <= start) {
+    $("#meeting-end").setCustomValidity("Укажите время после начала встречи.");
+    return $("#meeting-end").reportValidity();
+  }
+  const title = $("#meeting-title").value.trim();
+  if (!title) return $("#meeting-title").focus();
+  return apply({ action: "meeting", title, start, end }, () => {
+    const meeting = data.meetings.find(m => m.title === title && Date.parse(m.start) === Date.parse(start));
+    go("calendar/" + date + (meeting ? "/" + encodeURIComponent(meeting.id) : ""));
+  });
+}
+
+const personKey = (name) => (name || "").trim().replace(/^@\s*/, "").replace(/\s+/g, " ").toLowerCase();
+const isPerson = (name) => !["", "я", "вы"].includes(personKey(name));
+const personLabels = new Map();
+const labeledPerson = /^(.+?)\s+\(@?([a-z0-9_.-]+)\)$/i;
+function indexNames() {
+  personLabels.clear();
+  for (const t of tasks) {
+    const label = t.author_display || t.author;
+    const match = label?.match(labeledPerson);
+    if (!match) continue;
+    for (const key of [personKey(match[1]), personKey(match[2])]) {
+      // If two people share a name, only use their own explicit display labels.
+      if (isPerson(key)) personLabels.set(key, !personLabels.has(key) || personLabels.get(key) === label ? label : "");
+    }
+  }
+}
+const personName = (name) => personLabels.get(personKey(name)) || name;
+const contactId = (name) => personKey(personName(name)?.match(labeledPerson)?.[2] || name);
+const matchesPerson = (p, query) => p.id.includes(personKey(query)) || personKey(personName(p.name)).includes(personKey(query));
+const personRoute = (name) => "people/@" + encodeURIComponent(contactId(name));
+const personLink = (name, label = personName(name)) => isPerson(name) ? link(personRoute(name), esc(label), "UserRoundCheck") : esc(name);
+const followUpDue = (t) => t.details.follow_up && t.details.follow_up <= day;
+function followUpLabel(t) {
+  const date = t.details.follow_up;
+  if (!open(t) || !date) return "";
+  return badge("Спросить статус · " + (date === day ? "сегодня" : dateText(date)), followUpDue(t) ? "amber" : "neutral", "Clock3");
+}
+function repairLink(t) {
+  if (readOnly() || harness(t) === "o3_claude" || (mode === "demo" && !agentErrors.has(t.id))) return "";
+  const url = new URL("codex://threads/new");
+  const issue = agentErrors.get(t.id)?.message || "Проверь, почему Codex CLI не возвращает ответ в чате этого дела.";
+  url.searchParams.set("prompt", `Найди причину ошибки в чате Диспетчера, исправь её и проверь результат. Не повторяй исходное поручение и не меняй журнал.\n\n${key(t)} · ${issue}`);
+  return `<a class="btn" href="${esc(url.href)}" title="Открыть новый чат Codex для исправления ошибки">${I("Activity")}Починить</a>`;
+}
+function taskActions(t) {
+  const assign = t.kind === "assign" && !isPerson(t.details.owner) && !t.snooze;
+  const check = !t.snooze && (t.s === "check" || t.s === "waiting" || t.kind === "access");
+  const label = { reply: "Мой ответ", decision: "Решение", goal: "Этапы", access: "Права",
+    assign: "Результат", meeting: "Итоги" }[t.kind];
+  const taskAction = t.snooze ? b("wake", "Вернуть", "AlarmClock", "suggested")
+    : t.kind === "work" ? planButton(t.details.fields)
+    : b("fields", label, types[t.kind][1], check || assign ? "" : "suggested");
+  return cardButtons(t, { taskAction, active: open(t), check, assign, repair: repairLink(t) });
+}
+const normalize = (s) => s.trim().replace(/[.!?]+$/, "").replace(/\s+/g, " ").toLowerCase();
+const manualStep = (t) => [normalize(t.title), "разобрать обращение и уточнить следующий шаг"].includes(normalize(t.step)) ? "" : t.step.trim();
+function whyNow(t) {
+  if (t.snooze) return "";
+  if (followUpDue(t) && isPerson(t.details.owner)) return "Пора спросить статус у исполнителя";
+  if (t.due && t.due < day) return "Срок прошёл";
+  if (t.due === day) return t.s === "promised" ? "Обещано на сегодня" : "Срок сегодня";
+  if (t.s === "check") return "Нужно подтвердить результат";
+  if (t.s === "inbox") return t.author ? "Обращение от " + (t.author_display || personName(t.author)) : "Новое обращение";
+  if (t.star) return "Вы отметили дело как важное";
+  if (t.s === "promised") return "Ваше обещание";
+  if (t.s === "waiting") return isPerson(t.owner) ? "Ждём ответ от " + personName(t.owner) : "Ждём ответ";
+  return t.due ? "Предстоит по плану" : "Без срока";
+}
+function stepText(step, panel) {
+  return step.length > 105 || step.includes("\n")
+    ? `<details data-panel="${panel}"><summary><span>${esc(step)}</span>${I("ChevronDown")}</summary></details>`
+    : `<span>${esc(step)}</span>`;
+}
+function nextStep(t) {
+  const edit = ib("edit", "Pencil", "Изменить дело");
+  if (!open(t)) {
+    const result = t.details.fields.myDecision;
+    if (!result || normalize(result) === normalize(t.title))
+      return `<div class="row between"><small>${t.edited ? stamp(t.edited, { day: "numeric", month: "long" }) : "Вручную"}</small>${edit}</div>`;
+    return `<div class="next-step row" role="group" aria-label="Результат">${I("CircleCheck")}${stepText(result, "step")}${edit}</div>`;
+  }
+  const step = manualStep(t);
+  const why = whyNow(t);
+  return `<div class="next-step row" role="group" aria-label="Следующий шаг">
+    ${I("NextStep")}<div class="step-content">
+      ${why ? `<small class="step-reason">${esc(why)}</small>` : ""}
+      ${step ? stepText(step, "step") : b("edit", "Задать следующий шаг", "Plus", "textbtn")}
+    </div>${step ? edit : ""}
+  </div>`;
+}
+function delegation(t) {
+  if (!isPerson(t.details.owner)) return "";
+  return `<div class="delegation"><div class="row wrap">${personLink(t.owner)}${followUpLabel(t)}
+    ${open(t) ? b("report:" + t.id, "Записать статус", "Pencil", "textbtn") : ""}</div>
+    ${t.details.status_note ? `<p class="textblock">${esc(t.details.status_note)}</p>` : ""}</div>`;
+}
+function card(t) {
+  const d = t.details, meeting = data.meetings.find((m) => m.id === d.meeting && !m.hidden);
+  const children = tasks.filter((x) => x.parent === t.id);
+  const tab = (ico, label, content) =>
+    `<details class="expandable" name="cardinfo" data-panel="${ico}"><summary>${I(ico)}${label}${I("ChevronDown")}</summary><div class="fullbody">${content}</div></details>`;
+  const context = `<p><b>Участник</b> · ${personLink(t.author, t.author_display || personName(t.author))}</p>
+    <p><b>Исполнитель</b> · ${personLink(t.owner)}</p><p><b>Проект</b> · ${esc(t.project)}</p>
+    ${d.notes ? `<p class="textblock">${esc(d.notes)}</p>` : ""}
+    ${!open(t) && t.step ? `<p class="textblock">${esc(t.step)}</p>` : ""}
+    ${kindFields[t.kind].map((name, i) => d.fields[t.kind + i] ? `<p class="textblock"><b>${name}</b> · ${esc(d.fields[t.kind + i])}</p>` : "").join("")}
+    ${open(t) && d.fields.myDecision ? `<p class="textblock"><b>Моё решение</b> · ${esc(d.fields.myDecision)}</p>` : ""}
+    ${t.parent ? sub("Родительское дело") + quickLink(task(t.parent), "tree") : ""}
+    ${children.length ? sub("Подзадачи") + children.map((child) => quickLink(child, "tree")).join("") : ""}
+    ${meeting ? link("calendar/" + meeting.start.slice(0, 10) + "/" + encodeURIComponent(meeting.id), esc(meeting.title), "CalendarDays") : ""}
+    ${t.source || t.excerpt ? `<div class="event">${ref(t)}${t.excerpt && t.excerpt !== d.notes ? `<p class="textblock">${esc(t.excerpt)}</p>` : ""}</div>` : ""}
+    ${decisionSummary(t, esc)}
+    ${t.events.map((s) => `<div class="event">${esc(s)}</div>`).join("")}`;
+  const due = t.due === day ? (t.snooze ? "сегодня" : "Сегодня") : dateText(t.due);
+  return `<aside class="card sheet" aria-label="Карточка ${key(t)}">
+ ${taskActions(t)}
+ <div class="cardbar row">${ib("closecard", "PanelRightClose", "Закрыть карточку", "quiet")}<span class="code">${key(t)}</span>${ib("star", "Star", t.star ? "Убрать из важных" : "В важные", t.star ? "starred" : "")}<div class="kind">${I(types[t.kind][1])}${sel("kind", kindOptions, t.kind, "Тип карточки")}</div>
+    <div class="case-meta row wrap"><button data-do="status" title="Изменить статус">${stat(t.s)}</button>
+    ${t.due ? badge(esc((t.snooze ? "Срок " : "") + due + (d.clock ? ", " + d.clock : "")), t.due < day && open(t) ? "amber" : "neutral", "Clock3") : ""}
+    ${t.snooze ? badge(t.snooze === "forever" ? "До возврата вручную" : "Вернётся " + dateText(t.snooze), "amber", "AlarmClock") : ""}</div>
+    ${ib("closecard", "X", "Вернуться к списку")}</div>
+ <div class="sheetbody" id="sheetbody">
+ <h2>${esc(t.title)}</h2>
+ ${t.subtasks ? link("tree/" + t.id, childProgress(t), "Network") : ""}
+ <div class="case-next">${nextStep(t)}</div>
+ ${delegation(t)}
+ ${meetingTools(t, meeting)}
+ <div id="work-state">${workState(t)}</div>
+ <div id="agent-status" role="status">${agentStatus(t)}</div>
+ ${conditions(t)}
+ <div class="evidence-tabs">${tab("AlignLeft", "Полный контекст", context)}${tab("Link2", 'Ссылки <span class="count">' + (Number(!!t.source) + d.links.length) + "</span>", allLinks(t) + b("linkref", "Добавить ссылку", "Plus", "textbtn"))}</div>
+ <details class="conversation case-group" id="dialogue" data-panel="chat" ${pendingChat(t) || page === "agent" ? "open" : ""}>
+ <summary id="chat-title">${chatTitle(t)}</summary>
+ <div id="messages" aria-live="polite">${t.messages.map(chatPair).join("")}</div>
+ ${readOnly() ? `<div class="read-replies" aria-live="polite"><small>Только чтение · Уточнения временные. Скопируйте нужный ответ до обновления окна.</small>${(readReplies.get(t.id) || []).map(readPair).join("")}</div>` : ""}
+ <div id="chat-tail" role="status">${chatTail(t)}</div><div id="chat-approval"></div>
+ ${ib("to-card", "ArrowUp", "К началу карточки", "right")}</details></div>
+ ${composer(t)}</aside>`;
+}
+function inboxAdvance(t) {
+  if (page !== "inbox" || inboxHistory || t.s !== "inbox") return;
+  const items = getQueue("inbox");
+  if ((items.find((item) => item.id === part) || items[0])?.id !== t.id) return;
+  const next = adjacent(items.map((item) => item.id), t.id), hash = location.hash;
+  return () => {
+    if (location.hash !== hash || page !== "inbox" || inboxHistory || task(t.id)?.s === "inbox") return;
+    go(next && task(next)?.s === "inbox" ? "inbox/" + next : "inbox");
+  };
+}
+function inbox() {
+  const pending = getQueue("inbox");
+  const items = inboxHistory ? tasks.filter((t) => t.source && t.s !== "inbox") : pending;
+  const tabs = `<nav class="seg" aria-label="Обращения">${a("inbox", "Новые · " + pending.length, "", inboxHistory ? "" : "active")}${a("inbox/history", "Разобранные", "", inboxHistory ? "active" : "")}</nav>`;
+  const t = items.find((t) => t.id === part) || items[0];
+  const description = t ? (t.excerpt || t.step).trim() : "";
+  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="padrow">${tabs}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
+ <section class="reader">${
+   t
+     ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
+ ${link(openTask(t, "tasks"), "Открыть карточку", "ArrowUpRight")}<div class="row wrap padrow">${t.s === "inbox" ? b("accept:" + t.id, "Взять в работу", "Plus", "primary") + b("assign:" + t.id, "Делегировать", "UserRoundCheck") + b("skip:" + t.id, "Не моё", "CircleMinus") : ""}${t.source?.startsWith("https://") && open(t) ? b("bind:" + t.id, "Связать с делом", "Link2") : ""}</div>`
+     : placeholder(inboxHistory ? "Пока нет разобранных обращений" : "Нет новых обращений")
+ }</section></div>`;
+}
+let peopleQuery = "";
+function indexPeople() {
+  const people = new Map();
+  for (const t of tasks) {
+    for (const name of [t.details.owner, t.author]) {
+      if (!isPerson(name)) continue;
+      const id = contactId(name);
+      if (!people.has(id)) people.set(id, { id, name, assigned: [], related: [], closed: [] });
+      const p = people.get(id);
+      const group = !open(t) ? p.closed : id === contactId(t.details.owner) ? p.assigned : p.related;
+      if (group.at(-1) !== t) group.push(t);
+    }
+  }
+  return [...people.values()].sort((a, b) => b.assigned.length - a.assigned.length || a.name.localeCompare(b.name, "ru"));
+}
+function personRow(p, selected = false) {
+  const count = p.assigned.length + p.related.length;
+  return a(personRoute(p.name), ava(personName(p.name)) +
+    `<span><b>${esc(personName(p.name))}</b><small>${p.assigned.length ? `Поручено · ${p.assigned.length} / ` : ""}Открыто · ${count}</small></span>`,
+    "", "mailrow" + (selected ? " sel" : ""));
+}
+function peopleList(selected) {
+  return contacts.filter((p) => matchesPerson(p, peopleQuery))
+    .map((p) => personRow(p, p.id === selected)).join("") || "<p class='caption'>Никого не нашли</p>";
+}
+function personTask(t, p) {
+  const assigned = contactId(t.details.owner) === p.id;
+  const note = t.details.status_note;
+  const expected = assigned && t.details.fields.assign0;
+  const last = note && assigned ? t.events.findLastIndex((event) => event.includes("1‑1 · " + t.details.owner + " · ")) : -1;
+  const changes = last >= 0 ? t.events.slice(last + 1) : [];
+  return `<article class="person-task">
+    ${a(openTask(t, "tasks"), `<b>${esc(t.title)}</b>${I("ChevronRight")}`, "", "quick")}
+    <div class="row wrap">${stat(t.s)}${assigned ? followUpLabel(t) : ""}
+    ${t.due ? badge("Срок · " + esc(displayDue(t)), open(t) && t.due < day ? "amber" : "neutral") : ""}
+    ${t.snooze ? badge("До " + dateText(t.snooze), "neutral", "AlarmClock") : ""}
+    <small>${key(t)} · ${esc(t.project)}${assigned ? "" : " · Исполнитель · " + esc(personName(t.owner))}</small></div>
+    ${open(t) && expected ? `<p class="textblock"><b>Ожидаемый результат</b> · ${esc(expected)}</p>` :
+      open(t) && manualStep(t) ? `<p>${esc(t.step)}</p>` : ""}
+    ${note && assigned ? `<p class="textblock"><b>Статус на 1‑1</b> · ${esc(note)}</p>` : ""}
+    ${changes.length ? `<details class="similar"><summary>После 1‑1 · ${changes.length}</summary>${changes.map((event) => `<p>${esc(event)}</p>`).join("")}</details>` : ""}
+    ${assigned && open(t) ? b("report:" + t.id, "Записать статус", "Pencil", "textbtn") : ""}</article>`;
+}
+function people() {
+  if (!contacts.length) return placeholder("Делегируйте дело или укажите исполнителя в карточке");
+  // Older bookmarks addressed people by their alphabetical position.
+  if (/^\d+$/.test(part)) {
+    const names = [...new Set(tasks.flatMap((t) => [t.author, t.owner]).filter(isPerson))].sort();
+    if (names[part]) part = personRoute(names[part]).split("/")[1];
+  }
+  const p = part ? contacts.find((p) => personRoute(p.name) === "people/" + part ||
+    "@" + encodeURIComponent(personKey(p.name)) === part) : contacts[0];
+  if (!p) return hint("Участник не найден. " + link("people", "Выбрать человека", "UsersRound"));
+  const byDate = (t) => [t.details.follow_up || "z", dueKey(t)].sort()[0];
+  const group = (name, list) => list.length ? sub(name, list.length) + list.map((t) => personTask(t, p)).join("") : "";
+  const assigned = [...p.assigned].sort((a, b) => byDate(a).localeCompare(byDate(b)) || order(a, b));
+  return `<div class="split"><section class="leftpane">${title("Люди", "Подготовка к 1‑1")}
+    <input id="find-person" type="search" aria-label="Найти человека" placeholder="Имя или логин" value="${esc(peopleQuery)}">
+    <div id="people-list" data-selected="${esc(p.id)}">${peopleList(p.id)}</div></section>
+    <section class="reader"><div class="personline">${ava(personName(p.name))}<h2>${esc(personName(p.name))}</h2></div>
+    ${group("Поручения к 1‑1", assigned) || hint("Нет открытых поручений. В карточке дела выберите «Делегировать».")}
+    ${group("Другие открытые дела", p.related)}
+    ${p.closed.length ? `<details class="person-history case-group"><summary>История <span class="count">${p.closed.length}</span>${I("ChevronDown")}</summary>${p.closed.map((t) => personTask(t, p)).join("")}</details>` : ""}</section></div>`;
+}
+function meetingTask(t) {
+  return a(openTask(t, "tasks"),
+    `<span><small>${esc(key(t))} · ${esc(statuses[t.s][0])}</small><br>${esc(t.title)}</span>${I("ChevronRight")}`,
+    statuses[t.s][1], "quick");
+}
+function meetingSources(t) {
+  const links = allLinks(t);
+  return (t.step || links) ? `<p><b>${esc(key(t))}</b> ${esc(t.step)}</p><div class="row wrap">${links}</div>` : "";
+}
+function calendar() {
+  const d = calendarDay,
+    time = (s) => s.slice(11, 16),
+    minute = (s) => Number(s.slice(11, 13)) * 60 + Number(s.slice(14, 16));
+  const list = data.meetings
+    .filter((m) => !m.hidden && m.start.slice(0, 10) <= d && m.end > d + "T00:00:00+03:00")
+    .sort((a, b) => a.start.localeCompare(b.start));
+  const picked = list.find((m) => encodeURIComponent(m.id) === selectedPerson) || list[0];
+  const spans = list.map((m) => ({
+    from: m.start.startsWith(d) ? minute(m.start) : 0,
+    to: m.end.startsWith(d) ? minute(m.end) : 1440,
+  }));
+  const collision = (x, y) => x !== y && x.from < y.to && x.to > y.from;
+  const conflicts = spans.filter((x) => spans.some((y) => collision(x, y))).length;
+  const pickedSpan = spans[list.indexOf(picked)];
+  const overlaps = list.filter((m, i) => collision(pickedSpan, spans[i]));
+  const start = Math.min(9, ...spans.map((s) => Math.floor(s.from / 60))),
+    end = Math.max(19, ...spans.map((s) => Math.ceil(s.to / 60)));
+  const now = stamp(Date.now());
+  const pos = (m) => (m - start * 60) * 1.2;
+  const related = picked ? tasks.filter(t => t.details.meeting === picked.id) : [];
+  const place = spans.map((s, i) => {
+    let lane = 0;
+    while (spans.slice(0, i).some((x) => collision(x, s) && x.lane === lane)) lane++;
+    s.lane = lane;
+    return s;
+  });
+  for (let i = 0; i < place.length; ) {
+    let j = i + 1,
+      last = place[i].to;
+    while (j < place.length && place[j].from < last) {
+      last = Math.max(last, place[j].to);
+      j++;
+    }
+    const group = place.slice(i, j);
+    const lanes = Math.max(...group.map((x) => x.lane)) + 1;
+    group.forEach((x) => (x.width = 100 / lanes));
+    i = j;
+  }
+  return `<div class="timeview"><section class="schedule"><div class="row between wrap"><div class="seg">${[day, shift(day, 1)].map((s, i) => a("calendar/" + s, i ? "Завтра" : "Сегодня", "", d === s ? "active" : "")).join("")}</div>
+ <div class="row">${ib("prevday", "ChevronLeft", "Предыдущий день")}<input id="date" type="date" aria-label="Дата" value="${d}" min="1900-01-01" max="2200-12-31">${ib("nextday", "ChevronRight", "Следующий день")}</div></div>
+ ${title(dateText(d, { day: "numeric", month: "long" }), cap(dateText(d, { weekday: "long" })) + " · МСК")}
+ <div class="row between wrap"><div class="caption">Встречи · ${list.length}</div>${b("planmeeting", "Новая встреча", "Plus", "smallbtn")}</div>
+ ${conflicts ? hint("Пересекаются встречи · " + conflicts, "ClockAlert", "warn") : ""}
+ ${
+   list.length
+     ? `<div class="schedulegrid" style="height:${(end - start) * 72 + 10}px">${Array.from({ length: end - start + 1 }, (_, i) => `<div class="hour" style="top:${i * 72}px"><span>${String(start + i).padStart(2, "0")}:00</span></div>`).join("")}
+ ${list
+   .map((m, i) => {
+     const s = place[i];
+     return `<a class="appointment ${m === picked ? "picked" : ""}" href="#calendar/${d}/${encodeURIComponent(m.id)}" style="top:${pos(s.from) + 2}px;height:${Math.max(18, pos(s.to) - pos(s.from) - 4)}px;left:${s.width * s.lane}%;width:calc(${s.width}% - 4px)"><b>${esc(m.title)}</b><span>${time(m.start)} – ${time(m.end)}</span></a>`;
+   })
+   .join("")}
+ ${d === day && +now.slice(0, 2) >= start && +now.slice(0, 2) < end ? `<div class="nowline" style="top:${pos(minute(d + "T" + now))}px"><b>${now}</b></div>` : ""}</div>`
+     : hint("На этот день встреч нет.", "CalendarDays")
+ }</section>
+ <section class="briefing">${
+   picked
+     ? `<div class="row between">${badge("Встреча", "green", "CalendarDays")}<small>${dateText(d)} · ${time(picked.start)} – ${time(picked.end)}</small></div>
+ <h2>${esc(picked.title)}</h2><p class="personname">${esc(picked.organizer)}</p>
+ ${overlaps.length ? hint("В это же время " + overlaps.map((m) => a("calendar/" + d + "/" + encodeURIComponent(m.id), time(m.start) + " · " + esc(m.title), "", "link")).join(", "), "ClockAlert", "warn") : ""}
+ ${sub("Связанные дела", related.length, b("attachmeeting", "Привязать дело", "Link2", "textbtn"))}${related.map(meetingTask).join("")}
+ ${sub("Вопросы и материалы")}${picked.briefing ? `<p class="textblock">${esc(picked.briefing)}</p>` : ""}${related.map(meetingSources).join("") || (picked.briefing || related.length ? "" : "<small>Привяжите дело, чтобы увидеть его следующий шаг и источники.</small>")}
+ ${sub("Мои заметки")}<textarea class="notepad" id="notes" data-id="${esc(picked.id)}" aria-label="Мои заметки" placeholder="Запишите решение или вопрос…">${esc(picked.notes)}</textarea>
+ ${sub("Итоги встречи")}<textarea class="notepad" id="outcome" aria-label="Итоги встречи">${esc(picked.outcome)}</textarea>
+ <div class="row padrow">${b("savenotes", "Сохранить", "Check", "primary")}<small>Только в журнале</small></div>`
+     : ""
+ }${routeBtn("today", "К делам", "ArrowLeft")}</section></div>`;
+}
+function accessPicker() {
+  if (!agent || mode !== "live") return "";
+  const value = readOnly() ? "Только чтение" : "Действия";
+  return pickerButton("access", "Режим для всех рабочих дел · " + value, value);
+}
+
+function accessDescription() {
+  return readOnly() ? "В режиме чтения агент отвечает без изменений и команды недоступны. Ответы остаются в окне до перезагрузки." :
+    "В режиме действий агент может работать с файлами. Выдачу разрешений подтверждаете вы.";
+}
+function health() {
+  return title("Настройки", "Личный журнал") +
+    `<section class="box background"><h2>Запуск агента</h2>
+      ${workflowBar(chatSelection, {}, false, false)}
+      <div class="row wrap settings-model">${pickerButton("model", "Выбрать модель", "")}${pickerButton("effort", "Уровень рассуждения", "")}</div>
+      <p>Установите выбранный инструмент и выполните вход в терминале. Уже начатые поручения продолжат работу с прежними настройками.</p>
+    </section>
+    ${agent ? `<section class="box background"><h2>Доступ</h2>
+      <label class="row wrap between">Режим ${sel("access", [["actions","Действия"],["read","Только чтение"]], agent.settings.access, "Режим работы")}</label>
+      <p>${accessDescription()}</p>
+      <label class="row wrap between">Браузер агента ${sel("browser", [["chrome","Google Chrome"],["lowkey","lowkey"]], agent.settings.browser, "Браузер")}</label>
+    </section>` : ""}
+    <section class="box background"><h2>Журнал</h2>
+      <p>Дела и переписка хранятся на этом компьютере. При запуске агент получает запрос и данные соответствующего дела.</p>
+      ${b("mode", "Сменить журнал", "BookOpen")} ${b("shortcuts", "Горячие клавиши", "Keyboard")}
+    </section>`;
+}
+
+function guide() {
+  return title("Как работать", "Диспетчер") +
+    `<section class="box background"><h2>Начните с поручения</h2>
+      <p>Нажмите «Дать поручение», выберите агента и опишите задачу. Номер дела, ссылка или название помогут найти нужную карточку.</p>
+      <p>Проверьте выбранные дела перед запуском. Второй агент может проверить ответ отдельно. Автопилот выбирает рекомендацию через 10 секунд. Разрешения на команды остаются за вами.</p>
+      <p>В карточке откройте «Замечания» под ответом. Нажмите строку и добавьте комментарий. Кнопка «Позже» сохраняет черновик.</p>
+      <p>Если связь прервалась, проверьте результат перед повторным запуском. Незаконченные шаги доступны в карточке.</p>
+      ${routeBtn("health","Настройки","Radio")} ${b("shortcuts","Горячие клавиши","Keyboard")}
+    </section>`;
+}
+
+
+function center() {
+  if (page === "calendar") return calendar();
+  if (isDay(page)) return dailyContent();
+  if (complex()) return { inbox, people, health, guide }[page]();
+  if (tablePage()) return workspace();
+  return pageQueue();
+}
+function queueIds() {
+  if (page === "tree" || custom.find((v) => v.id === page)?.view === "tree")
+    return treeRows(tableData()).map(({ t }) => t.id);
+  return (
+    isDay(page) && page === "today"
+      ? [...tasksDay(), ...workQueue().filter((t) => !t.due), ...workQueue().filter((t) => t.due > day), ...forReview(), ...getQueue("verify"), ...getQueue("waiting")]
+      : tablePage()
+        ? tableData()
+        : getQueue(page)
+  ).map((t) => t.id);
+}
+// Navigation uses pixels. Content panes keep their share of the available space.
+const paneWidths = { ...readPrefs("paneWidths", {}) };
+function fitPanes() {
+  const layout = $(".layout");
+  if (!layout) return;
+  const width = layout.clientWidth;
+  function fit(key, property, min, max, fallback) {
+    const handle = layout.querySelector(`[data-pane="${key}"]`);
+    if (!handle?.offsetWidth) return 0;
+    const grid = handle.parentElement;
+    const unit = key === "rail" ? 1 : grid.clientWidth;
+    const wanted = Number.isFinite(paneWidths[key]) ? paneWidths[key] * unit : fallback;
+    const px = Math.max(min, Math.min(max, Math.round(wanted)));
+    grid.style.setProperty(property, px + "px");
+    handle.setAttribute("aria-valuemin", min);
+    handle.setAttribute("aria-valuemax", max);
+    handle.setAttribute("aria-valuenow", px);
+    handle.setAttribute("aria-valuetext", px + " пикс.");
+    return px;
+  }
+  // Keep the list and the card usable even with the menu at its widest.
+  const minContent = 400;
+  const defaultRail = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--rail"));
+  const rail = fit("rail", "--rail", 192, Math.min(420, width - 2 * minContent - 64), defaultRail);
+  fit("sheet", "--sheet-width", minContent, width - rail - minContent, width * (rail ? 0.4 : 0.49));
+  const split = $(".split, .timeview");
+  if (split) {
+    const w = split.clientWidth;
+    const calendar = page === "calendar";
+    fit(page, "--list-width", calendar ? 320 : 300, w - 340, w * (calendar ? 0.38 : 0.35));
+  }
+}
+window.addEventListener("resize", fitPanes);
+const promptObserver = new ResizeObserver(sizePrompt);
+
+function addDivider(grid, key, label) {
+  const bar = document.createElement("div");
+  bar.className = "divider";
+  bar.dataset.pane = key;
+  bar.tabIndex = 0;
+  bar.setAttribute("role", "separator");
+  bar.setAttribute("aria-orientation", "vertical");
+  bar.setAttribute("aria-label", label);
+  bar.title = label + ". Перетащите границу или используйте стрелки ← →. Для сброса щёлкните дважды или нажмите Enter.";
+  grid.append(bar);
+  const direction = key === "sheet" ? -1 : 1;
+  const save = () => pref("paneWidths", paneWidths);
+  const reset = () => {
+    delete paneWidths[key];
+    fitPanes();
+    save();
+  };
+  function move(px) {
+    const bounded = Math.max(+bar.ariaValueMin, Math.min(+bar.ariaValueMax, px));
+    paneWidths[key] = bounded / (key === "rail" ? 1 : grid.clientWidth);
+    fitPanes();
+  }
+  let startX, startWidth;
+  bar.onpointerdown = (e) => {
+    if (!e.isPrimary || e.button !== 0) return;
+    startX = e.clientX;
+    startWidth = +bar.ariaValueNow;
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("moving");
+  };
+  bar.onpointermove = (e) => {
+    if (e.isPrimary && bar.hasPointerCapture(e.pointerId)) move(startWidth + direction * (e.clientX - startX));
+  };
+  bar.onlostpointercapture = () => {
+    bar.classList.remove("moving");
+    save();
+  };
+  bar.ondblclick = reset;
+  bar.onkeydown = (e) => {
+    if (e.key === "Enter") return reset();
+    if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+    e.preventDefault();
+    move(+bar.ariaValueNow + direction * (e.key === "ArrowRight" ? 16 : -16));
+    save();
+  };
+}
+
+function dayGroups() {
+  return Object.fromEntries([...document.querySelectorAll("[data-day-group]")].map((el) => [el.dataset.dayGroup, el.open]));
+}
+function restoreDayGroups(groups) {
+  for (const el of document.querySelectorAll("[data-day-group]"))
+    if (Object.hasOwn(groups, el.dataset.dayGroup)) el.open = groups[el.dataset.dayGroup];
+}
+function expandedPanels(root) {
+  return new Map([...root.querySelectorAll("details[data-panel]")].map((el) => [el.dataset.panel, el.open]));
+}
+function restorePanels(panels) {
+  for (const el of document.querySelectorAll(".sheet details[data-panel]"))
+    if (panels.has(el.dataset.panel)) el.open = panels.get(el.dataset.panel);
+}
+function render(keep = false) {
+  const openingChat = !keep || scrollKey !== chosen;
+  const input = keep && scrollKey === chosen && document.activeElement.id === "msg" ? $("#msg") : null;
+  const selection = input && [input.selectionStart, input.selectionEnd, input.selectionDirection];
+  const approvalInput = keep && scrollKey === chosen && $("#chat-approval :focus");
+  const t = cur(),
+    side = $(".sidebar")?.scrollTop || 0,
+    y = keep ? $("#center")?.scrollTop : 0,
+    z = keep && scrollKey === chosen ? $("#sheetbody")?.scrollTop : 0;
+  const scroll = keep ? [...document.querySelectorAll(".kanban,.tablewrap")].map((el) => el.scrollLeft) : [];
+  const position = keep ? $(".schedule,.leftpane")?.scrollTop : 0;
+  const profile = keep && page === "people" ? $("#people-list")?.dataset.selected : "";
+  const profileScroll = profile ? $(".reader").scrollTop : 0;
+  const panels = !openingChat && t ? expandedPanels(document) : null;
+  const groups = keep && page === "today" ? dayGroups() : null;
+  scrollKey = chosen;
+  document.body.classList.toggle("app-calendar", page === "calendar");
+  document.title = "Диспетчер · " + (sections[page]?.[0] || siteNames[page] || "Все задачи");
+  $("#root").innerHTML =
+    topBar() +
+    `<div class="layout ${page === "calendar" ? "calview" : ""} ${t ? "has-card" : ""} ${t && part ? "ondetail" : ""} ${tablePage() ? "wide" : ""} ${isDay(page) ? "dayview" : ""}">${page === "calendar" ? "" : nav()}${isDay(page) ? dailyHead() : ""}<section class="center ${complex() ? "complex" : ""} ${page === "health" || page === "guide" ? "padded" : ""}" id="center">${center()}</section>${t ? card(t) : ""}</div>`;
+  if ($(".sidebar")) addDivider($(".layout"), "rail", "Ширина меню");
+  if (t) addDivider($(".layout"), "sheet", "Ширина карточки");
+  if ($(".split")) addDivider($(".split"), page, "Ширина списка");
+  if ($(".timeview")) addDivider($(".timeview"), page, "Ширина расписания");
+  showShortcutHints(singleKeys, $("#root"));
+  fitPanes();
+  fillModels();
+  promptObserver.disconnect();
+  if (t) {
+    sizePrompt();
+    promptObserver.observe($(".composer"));
+  }
+  updateAgentControls();
+  if (panels) restorePanels(panels);
+  if (groups) restoreDayGroups(groups);
+  if ($(".sidebar")) $(".sidebar").scrollTop = side;
+  $("#center").scrollTop = y || 0;
+  if ($("#sheetbody")) $("#sheetbody").scrollTop = z || 0;
+  document.querySelectorAll(".kanban,.tablewrap").forEach((el, i) => (el.scrollLeft = scroll[i] || 0));
+  if ($(".schedule,.leftpane")) $(".schedule,.leftpane").scrollTop = position || 0;
+  if (profile && profile === $("#people-list")?.dataset.selected) $(".reader").scrollTop = profileScroll;
+  if (openingChat && t && (pendingChat(t) || page === "agent")) {
+    if (pendingChat(t)?.approval) scrollApproval();
+    else scrollChat();
+  }
+  if (approvalInput?.isConnected) approvalInput.focus({ preventScroll: true });
+  if (selection && $("#msg")) {
+    $("#msg").focus({ preventScroll: true });
+    $("#msg").setSelectionRange(...selection);
+  }
+}
+function route(keep = false, preview = "") {
+  const [next, hashId = "", m = ""] = location.hash.slice(1).split("/");
+  const requestedId = preview || hashId;
+  if (!data) return;
+  const prior = page;
+  if (isDay(prior) && $("#center"))
+    dayPositions[prior] = { chosen, scroll: $("#center").scrollTop, expanded: !!$("#extra")?.open, groups: dayGroups() };
+  page =
+    Object.hasOwn(sections, next) || views.includes(next) || custom.some((c) => c.id === next)
+      ? next
+      : "today";
+  if (page !== "people") peopleQuery = "";
+  const saved = custom.find((v) => v.id === page);
+  if (custom.some((v) => v.id === prior) && page === "tasks") clearFilters();
+  if (saved && activeTab !== page) {
+    ({ filter, sort, owner, project, period, grouped, visibleCols } = saved);
+  }
+  activeTab = page;
+  const id = isDay(page) && task(requestedId)?.snooze ? "" : requestedId;
+  inboxHistory = page === "inbox" && id === "history";
+  part = inboxHistory ? m : id;
+  if (page === "calendar") {
+    calendarDay = /^\d{4}-\d\d-\d\d$/.test(id) && id >= "1900-01-01" && id <= "2200-12-31" &&
+      Number.isFinite(Date.parse(id)) && shift(id, 0) === id ? id : day;
+    selectedPerson = m;
+  }
+  const list = queueIds();
+  const savedDay = dayPositions[page];
+  chosen =
+    complex() || id === "none"
+      ? ""
+      : task(id)
+        ? id
+        : tablePage()
+          ? ""
+          : list.includes(savedDay?.chosen)
+            ? savedDay.chosen
+            : list[0] || "";
+  currentHash = location.hash;
+  render(keep || prior === page);
+  if ($("#extra") && (savedDay?.expanded || tasksDay().findIndex((t) => t.id === chosen) >= 3))
+    $("#extra").open = true;
+  if (savedDay && prior !== page) {
+    restoreDayGroups(savedDay.groups || {});
+    $("#center").scrollTop = savedDay.scroll;
+  }
+  if (page === "today" && id && id !== savedDay?.chosen) {
+    const group = $(".taskrow.sel")?.closest("[data-day-group]");
+    if (group) group.open = true;
+  }
+  if (id && id !== "none" && !keep && innerWidth > 900) {
+    $(".taskrow.sel, tr.highlight, .tile.selected, .gline.selected, .mailrow.sel")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  if (page === "calendar" && m && innerWidth <= 700) $(".briefing")?.scrollIntoView();
+  if ((page === "people" || page === "inbox") && part && innerWidth <= 700) $(".reader")?.scrollIntoView();
+}
+function navigate() {
+  if (busy || (dirty && !confirm("Выйти без сохранения заметок?"))) {
+    history.replaceState(null, "", currentHash || "#today");
+    if ($("#date")) $("#date").value = calendarDay;
+    return;
+  }
+  dirty = false;
+  dismiss();
+  document.body.classList.remove("showmenu");
+  route();
+}
+const saveBtn = (cmd, text = "Сохранить") =>
+  b("dismiss", "Отмена", "", "quiet") + b(cmd, text, "", "primary");
+const listOptions = (items, value) =>
+  options(
+    items.map((t) => [t.id, t.title]),
+    value,
+  );
+function editor(t) {
+  const d = t?.details || {};
+  modal(
+    t ? "Изменить дело" : "Новое дело",
+    `<label>Что сделать<input id="name" required autofocus maxlength="240" value="${esc(t?.title)}"></label>
+ <label>Следующий шаг<textarea id="step" rows="2" maxlength="3000">${esc(t?.step)}</textarea></label>
+ <label>Срок<input id="due" type="date" min="1900-01-01" max="2200-12-31" value="${esc(t?.due)}"></label>
+ <details class="form-extra" ${t ? "open" : ""}><summary>Дополнительно${I("ChevronDown")}</summary>
+ <label>Контекст<textarea id="brief" rows="2" maxlength="4000">${esc(d.notes || "")}</textarea></label>
+ <div class="formpair"><label>Тип<select id="type">${options(kindOptions, t?.kind || "work")}</select></label>
+ <label>Статус<select id="state">${options(optionsStatus, t?.s || "mine")}</select></label></div>
+ <label>Время МСК<input type="time" id="clock" value="${esc(d.clock)}"></label>
+ <label>Проект<input id="project" maxlength="100" list="projects" value="${esc(t?.project)}"></label>
+ <datalist id="projects">${options(distinct("project"), "")}</datalist>
+ <label>Родительское дело<select id="parent">${options([["", "Без родительского дела"], ...tasks
+   .filter((candidate) => !t || (candidate !== t && !ancestors(candidate).has(t.id)))
+   .map((candidate) => [candidate.id, key(candidate) + " · " + candidate.title])], t?.parent)}</select></label>
+ <label>Приоритет<select id="tier">${options(
+   [
+     [0, "Обычный"],
+     [1, "Высокий приоритет"],
+     [2, "Средний приоритет"],
+   ],
+   d.tier || 0,
+ )}</select></label>
+ ${ownerInput(d.owner)}
+ <label>Связанная встреча<select id="meeting">${options([["", "Без встречи"], ...data.meetings.filter((m) => !m.hidden).map((m) => [m.id, dateText(m.start.slice(0, 10)) + " · " + m.title])], d.meeting)}</select></label></details>`,
+    saveBtn(t ? "save" : "create", t ? "Сохранить" : "Создать дело"),
+  );
+}
+function saveEditor(t) {
+  const v = (id) => $("#" + id).value.trim();
+  for (const id of ["name", "who", "due"]) $("#" + id).setCustomValidity("");
+  const required = (id, message) => {
+    const input = $("#" + id);
+    input.setCustomValidity(message);
+    const group = input.closest("details");
+    if (group) group.open = true;
+    input.reportValidity();
+    input.oninput = () => input.setCustomValidity("");
+  };
+  if (!v("name")) return required("name", "Введите название дела");
+  if (v("state") === "waiting" && !isPerson(v("who"))) return required("who", "Укажите, от кого ждёте ответа");
+  if (v("clock") && !v("due")) return required("due", "Укажите дату для выбранного времени");
+  if (!$("#due").reportValidity()) return;
+  const fields = { title: v("name"), step: v("step"), due: v("due"), status: codes.indexOf(v("state")) };
+  const details = {
+    notes: v("brief"),
+    project: v("project"),
+    ...(v("parent") !== (t?.parent || "") ? { parent: v("parent") } : {}),
+    clock: v("clock"),
+    kind: v("type"),
+    manual_kind: t?.details.manual_kind || v("type") !== (t?.kind || "work"),
+    ...ownerFields(t),
+    meeting: v("meeting"),
+    tier: Number(v("tier")),
+  };
+  if (t)
+    return update(t, fields, details, () => {
+      if (!tablePage() && !getQueue(page).some((x) => x.id === t.id)) go(page);
+    });
+  apply({ action: "edit", ...fields, details, tag: "Личное" }, () => {
+    clearFilters();
+    go("tasks/" + tasks[0].id);
+  });
+}
+function lookup(text) {
+  const q = text.trim().toLowerCase();
+  const matches = q ? contacts.filter((p) => matchesPerson(p, q)).slice(0, 5) : [];
+  const items = tasks
+    .filter((t) =>
+      [key(t), t.title, t.due, t.project, t.author_display || t.author, personName(t.owner), t.step, t.excerpt, t.details.notes, t.details.status_note]
+        .join(" ")
+        .toLowerCase()
+        .includes(q),
+    )
+    .slice(0, 60)
+    .map((t) => quickLink(t, "tasks", `${key(t)} · ${statuses[t.s][0]}`))
+    .join("");
+  $("#found").innerHTML =
+    (matches.length ? sub("Люди · 1‑1") + matches.map((p) => personRow(p)).join("") + (items ? sub("Дела") : "") : "") +
+    items || "<small>Ничего не найдено</small>";
+}
+function clearFilters() {
+  owner = filter = project = period = "all";
+  sort = "priority";
+  grouped = false;
+}
+function renderedTaskIds() {
+  // Use the same order for keyboard navigation and completion, including groups and collapsed branches.
+  const links = $("#center").querySelectorAll("a.tasklink, a.cell, .tile > a");
+  return [...new Set(Array.from(links, (link) => link.hash.slice(1).split("/")[1]))];
+}
+function adjacentOpenTask(id) {
+  const ids = renderedTaskIds()
+    .filter((key) => task(key) && open(task(key)) && (key === id || page === "later" || !task(key).snooze));
+  return adjacent(ids, id);
+}
+function changeStatus(t, s, advance = false) {
+  if (!t || !codes.includes(s)) return;
+  if (s === "done" && (hasSteps(t) || pendingChat(t)?.workflow?.steps?.some(step => !step.done))) {
+    $("#work-state")?.scrollIntoView({ block:"nearest" });
+    return toast("В плане остались шаги. Завершите их в карточке дела.");
+  }
+  if (s === "waiting" && !isPerson(t.details.owner)) return assignment(t);
+  const advanceIncoming = s !== "inbox" && inboxAdvance(t);
+  const next = advance && chosen === t.id && adjacentOpenTask(t.id);
+  const from = page;
+  return update(
+    t,
+    { status: codes.indexOf(s) },
+    { snooze: "" },
+    () => {
+      if (advanceIncoming) return advanceIncoming();
+      if (next && page === from && chosen === t.id && task(next) && open(task(next)))
+        return go(page + "/" + next);
+      if (chosen === t.id && tablePage() && !queueIds().includes(t.id)) return go(page);
+      if (chosen === t.id && !tablePage() && !complex() && !getQueue(page).some((x) => x.id === t.id))
+        go(page);
+    },
+  );
+}
+function ownerInput(name) {
+  return `<label>Исполнитель<input id="who" maxlength="100" list="names" value="${esc(name)}" placeholder="Имя или логин"></label>
+    <datalist id="names">${options(contacts.map((p) => [p.name, personName(p.name)]), "")}</datalist>`;
+}
+function ownerFields(t) {
+  const who = $("#who").value.trim().replace(/\s+/g, " ");
+  const id = personKey(who);
+  const owner = contacts.find((p) => personKey(p.name) === id)?.name || who;
+  return id === personKey(t?.details.owner) ? { owner } : { owner, status_note: "", follow_up: "" };
+}
+function followUpInput(date) {
+  return `<label>Когда спросить статус<input type="date" id="follow-up" min="1900-01-01" max="2200-12-31" value="${esc(date)}"></label>`;
+}
+function assignment(t) {
+  if (tablePage()) render(true);
+  const assigned = isPerson(t.details.owner);
+  const expected = t.details.fields.assign0 || manualStep(t) || t.title;
+  const followUp = assigned ? t.details.follow_up : t.due && t.due >= day ? t.due : "";
+  modal(
+    "Делегировать задачу",
+    `<p>${esc(t.title)}</p>${ownerInput(t.details.owner)}
+    <label>Ожидаемый результат<textarea id="expected" rows="2" maxlength="3000">${esc(expected)}</textarea></label>
+    ${followUpInput(followUp)}
+    ${hint("Задача перейдёт в «Жду других» и появится в разделе «Люди». Исполнитель не получит уведомление.")}`,
+    (assigned ? b("takeback:" + t.id, "Вернуть себе", "Undo2", "textbtn") : "") +
+    saveBtn("assignok:" + t.id, "Записать в журнал"),
+  );
+  $("#who").select();
+}
+function saveAssignment(t) {
+  const input = $("#who");
+  input.setCustomValidity(isPerson(input.value) ? "" : "Укажите имя или логин исполнителя");
+  input.oninput = () => input.setCustomValidity("");
+  if (!input.reportValidity() || !$("#follow-up").reportValidity()) return;
+  const details = { ...ownerFields(t), snooze: "", follow_up: $("#follow-up").value,
+    fields: { ...t.details.fields, assign0: $("#expected").value.trim() } };
+  const advanceIncoming = inboxAdvance(t);
+  const next = chosen === t.id && t.s !== "waiting" && adjacentOpenTask(t.id);
+  return update(t, { status: codes.indexOf("waiting") }, details, () => {
+    if (advanceIncoming) return advanceIncoming();
+    if (next && task(next) && open(task(next))) return go(page + "/" + next);
+    if (tablePage() && !queueIds().includes(t.id)) return go(page);
+    if (!tablePage() && !getQueue(page).some((x) => x.id === t.id)) go(page);
+  });
+}
+function report(t) {
+  modal(
+    "Статус на 1‑1",
+    `<p><b>${esc(personName(t.owner))}</b> · ${esc(t.title)}</p>
+     <label>Что обсудили<textarea id="status-note" rows="4" maxlength="2000" autofocus
+       placeholder="Что готово, что мешает, о чём договорились">${esc(t.details.status_note)}</textarea></label>
+     ${followUpInput(followUpDue(t) ? "" : t.details.follow_up)}
+     <small>Предыдущие записи останутся в истории дела.</small>`,
+    saveBtn("reportok:" + t.id),
+  );
+}
+function nextMonth(iso) {
+  const d = new Date(iso);
+  const dayOfMonth = d.getUTCDate();
+  d.setUTCMonth(d.getUTCMonth() + 1);
+  // A short month can push the date into the following month, e.g. 31 January.
+  if (d.getUTCDate() !== dayOfMonth) d.setUTCDate(0);
+  return d.toISOString().slice(0, 10);
+}
+async function snooze(t, until) {
+  const next = adjacentOpenTask(t.id);
+  const save = () => update(t, {}, { snooze: until }, () =>
+    go(next && task(next) && open(task(next)) ? page + "/" + next : page));
+  if (!isDay(page)) return save();
+
+  // Change only the view while saving. Keep t.details intact for undo.
+  dismiss();
+  t.snooze = until;
+  route(true, next);
+  if (!(await save())) {
+    t.snooze = "";
+    chosen = t.id;
+    route(true);
+  }
+}
+function showSnooze() {
+  const tomorrow = shift(day, 1);
+  const choices = [
+    ["На день", tomorrow],
+    ["На 3 дня", shift(day, 3)],
+    ["На неделю", shift(day, 7)],
+    ["На месяц", nextMonth(day)],
+  ];
+  modal(
+    "Отложить дело",
+    `<div class="snooze-presets">${choices.map(([label, iso]) =>
+      b("snoozeok:" + iso, `${label}<small>${dateText(iso, { weekday: "short", day: "numeric", month: "short" })}</small>`),
+    ).join("")}</div>
+    <div class="row between snooze-nav">
+      ${ib("snoozemonth", "ChevronLeft", "Предыдущий месяц", "prev")}
+      <h3 id="snooze-month" aria-live="polite"></h3>
+      ${ib("snoozemonth", "ChevronRight", "Следующий месяц", "next")}
+    </div>
+    <div class="snooze-days" role="group" aria-labelledby="snooze-month"></div>`,
+    `<small class="spacer">Срок дела сохранится.</small>${b("dismiss", "Отмена", "", "quiet")}`,
+  );
+  showSnoozeMonth(tomorrow);
+}
+function showSnoozeMonth(iso) {
+  const first = iso.slice(0, 8) + "01";
+  const prev = shift(first, -1), next = nextMonth(first);
+  $("#snooze-month").textContent = cap(dateText(first, { month: "long" })) + " " + first.slice(0, 4);
+  for (const [selector, target] of [[".prev", prev], [".next", next]]) {
+    const button = $(".snooze-nav " + selector);
+    button.dataset.do = "snoozemonth:" + target;
+    button.disabled = target <= day || target > "2200-12-31";
+  }
+
+  const offset = (new Date(first).getUTCDay() + 6) % 7;
+  let cells = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((s) => `<small>${s}</small>`).join("");
+  cells += "<span></span>".repeat(offset);
+  for (let date = first; date < next; date = shift(date, 1)) {
+    const label = dateText(date, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+    const action = date <= day ? "disabled" : `data-do="snoozeok:${date}"`;
+    cells += `<button type="button" ${action} ${date === day ? 'aria-current="date"' : ""} aria-label="${label}">${Number(date.slice(-2))}</button>`;
+  }
+  $(".snooze-days").innerHTML = cells;
+}
+function showVerification(t) {
+  modal(
+    "Проверка результата",
+    `<h3>${esc(t.title)}</h3><p>${esc(t.step)}</p><div class="row wrap">${allLinks(t)}</div>
+ ${t.checks.map(([s, done]) => `<label><input type="checkbox" class="proof" ${done ? "checked" : ""}> ${esc(s)}</label>`).join("")}
+ ${hint("Сверьте условия с источником. Закрытие дела подтверждаете вы.", "ScanLine")}`,
+    b("conditions", t.checks.length ? "Изменить условия" : "Добавить условия") +
+      (t.s !== "check" ? b("toreview", "В очередь проверки") : "") +
+      (t.checks.length ? b("reviewok", "Сохранить отметки", "", "primary") : ""),
+  );
+}
+function showMode() {
+  modal("Сменить журнал", hint("Рабочий и демонстрационный журналы хранятся отдельно на этом компьютере.") +
+    `<div class="actionlist">${b("live", "Мои данные", "MessagesSquare")}${b("demo", "Демо-режим", "BookOpen")}</div>`);
+}
+function workState(t) {
+  const job = pendingChat(t);
+  return (readOnly() ? "" : interruptions(interrupted, t.id)) +
+    planPanel(t, job, allowActions() && !occupied(t));
+}
+
+async function takeOver(job) {
+  if (!job?.workflow?.autopilot || job.takingOver) return;
+  job.takingOver = true;
+  try {
+    const r = await fetch(`/api/${mode}/chat/${job.run}/takeover`, { method:"POST", headers:{"X-Dispatcher":"local"} });
+    if (!r.ok) throw Error();
+    if (agentJobs.get(job.id) === job) {
+      job.panel?.querySelector(".auto-timer")?.remove();
+    }
+  } catch {
+    toast("Не удалось подтвердить отключение автопилота. Проверьте состояние поручения.");
+  } finally {
+    job.takingOver = false;
+  }
+}
+
+async function dismissRun(record) {
+  if (!record) return;
+  const journal = mode;
+  try {
+    const r = await fetch(`/api/${journal}/chat/${record.run}/dismiss`, {method:"POST", headers:{"X-Dispatcher":"local"}});
+    if (!r.ok) throw Error();
+    if (mode !== journal) return;
+    interrupted = interrupted.filter(row => row.run !== record.run);
+    updateChat(record.id);
+  } catch {
+    toast("Не удалось убрать прерванное поручение. Обновите журнал.");
+  }
+}
+
+// Route and annotation drafts are separate from the chat input. Do not
+// persist temporary read-only consultations or drafts without an owner.
+const workDrafts = new Map();
+function workDraft(...parts) {
+  const scope = draftStorage();
+  const id = "dispatcher-local-work:" + JSON.stringify([journalKey, mode, scope, ...parts]);
+  return {
+    read() {
+      if (workDrafts.has(id)) return workDrafts.get(id);
+      try { if (scope) return JSON.parse(localStorage.getItem(id)); } catch { /* memory only */ }
+    },
+    write(value) {
+      if (value) workDrafts.set(id, value);
+      else workDrafts.delete(id);
+      if (!scope) return;
+      try {
+        if (value) localStorage.setItem(id, JSON.stringify(value));
+        else localStorage.removeItem(id);
+      } catch { /* memory only */ }
+    },
+  };
+}
+
+function routeWork() {
+  if (!allowActions()) return;
+  if (dirty) return toast("Сначала сохраните заметки встречи");
+  document.body.classList.remove("showmenu");
+  const draft = workDraft("route"), revision = data.rev;
+  let version = chatSelection.version, uncertain = false;
+  const stale = () => version !== chatSelection.version || revision !== data.rev;
+  routeDialog(draft.read() || "", tasks, {
+    modal, key, toast, harness:harness(null), onDraft:draft.write,
+    async send(routes, {harness:launcher, reviewer, autopilot}) {
+      if (busy || uncertain || stale())
+        throw Error("Обновите журнал и проверьте поручения.");
+      if (routes.some(r => r.id && occupied(task(r.id)))) throw Error("В одном из дел уже идёт работа.");
+      busy = "routing";
+      let requested = false;
+      const switching = launcher !== harness(null);
+      try {
+        if (switching) {
+          version = await persistSelection(defaultSelection(launcher), version);
+          if (stale()) throw Error("Обновите журнал и проверьте поручения.");
+        }
+        requested = true;
+        const result = await fetchJournal({action:"route", routes, reviewer, autopilot});
+        uncertain = true;
+        // Another task can commit while the launcher is resolving the selected model.
+        if (result.data.rev < data.rev) hydrate(await fetchJournal());
+        else hydrate(result);
+        for (const row of result.unsent) {
+          agentErrors.set(row.id, {message:row.error, question:row.text});
+          if (!chatDrafts[row.id]) chatDrafts[row.id] = row.text;
+        }
+        draft.write(result.unsent.map(row => "- " + row.text).join("\n"));
+        dismiss();
+        busy = "";
+        go("agent/" + (result.unsent[0]?.id || result.routed[0]));
+        toast(result.unsent.length ? "Не запущено поручений · " + result.unsent.length : "Запущено поручений · " + result.jobs.length);
+      } catch (e) {
+        if (switching) render(true);
+        if (!requested || (e.status && e.status < 500)) throw e;
+        uncertain = true;
+        throw Error("Запуск не подтверждён. Обновите журнал и проверьте дела перед повтором.");
+      } finally { busy = ""; }
+    },
+  });
+}
+
+function discuss(t, index, plan) {
+  if (!allowActions() || !t) return;
+  const source = plan ? t.reports?.[index]?.steps.map(s => s.text).join("\n") : t.messages[index]?.[1];
+  if (!source) return toast("Обновите карточку дела.");
+  const draft = workDraft(t.id, plan ? "plan" : "answer", index);
+  const saved = draft.read();
+  // The message index identifies an immutable answer. Verify the exact
+  // source as well in case an imported journal replaced this entry.
+  annotate(source, {
+    modal, toast, title: (plan ? "Обсудить план" : "Замечания к ответу") + " · " + key(t),
+    draft: saved?.source === source ? saved.notes : {},
+    onDraft: notes => draft.write(Object.keys(notes).length ? {source, notes} : null),
+    send(text) {
+      if (busy || !allowActions() || occupied(t) || t !== cur()) throw Error("Проверьте состояние дела перед отправкой.");
+      dismiss();
+      void sendChat(t, text, undefined, {keepDraft:true}).then(result => {
+        if (!result?.error && task(t.id)?.messages.some(([q]) => q === text)) draft.write(null);
+      });
+    },
+  });
+}
+
+function updateAgentControls() {
+  const active = agentJobs.get(chosen);
+  const blocked = !!occupied(cur());
+  const repair = $(".repair-tools");
+  if (cur() && $(".work-options")) {
+    const options = workOptions(cur());
+    const select = $('[data-select="harness"]');
+    select.value = harness();
+    select.disabled = blocked;
+    for (const [id, key] of [["second-agent", "reviewer"], ["autopilot", "autopilot"]]) {
+      const el = $("#" + id);
+      if (el) {
+        el.disabled = blocked;
+        el.checked = options[key];
+      }
+    }
+  }
+  if (repair) {
+    repair.querySelector("a")?.remove();
+    repair.insertAdjacentHTML("afterbegin", repairLink(cur()));
+  }
+  for (const el of document.querySelectorAll(".model-pill button")) el.disabled = !!blocked;
+  const voiceButton = $('[data-do="voice"]');
+  if (voiceButton) {
+    voiceButton.disabled = blocked;
+    voiceButton.title = blocked ? "В этом деле уже идёт запрос" : "Голосовой режим";
+  }
+  syncApproval();
+  const send = $(".agent-primary");
+  if (send) {
+    const t = cur();
+    const job = pendingChat(t), canStop = job?.run && !job.stopping;
+    send.dataset.do = canStop ? "stop-chat" : "chat";
+    send.disabled = !!job && !canStop;
+    send.setAttribute("aria-busy", String(send.disabled));
+    send.title = canStop ? "Остановить ответ" : job ? "В работе" : "Отправить запрос в " + assistantName();
+    send.setAttribute("aria-label", send.title);
+    if (canStop || blocked) send.removeAttribute("aria-keyshortcuts");
+    else send.setAttribute("aria-keyshortcuts", "Enter");
+    send.innerHTML = I(canStop ? "Stop" : job ? "LoaderCircle" : "ArrowUp");
+  }
+  for (const el of document.querySelectorAll('[data-do="chat"], [data-do="verify"], [data-do="options"], [data-do="do-task"]')) {
+    el.disabled = blocked;
+    if (el.disabled) el.title = "В этом деле уже идёт запрос";
+    else if (el.dataset.do === "do-task") el.title = "Выполнить безопасную часть дела";
+    else if (el.dataset.do === "options") el.removeAttribute("title");
+    else el.title = el.dataset.do === "verify" ? "Проверить результат с " + assistantName() : "Отправить запрос в " + assistantName() + " (Enter)";
+  }
+  if ($("#agent-status") && (!$(".review")?.open || isReview(active?.text) || active?.action === "options"))
+    $("#agent-status").innerHTML = agentStatus(cur());
+}
+function updateChat(id) {
+  const t = task(id);
+  if (!t) return;
+  if (chosen === id && $("#chat-tail")) {
+    $("#work-state").innerHTML = workState(t);
+    $("#chat-title").innerHTML = chatTitle(t);
+    $("#chat-tail").innerHTML = chatTail(t);
+  }
+  const selector = CSS.escape(id);
+  const label = runLabel(t);
+  for (const cell of document.querySelectorAll(`[data-run="${selector}"]`)) cell.textContent = label;
+  for (const line of document.querySelectorAll(`[data-chat="${selector}"]`))
+    line.textContent = agentJobs.has(id) || needsRecovery(t) || hasSteps(t) ? label + " · " : "";
+  const count = $('.sidebar [href="#agent"] .n');
+  if (count) count.textContent = tasks.filter(hasDialog).length || "";
+}
+
+function scrollChat() {
+  const pane = $("#sheetbody");
+  $("#dialogue").open = true;
+  pane.scrollTop = pane.scrollHeight;
+}
+
+function approvalField(q, index) {
+  const attrs = `id="answer-${index}" ${q.required ? "required" : ""}`;
+  const choices = q.options || [];
+  const label = `<label for="answer-${index}">${esc(q.question)}</label>`;
+  if (q.type === "select") {
+    return label + `<select ${attrs}><option value="">Выберите вариант</option>` +
+      options(choices.map((o) => [o.label, [o.label, o.description].filter(Boolean).join(" · ")])) + "</select>";
+  }
+  const numeric = ["integer", "number"].includes(q.type);
+  const type = q.secret ? "password" : numeric ? "number" : "text";
+  return label + `<input ${attrs} type="${type}" step="${q.type === "integer" ? 1 : "any"}" autocomplete="off">` +
+    choices.map((o) => `<button type="button" class="approval-pick" data-answer="${index}" data-value="${esc(o.label)}">
+      <b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ""}</button>`).join("");
+}
+
+function approvalPanel(request, job) {
+  const panel = document.createElement("fieldset");
+  panel.dataset.id = request.id;
+  panel.setAttribute("aria-labelledby", "approval-title");
+  const accept = request.kind === "input" ? "Отправить ответ" : "Разрешить один раз";
+  panel.innerHTML = `<h3 id="approval-title" role="status">${esc(request.title)}</h3>
+    ${request.auto_at ? '<div class="auto-timer" role="status">Автопилот выберет рекомендацию через <b data-countdown>10</b> с. ' + b("takeover", "Отвечу сам", "", "smallbtn") + "</div>" : ""}
+    ${request.detail ? `<pre>${esc(request.detail)}</pre>` : ""}
+    ${request.kind === "permissions" ? "<small>Права действуют до конца этого запроса.</small>" : ""}
+    ${request.can_always ? "<small>Постоянное разрешение действует для этого инструмента во всех чатах профиля Codex.</small>" : ""}
+    ${(request.questions || []).map(approvalField).join("")}
+    <p role="alert" class="failure"></p>
+    <div class="row wrap">
+      ${b("decline:" + request.id, "Отклонить")}
+      ${request.can_always ? b("approve-always:" + request.id, "Разрешить всегда") : ""}
+      ${b("approve:" + request.id, accept, "", "primary")}
+    </div>`;
+  if (request.auto_at) {
+    const interrupt = () => { if (job.approval?.id === request.id) void takeOver(job); };
+    panel.addEventListener("pointerdown", interrupt, {once:true});
+    panel.addEventListener("keydown", interrupt, {once:true});
+  }
+  panel.querySelectorAll(".approval-pick").forEach((option) => {
+    option.onclick = () => {
+      const input = panel.querySelector("#answer-" + option.dataset.answer);
+      input.value = option.dataset.value;
+      input.focus();
+    };
+  });
+  return panel;
+}
+
+function syncApproval(job = agentJobs.get(chosen)) {
+  const request = job?.approval;
+  // Keep this node outside the streaming reply. In-progress answers stay in memory only.
+  if (request && job.panel?.dataset.id !== String(request.id)) {
+    if (job.id === chosen) closeVoice();
+    job.panel = approvalPanel(request, job);
+  } else if (job && !request) job.panel = null;
+  if (job?.panel && !request?.auto_at) job.panel.querySelector(".auto-timer")?.remove();
+  const active = agentJobs.get(chosen);
+  const slot = $("#chat-approval");
+  const panel = waitingForUser(active) ? active.panel : null;
+  if (slot && slot.firstChild !== panel) {
+    slot.replaceChildren();
+    if (panel) slot.append(panel);
+  }
+  const button = $(".top .connection");
+  if (!button) return;
+  const waiting = [...agentJobs.values()].filter(waitingForUser).length;
+  button.classList.toggle("needs-reply", waiting > 0);
+  button.classList.toggle("multiple", waiting > 1);
+  button.dataset.do = waiting ? "to-approval" : "connection";
+  button.title = waiting ? "К вопросу агента" : "Подключение " + assistantName();
+  button.setAttribute("aria-label", button.title);
+  button.querySelector("span").textContent = waiting > 1 ? "Нужен ответ · " + waiting : waiting ? "Нужен ответ"
+    : agentJobs.size > 1 ? "В работе · " + agentJobs.size
+      : agentJobs.size ? assistantName(task(agentJobs.keys().next().value)) + " работает" : harness() === "codex" ? "Codex CLI" : assistantName();
+  button.querySelector(".led").classList.toggle("unknown", !agentJobs.size);
+}
+
+function scrollApproval() {
+  if ($("#dialogue")) $("#dialogue").open = true;
+  $("#chat-approval fieldset")?.scrollIntoView({ block: "start" });
+}
+
+async function respondToApproval(id, action) {
+  const job = agentJobs.get(chosen);
+  const panel = job?.panel;
+  if (!panel?.isConnected || panel.disabled || job.stopping || String(job.approval?.id) !== id) return;
+  const payload = { id: job.approval.id, accept: action !== "decline" };
+  if (action === "approve-always") payload.always = true;
+  if (payload.accept && job.approval.questions?.length) {
+    payload.answers = Object.create(null);
+    for (const [i, q] of job.approval.questions.entries()) {
+      const field = panel.querySelector("#answer-" + i);
+      field.setCustomValidity(q.required && !field.value.trim() ? "Укажите ответ" : "");
+      if (!field.reportValidity()) return;
+      if (field.value) payload.answers[q.id] = field.value;
+    }
+  }
+  const error = panel.querySelector(".failure");
+  error.textContent = "";
+  panel.disabled = true;
+  try {
+    const response = await fetch(`/api/${mode}/chat/${job.run}/respond`, {
+      method: "POST", headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (response.status === 409) error.textContent = "Запрос уже закрыт. Обновите журнал.";
+    else if (!response.ok) {
+      panel.disabled = false;
+      error.textContent = (await response.text()).slice(0, 250) || "Проверьте ответы.";
+    }
+  } catch {
+    panel.disabled = false;
+    error.textContent = "Не удалось передать ответ. Проверьте соединение.";
+  }
+}
+
+async function stopChat(t) {
+  const job = pendingChat(t);
+  if (!job?.run || job.stopping) return;
+  job.stopping = true;
+  updateAgentControls();
+  updateChat(t.id);
+  try {
+    const r = await fetch(`/api/${mode}/chat/${job.run}/stop`, { method: "POST", headers: { "X-Dispatcher": "local" } });
+    if (!r.ok && r.status !== 409) throw Error();
+  } catch {
+    if (agentJobs.get(t.id) !== job) return;
+    job.stopping = false;
+    updateAgentControls();
+    updateChat(t.id);
+    toast("Не удалось остановить ответ. Проверьте соединение.");
+  }
+}
+
+function showProgress(job, approvalChanged, activityChanged) {
+  if (approvalChanged) syncApproval(job);
+  const pane = chosen === job.id && $("#sheetbody");
+  if (!pane) {
+    if (approvalChanged || activityChanged) updateChat(job.id);
+    return;
+  }
+  const follow = $("#dialogue").open && pane.scrollHeight - pane.scrollTop - pane.clientHeight < 60;
+  const stream = $("#chat-tail .stream");
+  if (job.partial && stream && !approvalChanged && !activityChanged) stream.textContent = job.partial;
+  else updateChat(job.id);
+  if (job.approval) {
+    if (approvalChanged) scrollApproval();
+  } else if (follow || approvalChanged) scrollChat();
+}
+
+function elapsedTime() {
+  const clock = $("[data-elapsed]");
+  const job = agentJobs.get(chosen);
+  const countdown = $("[data-countdown]");
+  if (countdown && job?.approval?.auto_at) countdown.textContent = Math.max(0, Math.ceil((job.approval.auto_at - Date.now()) / 1000));
+  const eta = $("[data-eta]");
+  if (eta && job?.workflow?.eta) {
+    const {eta:end, historical} = job.workflow;
+    const now = Date.now(), start = job.run/1000;
+    const pct = Math.min(98, Math.max(0, 100 * (now - start) / Math.max(1,end*1000 - start)));
+    eta.innerHTML = `<span class="bar"><i style="width:${pct}%"></i></span><small>${etaText(end,historical,now)}</small>`;
+  }
+  if (!clock || !job?.run) return;
+  const seconds = Math.floor((Date.now() - job.run / 1000) / 1000);
+  clock.textContent = seconds > 0 ? seconds + " с" : "";
+}
+
+// Different chats can finish out of order. Show each pair immediately, but only
+// advance the journal revision through contiguous changes. A snapshot can cover
+// some of the pending revisions, so replay only pairs missing from that task.
+function reconcileChatUpdates() {
+  for (const rev of [...chatUpdates.keys()].sort((a, b) => a - b)) {
+    if (rev > data.rev) {
+      const { id, index, delta } = chatUpdates.get(rev);
+      const current = task(id);
+      if (current?.messages.length === index) {
+        current.messages.push(delta.message);
+        current.thread = delta.thread;
+        current.thread_harness = delta.thread_harness;
+        if (delta.report) (current.reports ??= {})[index] = delta.report;
+        current.review_index = delta.review_index;
+      }
+      if (rev === data.rev + 1) data.rev = rev;
+    }
+    if (rev <= data.rev) chatUpdates.delete(rev);
+  }
+}
+
+function finishJob(job) {
+  if (agentJobs.get(job.id) !== job) return;
+  agentJobs.delete(job.id);
+  delete activeModels[job.id];
+  if (chosen === job.id && (job.chat_selection?.harness || "codex") !== harness()) render(true);
+  else if (chosen === job.id) fillModels();
+  updateAgentControls();
+  updateChat(job.id);
+  if (!chatUpdates.size || agentJobs.size || busy) return;
+  // A remaining gap came from a change other than the local chat responses.
+  const before = data;
+  const notice = "Ответ сохранён. Обновите журнал перед сохранением правок.";
+  if (dirty || $("#modal").open) return toast(notice);
+  fetchJournal().then((latest) => {
+    if (data !== before || busy || latest.data.rev <= data.rev) return;
+    if (dirty || $("#modal").open) return toast(notice);
+    hydrate(latest);
+    render(true);
+  }).catch(() => toast(notice));
+}
+
+async function sendChat(t, text, resumed, { keepDraft = false, voice = false } = {}) {
+  const id = t.id;
+  const verify = isReview(text);
+  const job = { action: "ask", id, text, index: t.messages.length, stage: "sending", chat_selection: selectionSnapshot(t), ...resumed };
+  agentJobs.set(id, job);
+  let follow = false, shown, approvalId, activity, workflowState;
+  agentErrors.delete(id);
+  if (!resumed) {
+    if (!keepDraft) {
+      delete chatDrafts[id];
+      $("#msg").value = "";
+      sizePrompt();
+    }
+    updateAgentControls();
+    updateChat(id);
+    $("#msg").focus({ preventScroll: true });
+  }
+  try {
+    if (!resumed) {
+      const accepting = fetchJournal({ action: "ask", id, text, background: true, voice, workflow: preferencesFor(t) });
+      scrollChat();
+      Object.assign(job, (await accepting).job);
+      if (chosen === id) fillModels();
+      updateAgentControls();
+    }
+    // These checkboxes apply only to the run the server just accepted.
+    workPreferences.delete(id);
+    while (!job.result && !job.error && !job.cancelled) {
+      const approvalChanged = approvalId !== job.approval?.id;
+      const updated = JSON.stringify(job.workflow);
+      if (shown !== job.stage || approvalChanged) {
+        if (workflowState !== updated) {
+          syncApproval(job);
+          if (chosen === job.id && $("#autopilot")) $("#autopilot").checked = workOptions(t).autopilot;
+        }
+        showProgress(job, approvalChanged, activity !== job.activity || workflowState !== updated);
+        workflowState = updated;
+        elapsedTime();
+      }
+      activity = job.activity;
+      shown = job.stage;
+      approvalId = job.approval?.id;
+      const response = await fetch(`/api/${mode}/chat/${job.run}/${job.stage}`, { headers: { "X-Dispatcher": "local" } });
+      if (!response.ok) throw Error((await response.text()).slice(0, 250));
+      Object.assign(job, await response.json());
+    }
+    if (job.cancelled) {
+      toast(key(t) + " · Ответ остановлен");
+      return;
+    }
+    if (job.error) throw Error(job.error);
+    const { rev, delta, view } = job.result;
+    const pane = chosen === id && $("#sheetbody");
+    follow = pane && !$("#modal").open && pane.scrollHeight - pane.scrollTop - pane.clientHeight < 60;
+    if (view) {
+      if (!readOnly()) return;
+      const replies = readReplies.get(id) || [];
+      replies.push(view);
+      readReplies.set(id, replies);
+      if (pane) $(".read-replies")?.insertAdjacentHTML("beforeend", readPair(view, replies.length - 1));
+    } else if (rev > data.rev) {
+      const append = pane && task(id)?.messages.length === job.index;
+      chatUpdates.set(rev, { id, index: job.index, delta });
+      reconcileChatUpdates();
+      if (append) {
+        $("#messages").insertAdjacentHTML("beforeend", chatPair(delta.message, job.index));
+      }
+    }
+    if (voice && chosen === id && $("#voice").open) {
+      if (follow) scrollChat();
+      return { answer: (view || delta.message)[1] };
+    }
+    if (chosen !== id || $("#modal").open || busy || !follow) toast(key(t) + " · Получен ответ " + assistantName(t));
+  } catch (err) {
+    // A manual refresh may already have loaded this answer before a failed poll.
+    const saved = task(id)?.messages[job.index];
+    if (saved?.[0] === text) return { answer: saved[1] };
+    const message = agentError(err, verify ? "verify" : "ask");
+    agentErrors.set(id, { message, question: text });
+    toast(key(t) + " · " + message);
+    return { error: message };
+  } finally {
+    if ((job.cancelled || agentErrors.has(id)) && !keepDraft && !chatDrafts[id]) {
+      chatDrafts[id] = text;
+      if (chosen === id && $("#msg")) $("#msg").value = text;
+    }
+    finishJob(job);
+    if (chosen === id) sizePrompt();
+  }
+  if (follow && chosen === id && !$("#modal").open) {
+    if (!verify && shown?.startsWith("streaming-")) return scrollChat();
+    const answer = [...document.querySelectorAll((readOnly() ? ".read-replies" : "#messages") + " .bubble.bot")].at(-1);
+    if (answer) answer.scrollIntoView({ block: answer.offsetHeight > $("#sheetbody").clientHeight ? "start" : "nearest" });
+  }
+}
+
+function agentError(err, action) {
+  return err instanceof TypeError
+    ? "Соединение с Диспетчером прервано. Запрос мог продолжиться. Проверьте журнал перед повторной отправкой."
+    : (action === "verify" ? "Проверка не завершена. " : "Запрос не выполнен. ") + err.message;
+}
+
+async function ask(t, action = "ask") {
+  if (occupied(t)) return toast("В этом деле уже идёт запрос. Можно работать с другими делами.");
+  if (action === "verify")
+    return sendChat(t, "Проверить", undefined, { keepDraft: true });
+  const text = action === "ask" ? $("#msg").value.trim() : undefined;
+  if (action === "ask" && !text) {
+    toast("Введите вопрос или выберите подсказку");
+    return $("#msg").focus();
+  }
+  if (text) return sendChat(t, text);
+  const job = { action, id: t.id, chat_selection: selectionSnapshot(t) };
+  agentJobs.set(t.id, job);
+  agentErrors.delete(t.id);
+  updateAgentControls();
+  updateChat(t.id);
+  $("#agent-status").scrollIntoView({ block: "nearest" });
+  try {
+    const result = await fetchJournal({ action, id: t.id });
+    if (!task(t.id) || optionContext(task(t.id)) !== optionContext(t)) return toast("Дело изменилось. Подберите варианты заново.");
+    choices.set(t.id, { context: optionContext(t), items: result.options });
+    if (chosen === t.id && !dirty && !busy) render(true);
+    if (chosen !== t.id || $("#modal").open || !$("#ready-prompts")) toast(key(t) + " · Варианты готовы");
+  } catch (err) {
+    const message = agentError(err, action);
+    agentErrors.set(t.id, { message, question: job.text });
+    toast(key(t) + " · " + message);
+  } finally {
+    finishJob(job);
+  }
+}
+let binding;
+function handle(command, button) {
+  if (busy) return;
+  const [op, n] = command.split(":"),
+    t = cur(),
+    m = task(n);
+  switch (op) {
+    case "menu":
+      document.body.classList.toggle("showmenu");
+      break;
+    case "theme":
+      pref("dark", document.documentElement.classList.toggle("dark"));
+      break;
+    case "refresh":
+      if (dirty) return toast("Сначала сохраните заметки встречи");
+      return refreshJournal();
+    case "to-approval": {
+      const waiting = [...agentJobs.values()].filter(waitingForUser);
+      if (!waiting.length) return;
+      const next = waiting[(waiting.findIndex((job) => job.id === chosen) + 1) % waiting.length];
+      if (chosen === next.id && $("#chat-approval")?.getClientRects().length) return scrollApproval();
+      return go("tasks/" + next.id);
+    }
+    case "approve":
+    case "approve-always":
+    case "decline":
+      return respondToApproval(n, op);
+    case "connection":
+      return modal("Запуск агента", hint("Для новых поручений выбран " + assistantName(null)) +
+        sub("Диалоги", getQueue("agent").length) + getQueue("agent").map(x => quickLink(x, "agent")).join(""),
+        routeBtn("health", "Настройки", "Radio", "primary"));
+    case "access":
+      dismiss();
+      return updateAgent({access:n});
+    case "save-model": {
+      const model = $("#model-name").value.trim(), effort = $("#model-effort").value;
+      dismiss();
+      return saveChatSelection(t, {provider:"codex", harness:harness(t), model, effort});
+    }
+    case "mode":
+      return showMode();
+    case "live":
+    case "demo": {
+      if (agentJobs.size) return toast("Сменить журнал можно после завершения активных запросов");
+      if (dirty && !confirm("Сменить режим без сохранения заметок?")) return;
+      const previous = mode;
+      mode = op;
+      busy = "switch";
+      request()
+        .then(() => {
+          pref("journal", mode);
+          undoItem = null;
+          choices.clear();
+          agentErrors.clear();
+          dirty = false;
+          clearFilters();
+          dismiss();
+          dayPositions = {};
+          page = "";
+          chosen = "";
+          $("#root").replaceChildren();
+          $("#toast").hidden = true;
+          history.replaceState(null, "", "#today");
+          route();
+        })
+        .catch((e) => {
+          mode = previous;
+          dismiss();
+          toast(e.message);
+        })
+        .finally(() => (busy = ""));
+      break;
+    }
+    case "dismiss":
+      return dismiss();
+    case "shortcuts":
+      return modal("Горячие клавиши", shortcutHelp(singleKeys));
+    case "search":
+      modal(
+        "Поиск по журналу",
+        '<input id="find" type="search" autofocus placeholder="Дело, человек или проект"><div id="found"></div>',
+      );
+      lookup("");
+      return $("#find").focus();
+    case "route-work":
+      return routeWork();
+    case "takeover":
+      return takeOver(pendingChat(t));
+    case "annotate":
+    case "annotate-plan":
+      return discuss(t, n, op === "annotate-plan");
+    case "recover": {
+      const record = interrupted.find(r => r.id === t.id && String(r.run) === n);
+      if (record) fillPrompt(t, record.text);
+      return;
+    }
+    case "dismiss-run":
+      return dismissRun(interrupted.find(r => r.id === t.id && String(r.run) === n));
+    case "complete-step":
+      if (occupied(t) || !lastReport(t)) return;
+      return apply({action:"complete_step", id:t.id, index:Number(lastReport(t)[0]), step:Number(n)});
+    case "new":
+      document.body.classList.remove("showmenu");
+      return editor();
+    case "edit":
+      return editor(t);
+    case "save":
+      return saveEditor(t);
+    case "create":
+      return saveEditor();
+    case "star":
+      return update(t, {}, { star: !t.star });
+    case "done":
+      return changeStatus(m, "done", true);
+    case "accept":
+    case "restore":
+      return changeStatus(m, "mine");
+    case "skip":
+      return changeStatus(m, "skip");
+    case "closecard":
+      return go(page + "/none");
+    case "status":
+      return modal(
+        "Статус",
+        `<div class="actionlist">${optionsStatus.map(([s, label]) => b("state:" + s, label, statuses[s][1], s === t.s ? "primary" : "")).join("")}</div>`,
+      );
+    case "state":
+      return changeStatus(t, n);
+    case "more":
+      return modal(
+        "Действия с делом",
+        `<div class="actionlist">
+          ${open(t) && t.snooze
+            ? t.kind === "work" ? planButton(t.details.fields) : b("fields", t.kind === "reply" ? "Черновик ответа" : "Детали", "NotebookPen")
+            : ""}
+          ${b("edit", "Изменить дело", "ListChecks")}${b("status", "Изменить статус", "Circle")}
+          ${b("manualreview", "Сверить условия вручную", "ScanLine")}${b("linkref", "Добавить ссылку", "Link2")}
+          ${b("historylog", "История решений", "Clock3")}${b("skip:" + t.id, "Не моё", "CircleMinus")}</div>`,
+      );
+    case "assign":
+      return assignment(m || t);
+    case "assignok":
+      return saveAssignment(m);
+    case "takeback":
+      return update(m, { status: 0 }, { owner: "", status_note: "", follow_up: "", snooze: "" },
+        () => go("today/" + m.id));
+    case "report":
+      return report(m);
+    case "reportok":
+      if (!$("#follow-up").reportValidity()) return;
+      return update(m, {}, { status_note: $("#status-note").value.trim(), follow_up: $("#follow-up").value });
+    case "historylog":
+      return modal(
+        "История решений",
+        t.events.map((s) => `<p>${esc(s)}</p>`).join("") || hint("Пока нет ручных изменений."),
+      );
+    case "undo":
+      if (undoItem) {
+        const prev = undoItem;
+        $("#toast").hidden = true;
+        return apply(prev, () => go("tasks/" + prev.id));
+      }
+      break;
+    case "snooze":
+      return showSnooze();
+    case "snoozemonth":
+      return showSnoozeMonth(n);
+    case "snoozeok":
+      if (n > day && n <= "2200-12-31") return snooze(t, n);
+      break;
+    case "wake":
+      return update(t, {}, { snooze: "" }, () => go("tasks/" + t.id));
+    case "excerpt":
+      return modal("Пример сообщения", `<p>${esc(m.excerpt)}</p>`);
+    case "linkref":
+      return modal(
+        "Добавить ссылку",
+        '<label>Название<input id="linkName"></label><label>Адрес HTTPS без параметров доступа<input type="url" required id="url" placeholder="https://…"></label>',
+        saveBtn("addlink"),
+      );
+    case "addlink":
+      if (!$("#url").reportValidity()) return;
+      return update(
+        t,
+        {},
+        { links: [...t.details.links, [$("#linkName").value.trim() || "Источник", $("#url").value.trim()]] },
+      );
+    case "fields": {
+      const work = t.kind === "work";
+      const fields = t.details.fields;
+      const inputs = work
+        ? `<p>План появится в разделе «Полный контекст». Сохранение плана не запускает агента.</p>
+           <label>Шаги<textarea class="entry" rows="3" autofocus placeholder="1. Собрать данные за неделю.&#10;2. Подготовить отчёт.">${esc(fields.work0)}</textarea></label>
+           <label>Как проверить результат<textarea class="entry" rows="2" placeholder="Сверить итоговую сумму с выпиской.">${esc(fields.work1)}</textarea></label>`
+        : kindFields[t.kind].map((name, i) => {
+            const value = fields[t.kind + i] || "";
+            return `<label>${name}<textarea rows="4" class="entry">${esc(value)}</textarea></label>`;
+          }).join("");
+      return modal(
+        work ? "План работы" : types[t.kind][0],
+        inputs + `<label>Моё решение<textarea id="my-decision" rows="3" maxlength="1500" placeholder="Что вы решили и почему">${esc(fields.myDecision)}</textarea></label>`,
+        saveBtn("savefields", work ? "Сохранить план" : "Сохранить"),
+      );
+    }
+    case "savefields": {
+      const fields = { ...t.details.fields, myDecision: $("#my-decision").value.trim() };
+      document.querySelectorAll(".entry").forEach((el, i) => (fields[t.kind + i] = el.value));
+      return update(t, {}, { fields });
+    }
+    case "conditions":
+      return modal(
+        "Условия закрытия",
+        `<label>Каждое условие с новой строки<textarea rows="6" id="conditions">${esc(t.checks.map((c) => c[0]).join("\n"))}</textarea></label>`,
+        saveBtn("setconditions"),
+      );
+    case "setconditions":
+      return update(
+        t,
+        {},
+        {
+          checks: $("#conditions")
+            .value.split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .map((s) => [s, t.checks.some((c) => c[0] === s && c[1])]),
+        },
+      );
+    case "check":
+      return update(t, {}, { checks: t.checks.map(([s, v], i) => [s, i === Number(n) ? !v : v]) });
+    case "planmeeting":
+      if (dirty) return toast("Сначала сохраните заметки встречи");
+      return planner();
+    case "save-meeting":
+      return saveMeeting();
+    case "verify":
+      return ask(t, "verify");
+    case "manualreview":
+      return showVerification(t);
+    case "verifyall":
+      return modal(
+        "Условия дел на проверке",
+        getQueue("verify")
+          .map((v) => quickLink(v, "verify") + `<small>${v.checks.length ? "Подтверждено · " + countChecks(v) + " из " + v.checks.length : "Условия не заданы"}</small>`)
+          .join("") || hint("Дел нет."),
+      );
+    case "toreview":
+    case "reviewok":
+      return update(
+        t,
+        op === "toreview" ? { status: codes.indexOf("check") } : {},
+        { checks: [...document.querySelectorAll(".proof")].map((x, i) => [t.checks[i][0], x.checked]) },
+        op === "toreview" ? () => go("verify/" + t.id) : undefined,
+      );
+    case "do-task":
+      if (t && open(t) && allowActions() && !occupied(t))
+        return sendChat(t, doTask, undefined, { keepDraft: true });
+      return;
+    case "options":
+      return ask(t, "options");
+    case "variant":
+      return fillPrompt(t, choices.get(t.id).items[+n][2]);
+    case "to-card":
+      return $("#sheetbody").scrollTo(0, 0);
+    case "copy-error": {
+      const message = agentErrors.get(t.id)?.message;
+      if (!message) return;
+      if (!navigator.clipboard) return toast("Буфер обмена недоступен");
+      return navigator.clipboard.writeText(message)
+        .then(() => toast("Ошибка скопирована"), () => toast("Не удалось скопировать ошибку"));
+    }
+    case "copy-reply": {
+      if (!navigator.clipboard) return toast("Буфер обмена недоступен");
+      const text = replyAt(t, n)?.[1];
+      if (!text) return toast("Ответ недоступен");
+      return navigator.clipboard.writeText(text)
+        .then(() => toast("Ответ скопирован"), () => toast("Не удалось скопировать ответ"));
+    }
+    case "resolve-questions":
+      return questionsDialog(decisionQueue(), { modal, b, esc, key, apply, allowActions, toast });
+    case "decision":
+      return decisionDialog(t, n, { modal, b, esc, update, cur, allowActions, toast });
+    case "reuse":
+      return fillPrompt(t, replyAt(t, n)[0]);
+    case "chat-context":
+      return modal("Контекст запроса",
+        `<h3>${key(t)} · ${esc(t.title)}</h3>` +
+        decisionContext(t, esc) +
+        hint(mode === "live"
+          ? accessDescription()
+          : `В деморежиме ${assistantName()} отвечает на основе данных карточки. Чат и команда «Проверить» работают только на чтение.`),
+        b("dismiss", "Понятно", "", "primary"));
+    case "stop-chat":
+      return stopChat(t);
+    case "suggestions":
+      if (!$("#ready-prompts")) pref("suggestions", $("#prompt-list").hidden);
+      return showPrompts($("#prompt-list").hidden);
+    case "suggest":
+      showPrompts(false);
+      return fillPrompt(t, prompts(t)[+n][1]);
+    case "chat":
+      return ask(t);
+    case "voice": {
+      const source = mode;
+      return openVoice(key(t) + " · " + t.title, (text) => {
+        if (mode !== source || cur()?.id !== t.id) return { error: "Выберите исходное дело." };
+        if (busy || occupied(t)) return { error: "В этом деле уже идёт запрос." };
+        return sendChat(cur(), text, undefined, { keepDraft: true, voice: true });
+      }, assistantName());
+    }
+    case "bind":
+    case "attachmeeting": {
+      if (dirty) return toast("Сначала сохраните заметки встречи");
+      binding = op === "bind" ? n : null;
+      const available = tasks.filter((x) => open(x) && x.id !== binding);
+      if (!available.length) return toast("Нет подходящих дел");
+      return modal(
+        binding ? "Добавить ссылку к делу" : "Связать с делом",
+        `${binding ? hint("У выбранного дела появится ссылка на это сообщение. Оба дела сохранят свой статус.") : ""}<label>Дело<select id="targetcase">${listOptions(available)}</select></label>`,
+        saveBtn("bindok"),
+      );
+    }
+    case "bindok": {
+      const dest = task($("#targetcase").value),
+        origin = task(binding);
+      if (!origin) return update(dest, {}, { meeting: $("#notes").dataset.id });
+      if (dest.source === origin.source || dest.details.links.some((l) => l[1] === origin.source)) {
+        dismiss();
+        return toast("Источник уже добавлен");
+      }
+      return update(dest, {}, { links: [...dest.details.links, [origin.title, origin.source]] }, () =>
+        go("tasks/" + dest.id),
+      );
+    }
+    case "saveview":
+      return modal(
+        "Сохранить вид",
+        '<label>Название<input id="viewname" autofocus value="Моя очередь" maxlength="70"></label>',
+        saveBtn("saveviewok"),
+      );
+    case "saveviewok": {
+      const name = $("#viewname").value.trim();
+      if (!name) return $("#viewname").focus();
+      const id = "saved" + Date.now(),
+        view = views.includes(page) ? page : custom.find((x) => x.id === page)?.view || "list";
+      custom.push({ name, id, view, owner, filter, sort, project, grouped, period, visibleCols });
+      pref(mode + "-views", custom);
+      dismiss();
+      return go(id);
+    }
+    case "dropview":
+      custom = custom.filter((x) => x.id !== page);
+      pref(mode + "-views", custom);
+      clearFilters();
+      return go("tasks");
+    case "cols":
+      return modal(
+        "Столбцы списка",
+        Object.entries(sizes)
+          .map(
+            ([v, s]) =>
+              `<label><input name="col" type="checkbox" value="${v}" ${visibleCols.includes(v) ? "checked" : ""}> ${s}</label>`,
+          )
+          .join(""),
+        saveBtn("setcols"),
+      );
+    case "setcols":
+      visibleCols = [...document.querySelectorAll("input[name=col]:checked")].map((x) => x.value);
+      pref("columns", visibleCols);
+      dismiss();
+      render(true);
+      break;
+    case "clear":
+      clearFilters();
+      render(true);
+      break;
+    case "fold":
+      if (collapsed.has(n)) collapsed.delete(n);
+      else collapsed.add(n);
+      pref(mode + "-collapsed", [...collapsed]);
+      render(true);
+      break;
+    case "group":
+      grouped = !grouped;
+      render(true);
+      break;
+    case "thisweek":
+      monthShift = 0;
+      return render(true);
+    case "earlier":
+    case "laterweek":
+      monthShift += op === "earlier" ? -7 : 7;
+      render(true);
+      break;
+    case "savenotes":
+      return apply({
+        action: "notes",
+        id: $("#notes").dataset.id,
+        notes: $("#notes").value,
+        outcome: $("#outcome").value,
+      });
+    case "prevday":
+    case "nextday": {
+      const next = shift(calendarDay, op === "nextday" ? 1 : -1);
+      if (next >= "1900-01-01" && next <= "2200-12-31") go("calendar/" + next);
+      break;
+    }
+  }
+}
+document.addEventListener("click", (e) => {
+  const action = e.target.closest("[data-do]"),
+    anchor = e.target.closest('a[href^="#"]');
+  if (busy) {
+    e.preventDefault();
+    return;
+  }
+  const pickerButton = e.target.closest("[data-picker]");
+  if (pickerButton) return openPicker(pickerButton);
+  if (action) return handle(action.dataset.do, action);
+  if (anchor) {
+    if (anchor.hash === location.hash) {
+      e.preventDefault();
+      navigate();
+    }
+    return;
+  }
+  if (!e.target.closest(".sidebar")) document.body.classList.remove("showmenu");
+});
+document.addEventListener("change", (e) => {
+  const k = e.target.dataset.select,
+    v = e.target.value,
+    t = cur();
+  if (k === "harness" && !busy && !occupied(t)) {
+    if (harness(t) !== v) void saveChatSelection(t, defaultSelection(v));
+    return;
+  }
+  if (["second-agent", "autopilot"].includes(e.target.id) && t && !occupied(t)) {
+    const option = e.target.id === "autopilot" ? "autopilot" : "reviewer";
+    workPreferences.set(t.id, { ...preferencesFor(t), [option]: e.target.checked });
+    if (option === "autopilot" && e.target.checked)
+      toast("Автопилот выберет рекомендацию через 10 секунд. Разрешения останутся за вами.");
+    return;
+  }
+  if (e.target.id === "single-keys") {
+    singleKeys = e.target.checked;
+    showShortcutHints(singleKeys, $("#root"));
+    return pref("singleKeys", singleKeys);
+  }
+  if (e.target.id === "date" && v && e.target.validity.valid) return go("calendar/" + v);
+  if (!k || busy) return;
+  if (k === "access" || k === "browser") return updateAgent({ [k]: v });
+  if (k.startsWith("status-")) return changeStatus(task(k.slice(7)), v);
+  if (k === "kind") return update(t, {}, { kind: v, manual_kind: true });
+  if (k === "filter") filter = v;
+  else if (k === "owner") owner = v;
+  else if (k === "sort") sort = v;
+  else if (k === "history") historyMode = v;
+  else if (k === "period") period = v;
+  else if (k === "project") project = v;
+  render(true);
+});
+document.addEventListener("input", (e) => {
+  const el = e.target;
+  if (el.closest("#modal") && !["find", "single-keys"].includes(el.id)) $("#modal").dataset.edited = "true";
+  if (el.id === "msg") {
+    chatDrafts[chosen] = el.value;
+    sizePrompt();
+  }
+  if (el.id === "find") lookup(el.value);
+  if (el.id === "find-person") {
+    peopleQuery = el.value;
+    const list = $("#people-list");
+    list.innerHTML = peopleList(list.dataset.selected);
+  }
+  if (["notes", "outcome"].includes(el.id)) {
+    dirty = true;
+  }
+});
+function moveSelection(step) {
+  if (page === "inbox") {
+    const rows = [...document.querySelectorAll(".leftpane .mailrow")];
+    return rows[rows.indexOf($(".mailrow.sel")) + step]?.click();
+  }
+  if (complex()) return;
+  const ids = renderedTaskIds();
+  const index = ids.indexOf(chosen);
+  const id = ids[index < 0 && step < 0 ? ids.length - 1 : index + step];
+  if (id) go(page + "/" + id);
+}
+document.addEventListener("keydown", (e) => {
+  if (busy || !data || $("#voice").open || e.isComposing || e.defaultPrevented) return;
+  if (e.key === "Escape") {
+    if ($("#modal").open) return;
+    if (e.target.closest("#prompt-list, [data-do=suggestions]") && !$("#prompt-list").hidden) return showPrompts(false);
+    if (document.body.classList.contains("showmenu")) document.body.classList.remove("showmenu");
+    else if (cur()) go(page + "/none");
+    return;
+  }
+  if ($("#modal[open] .shortcut-help")) return highlightShortcut(e);
+  const command = shortcut(e, singleKeys);
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    if (e.target.closest("a[href]")) return;
+    // Never submit a form or chat draft when the user intended to finish the card.
+    e.preventDefault();
+  } else if (e.target.id === "msg" && e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    if (!e.repeat) ask(cur());
+    return;
+  } else if (e.key === "Enter") {
+    if (e.target.id === "who") return $('dialog [data-do^="assignok:"]')?.click();
+    if (e.target.id === "find-person") return $("#people-list a")?.click();
+    if (e.target.id === "find") return $("#found a")?.click();
+  }
+  if (!command || $("#modal").open || e.target.isContentEditable || e.target.closest("input, textarea, select, [role=textbox]")) return;
+  e.preventDefault();
+  if (command === "new") return $('.sidebar [data-do="new"]')?.click();
+  if (command === "next" || command === "previous") return moveSelection(command === "next" ? 1 : -1);
+  if (["done", "edit", "snooze", "assign", "reply"].includes(command)) {
+    if (!cur() || !$(".sheet")?.getClientRects().length || document.body.classList.contains("showmenu")) return;
+    if (command === "done") return $('.quick-actions [data-do^="done:"]')?.click();
+    if (command === "reply") return $("#msg").focus();
+    if (command !== "edit") return $(`.quick-actions [data-do="${command}"]`)?.click();
+  }
+  handle(command);
+});
+let drag = "";
+document.addEventListener("dragstart", (e) => {
+  drag = e.target.closest("[data-drag]")?.dataset.drag || "";
+  if (drag) e.dataTransfer.setData("text/plain", drag);
+});
+document.addEventListener("dragend", () => (drag = ""));
+document.addEventListener("dragover", (e) => {
+  if (drag && e.target.closest("[data-lane]")) e.preventDefault();
+});
+document.addEventListener("drop", (e) => {
+  const lane = e.target.closest("[data-lane]");
+  if (!lane || !drag) return;
+  e.preventDefault();
+  changeStatus(task(drag), lane.dataset.lane);
+  drag = "";
+});
+// AppKit asks before closing the window. Keep private text inside the page.
+window.dispatcherExitState = () => {
+  if (busy) return "busy";
+  if (dirty || $("#modal[open][data-edited]") || hasUnsavedDrafts(draftStorage(), chatDrafts))
+    return "unsaved";
+  return "ready";
+};
+window.addEventListener("beforeunload", (e) => {
+  if (dirty) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+let checking = false;
+async function refreshScheduled(checkAgent = false) {
+  const ready = () => data && !document.hidden && !busy && !dirty && !drag &&
+    !$(".divider.moving") && !$("dialog[open]") &&
+    !document.activeElement.matches("input, textarea:not(#msg), select");
+  if (checking || !ready()) return;
+  checking = true;
+  const before = data, previous = agent;
+  const current = () => ready() && data === before && previous === agent;
+  try {
+    if (checkAgent === true) {
+      const response = await fetch("/api/agent", { headers: { "X-Dispatcher": "local" } });
+      if (!response.ok) return;
+      const state = await response.json();
+      const journalUnchanged = mode === "demo" || (state.rev === data.rev && state.version === agent?.settings.version);
+      if (!current() || journalUnchanged && state.selection_version === chatSelection.version &&
+        state.chat_activity_version === chatActivityVersion) return;
+    }
+    const latest = await fetchJournal();
+    if (!current() || latest.data.rev < data.rev) return;
+    if (before.rev !== latest.data.rev || day !== latest.today || latest.chat_selection?.version > chatSelection.version ||
+      latest.chat_activity_version !== chatActivityVersion ||
+      agent?.settings.version !== latest.agent?.settings.version ||
+      JSON.stringify(interrupted) !== JSON.stringify(latest.interrupted || [])) {
+      undoItem = null;
+      hydrate(latest);
+      route(true);
+    }
+  } catch { /* Leave the last successful snapshot on screen. */ }
+  finally { checking = false; }
+}
+document.addEventListener("visibilitychange", refreshScheduled);
+setInterval(elapsedTime, 1000);
+setInterval(refreshScheduled, 60000);
+setInterval(() => refreshScheduled(true), 4000);
+window.addEventListener("hashchange", navigate);
+document.documentElement.classList.toggle("dark", readPrefs("dark", false));
+request()
+  .then(() => route())
+  .catch((err) => ($("#root").textContent = "Ошибка загрузки. " + err.message));
