@@ -380,3 +380,25 @@ pub async fn import(State(app): State<App>, Json(req): Json<Import>) -> Result<J
         json!({"created":created, "existing":req.items.len()-created}),
     ))
 }
+
+// A check is a fresh key lookup, never a re-import or status change.
+pub(crate) async fn evidence(url: &str, imported: bool) -> Result<Option<Value>> {
+    let Some((base, key)) = url.rsplit_once("/browse/") else {
+        return Ok(None);
+    };
+    let Some(site) = origin(base) else {
+        return Ok(None);
+    };
+    if !valid_key(key) || !(imported || sources::tracker_origin().as_deref() == Some(&site)) {
+        return Ok(None);
+    }
+    let version = sources::tracker_version().ok_or_else(|| upstream(INVALID))?;
+    let response = fetch(&format!("key = {key}"), 0, Some(&version)).await?;
+    if let [issue] = response.items.as_slice()
+        && issue.key == key
+        && response.origin.is_none_or(|s| s == site)
+    {
+        return Ok(Some(json!(issue)));
+    }
+    Err(upstream(INVALID))
+}

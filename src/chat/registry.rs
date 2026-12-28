@@ -114,7 +114,7 @@ impl Registry {
         Ok(registry)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn close_if_idle(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if !state.busy.is_empty() {

@@ -176,6 +176,13 @@ def check_text(text, terms, name=""):
             if not address.is_loopback:
                 reject("network address")
         for match in OPAQUE.finditer(line):
+            # Dots split the canonical versioned release URL into opaque runs.
+            # Match only the fixed public segment. Still inspect the asset and query.
+            if re.fullmatch(r"com/stAndrei/dispatcher/releases/(?:download|tag)/v[0-9]+", match.group()) and (
+                line[:match.start() + 3].endswith("https://github.com") and
+                re.match(r"\.\d+\.\d+\b", line[match.end():])
+            ):
+                continue
             token = match.group().strip("=")
             if re.fullmatch("[0-9a-f]{64}", token) and (
                 name == "Cargo.lock" and line.startswith("checksum = ")
@@ -285,7 +292,7 @@ def check_archive(path, terms):
     from zipfile import ZipFile
     allowed = {
         "Info.plist", "MacOS/dispatcher", "MacOS/DispatcherDesktop",
-        "Resources/Sparkle-LICENSE.txt", "_CodeSignature/CodeResources",
+        "Resources/Dispatcher.icns", "Resources/Sparkle-LICENSE.txt", "_CodeSignature/CodeResources",
     }
     prefix = "Dispatcher.app/Contents/"
     forbidden = re.compile(r"(?i)\.(?:key|p8|pem|p12|env|jsonl?|sqlite3?|log|db|bak|zip)$")

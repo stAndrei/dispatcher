@@ -1,5 +1,6 @@
 import AppKit
 import Sparkle
+import UniformTypeIdentifiers
 import WebKit
 
 @MainActor
@@ -14,6 +15,51 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     private var server: DispatcherServer?
     private var voice: VoiceBridge?
     private var checkingExit = false
+    private let calendarLink = "standrei-dispatcher://calendar"
+    private var pendingCalendar = false
+    private var pageReady = false
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard urls.contains(where: { $0.absoluteString == calendarLink }) else { return }
+        openCalendar()
+    }
+
+    @objc private func openCalendar() {
+        guard pageReady else {
+            pendingCalendar = true
+            return
+        }
+        pendingCalendar = false
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        // Use the existing route and leave any modal, including onboarding, intact.
+        view.evaluateJavaScript("""
+            if (!document.querySelector('dialog[open]') && location.hash.split('/')[0] !== '#calendar') {
+                location.hash = 'calendar'
+            }
+            """)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pageReady = true
+        if pendingCalendar { openCalendar() }
+    }
+
+    @objc private func saveCalendarLink() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Календарь Диспетчера.inetloc"
+        if let type = UTType(filenameExtension: "inetloc") { panel.allowedContentTypes = [type] }
+        panel.beginSheetModal(for: window) { result in
+            guard result == .OK, let url = panel.url else { return }
+            do {
+                let data = try PropertyListSerialization.data(
+                    fromPropertyList: ["URL": self.calendarLink], format: .xml, options: 0)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                NSAlert(error: error).beginSheetModal(for: self.window)
+            }
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -120,6 +166,7 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     func windowWillMiniaturize(_ notification: Notification) { hideVoice() }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { voice?.cancel() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        pageReady = false
         voice?.cancel()
     }
 
@@ -143,6 +190,25 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         alert.addButton(withTitle: "Продолжить")
         alert.addButton(withTitle: "Отмена")
         alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping @MainActor ([URL]?) -> Void) {
+        guard frame.isMainFrame, let url = frame.request.url, let home = server?.home,
+              url.scheme == home.scheme, url.host == home.host, url.port == home.port else {
+            completionHandler(nil)
+            return
+        }
+        let picker = NSOpenPanel()
+        picker.title = "Выберите журнал предыдущей версии"
+        picker.message = "Выберите указанный в мастере файл JSON. Запись начнётся только после подтверждения импорта."
+        picker.allowedContentTypes = [.json]
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.beginSheetModal(for: window) { response in
+            completionHandler(response == .OK ? picker.urls : nil)
+        }
     }
 
     private func installMenu() {
@@ -169,6 +235,11 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         edit.addItem(withTitle: "Вставить", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Выбрать всё", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         let windows = menu("Окно")
+        let calendar = windows.addItem(withTitle: "Открыть календарь", action: #selector(openCalendar), keyEquivalent: "k")
+        calendar.keyEquivalentModifierMask = [.command, .shift]
+        calendar.target = self
+        windows.addItem(withTitle: "Сохранить ярлык календаря…", action: #selector(saveCalendarLink), keyEquivalent: "").target = self
+        windows.addItem(.separator())
         windows.addItem(withTitle: "Свернуть", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windows.addItem(withTitle: "Закрыть", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         NSApp.windowsMenu = windows

@@ -35,9 +35,9 @@ export async function journal(t, options = {}) {
     await rm(dir, { recursive: true, force: true });
   });
   async function start() {
-    server = spawn(resolve("target/debug/dispatcher"), [], {
+    server = spawn(resolve(options.binary || "target/debug/dispatcher"), [], {
       env: {
-        PATH: process.env.PATH, HOME: dir, DISPATCHER_DATA: dir, DISPATCHER_PORT: String(port),
+        PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, DISPATCHER_DATA: dir, DISPATCHER_PORT: String(port),
         DISPATCHER_CODEX: resolve(options.codex || "tests/app-server.mjs"),
         ...options.env,
       },

@@ -1,0 +1,284 @@
+#modal:has(#welcome) {
+  width: min(94vw, 610px);
+}
+#welcome-stage {
+  display: grid;
+  gap: 14px;
+  font-size: .94rem;
+  overflow-wrap: anywhere;
+}
+#welcome-stage h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1.4rem;
+  outline: none;
+}
+#welcome-stage h3 .ic {
+  color: var(--key);
+  height: 1em;
+  width: 1em;
+}
+#welcome-stage h3 + p {
+  margin-top: -6px;
+  color: var(--soft);
+}
+#welcome-stage [hidden] {
+  display: none;
+}
+.welcome-steps, .welcome-sources, .welcome-days, .welcome-counts, .welcome-examples {
+  display: flex;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.welcome-steps {
+  margin: 0 0 6px;
+  gap: 10px;
+  font-size: .8rem;
+  color: var(--soft);
+}
+.welcome-steps li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.welcome-steps li:not(:last-child) {
+  flex: 1;
+}
+.welcome-steps li:not(:last-child)::after {
+  content: "";
+  flex: 1;
+  background: var(--line);
+  height: 1px;
+  margin-left: 4px;
+}
+.welcome-steps li[aria-current] {
+  color: var(--key);
+  font-weight: 600;
+}
+.welcome-steps span {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line);
+  background: var(--faint);
+  border-radius: 50%;
+}
+.welcome-steps [aria-current] span {
+  background: var(--on);
+  color: var(--light);
+  border-color: transparent;
+}
+.welcome-steps .ic {
+  color: var(--key);
+  width: 15px;
+  height: 15px;
+}
+.welcome-sources {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.welcome-sources button {
+  flex: 1 1 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 6px;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: .89rem;
+  font-weight: 540;
+}
+.welcome-sources button:hover {
+  background: var(--faint);
+}
+#welcome [aria-pressed=true] {
+  border-color: var(--key);
+  background: var(--tint);
+  color: var(--key);
+}
+.welcome-source {
+  display: grid;
+  gap: 10px;
+  background: var(--faint);
+  padding: 16px;
+  border-radius: 12px;
+}
+.welcome-days {
+  gap: 6px;
+}
+.welcome-days button {
+  flex: 1;
+  padding-inline: 4px;
+}
+.welcome-source bdi {
+  font-size: .85rem;
+  color: var(--soft);
+  unicode-bidi: isolate;
+  min-width: 0;
+}
+#welcome-extra {
+  margin: 0;
+}
+#welcome-extra summary {
+  cursor: pointer;
+  font-size: .9rem;
+  padding-bottom: 0;
+}
+#welcome-extra[open] summary {
+  padding-bottom: 8px;
+}
+#welcome-extra .row {
+  margin-top: 10px;
+}
+#welcome-extra button[id^=welcome-remove] {
+  margin-left: auto;
+}
+#welcome-message {
+  margin-top: 14px;
+  font-size: .9rem;
+}
+#welcome-message:empty {
+  display: none;
+}
+#welcome-message:not(.failure) {
+  color: var(--key);
+}
+#welcome-actions {
+  display: flex;
+  gap: 8px;
+  flex: 1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+#welcome-actions .quiet {
+  margin-right: auto;
+}
+#welcome-actions button:disabled {
+  cursor: default;
+  opacity: .5;
+}
+#welcome-stage .welcome-warning {
+  display: flex;
+  align-items: start;
+  gap: 8px;
+  background: var(--peach);
+  color: var(--gold);
+  font-size: .88rem;
+  padding: 10px 12px;
+  margin: 0;
+  border-radius: 8px;
+}
+.welcome-counts {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  background: var(--tint);
+  border-radius: 12px;
+  padding: 14px;
+  gap: 8px;
+}
+.welcome-counts div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+}
+.welcome-counts.welcome-links {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  background: var(--faint);
+}
+.welcome-plan {
+  display: grid;
+  gap: 10px;
+}
+.welcome-plan-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.welcome-plan-row small {
+  display: block;
+  margin-top: 4px;
+}
+.welcome-counts dt {
+  color: var(--soft);
+  font-size: .8rem;
+}
+.welcome-counts dd {
+  color: var(--key);
+  font-size: 1.36rem;
+  font-weight: 600;
+  margin: 0;
+}
+.welcome-examples {
+  flex-direction: column;
+  gap: 8px;
+}
+.welcome-examples li {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+.welcome-examples .ic {
+  align-self: flex-start;
+  margin-top: 2px;
+  color: var(--key);
+}
+@media (max-width: 560px) {
+  .welcome-counts {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .welcome-steps li:not([aria-current]) {
+    font-size: 0;
+    gap: 0;
+  }
+  .welcome-steps span {
+    font-size: .8rem;
+  }
+  .welcome-sources {
+    flex-direction: column;
+    gap: 5px;
+  }
+  .welcome-sources button {
+    flex-basis: auto;
+    justify-content: start;
+    padding-inline: 12px;
+  }
+  #welcome-actions .btn, .welcome-source .btn {
+    min-height: 44px;
+    white-space: normal;
+  }
+}
+@media (max-width: 400px) {
+  #welcome .formrow {
+    display: grid;
+    gap: 0;
+  }
+  #welcome-actions button {
+    flex: 1 1 100%;
+  }
+}
+@media (max-height: 520px) {
+  #modal:has(#welcome) .modalhead, #modal:has(#welcome) .modalfoot {
+    position: static;
+  }
+}
+.welcome-watch label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: .9rem;
+  cursor: pointer;
+}
+.welcome-watch input[type=checkbox] {
+  flex: 0 0 17px;
+  height: 17px;
+  margin: 0;
+  accent-color: var(--key);
+}

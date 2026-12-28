@@ -10,7 +10,7 @@ use crate::{
     model::{Meeting, today},
     platform, projects,
 };
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fs, io, path::Path, sync::Mutex, time::Duration};
 
@@ -49,12 +49,42 @@ fn legacy<T: DeserializeOwned>(
     default: impl FnOnce() -> T,
 ) -> io::Result<T> {
     match fs::read(dir.join(format!("{name}.json"))) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Не удалось перенести {name}.json. Исходный файл сохранён."),
-            )
-        }),
+        Ok(bytes) => {
+            let fail = |_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Не удалось перенести {name}.json. Исходный файл сохранён."),
+                )
+            };
+            if !matches!(name, "agent" | "chat-selection") {
+                return serde_json::from_slice(&bytes).map_err(fail);
+            }
+            // Only translate recognised legacy preferences. Old background
+            // permissions never opt a new installation into external actions.
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes).map_err(fail)?;
+            if let Some(fields) = v.as_object_mut() {
+                if name == "agent" {
+                    for key in [
+                        "model",
+                        "watch",
+                        "prepare",
+                        "auto_close",
+                        "auto_close_replies",
+                    ] {
+                        fields.remove(key);
+                    }
+                }
+                if fields.get("provider").is_some_and(|p| p == "o3") {
+                    fields.insert("provider".into(), serde_json::json!("codex"));
+                    if name == "chat-selection" {
+                        fields.insert("harness".into(), serde_json::json!("o3_codex"));
+                        fields.insert("model".into(), serde_json::json!(""));
+                        fields.insert("effort".into(), serde_json::json!(""));
+                    }
+                }
+            }
+            serde_json::from_value(v).map_err(fail)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(default()),
         Err(e) => Err(e),
     }
@@ -241,16 +271,12 @@ impl Store {
         })
     }
 
-    pub fn save(
-        &self,
+    pub(crate) fn persist_cards(
+        tx: &Transaction<'_>,
         mode: &str,
         old: &Data,
         data: &Data,
-        requests: &[Request],
-        finished: Option<Completion>,
     ) -> io::Result<()> {
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction().map_err(sql)?;
         if tx
             .execute(
                 "UPDATE journals SET rev=? WHERE mode=? AND rev=? AND owner=?",
@@ -261,7 +287,58 @@ impl Store {
         {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        write_cards(&tx, mode, data, Some(old))?;
+        write_cards(tx, mode, data, Some(old))
+    }
+
+    pub fn incoming_uid(&self) -> io::Result<Option<String>> {
+        let body: Option<String> = self.with(|db| {
+            db.query_row(
+                "SELECT body FROM preferences WHERE name='incoming-uid'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        Ok(body.map(|value| serde_json::from_str(&value)).transpose()?)
+    }
+
+    // Do not rename the local journal owner (it scopes drafts and jobs).
+    // The source identity is durable only if all new cards were saved.
+    pub fn save_incoming(
+        &self,
+        old: &Data,
+        data: &Data,
+        uid: &str,
+        journal: &str,
+    ) -> io::Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let stored = tx
+            .execute(
+                "INSERT INTO preferences(name, body) VALUES('incoming-uid', ?)
+             ON CONFLICT(name) DO UPDATE SET body=excluded.body WHERE body=excluded.body",
+                [serde_json::to_string(uid)?],
+            )
+            .map_err(sql)?;
+        if stored != 1 {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Self::persist_cards(&tx, "live", old, data)?;
+        crate::templates::apply(&tx, old, data, uid, journal).map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
+
+    pub fn save(
+        &self,
+        mode: &str,
+        old: &Data,
+        data: &Data,
+        requests: &[Request],
+        finished: Option<Completion>,
+    ) -> io::Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        Self::persist_cards(&tx, mode, old, data)?;
         for request in requests {
             insert_pending(&tx, mode, &data.owner, data.rev, request)?;
         }

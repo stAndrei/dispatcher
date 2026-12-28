@@ -1,0 +1,96 @@
+Unicode true
+RequestExecutionLevel user
+ManifestDPIAware true
+SetCompressor /SOLID lzma
+SetDateSave off
+!include "MUI2.nsh"
+!include "x64.nsh"
+!include "WinVer.nsh"
+
+Name "Диспетчер"
+OutFile "${OUTPUT}"
+!define DEST "$LOCALAPPDATA\Programs\Dispatcher"
+!define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Dispatcher"
+InstallDir "${DEST}"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "Диспетчер"
+VIAddVersionKey "FileDescription" "Установка Диспетчера для Windows x64"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Диспетчер"
+
+!define MUI_ICON "Dispatcher.ico"
+!define MUI_UNICON "Dispatcher.ico"
+!define MUI_WELCOMEPAGE_TITLE "Установка Диспетчера"
+!define MUI_WELCOMEPAGE_TEXT "Программа будет установлена для текущего пользователя. Журнал SQLite хранится отдельно.$\r$\n$\r$\nПеред обновлением завершите поручения и выберите «Остановить Диспетчер» в меню «Пуск»."
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Dispatcher.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Открыть Диспетчер в браузере"
+!insertmacro MUI_PAGE_FINISH
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "Перед удалением выберите «Остановить Диспетчер» в меню «Пуск». Журнал и настройки останутся в папке $LOCALAPPDATA\Dispatcher\data."
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "Russian"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+  ${OrIfNot} ${AtLeastWin10}
+    MessageBox MB_ICONSTOP "Нужна Windows 10 или 11 x64." /SD IDOK
+    Abort
+  ${EndIf}
+  SetShellVarContext current
+  SetRegView 64
+  StrCmp "$INSTDIR" "${DEST}" 0 occupied
+  IfFileExists "$INSTDIR\*.*" 0 ready
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  StrCmp "$0" "${DEST}" ready
+  occupied:
+    MessageBox MB_ICONSTOP "Папка установки занята. Проверьте каталог приложения." /SD IDOK
+    Abort
+  ready:
+FunctionEnd
+
+Section
+  SetOutPath "$INSTDIR"
+  File "Dispatcher.exe"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  CreateDirectory "$SMPROGRAMS\Dispatcher"
+  CreateShortcut "$SMPROGRAMS\Dispatcher\Диспетчер.lnk" "$INSTDIR\Dispatcher.exe"
+  CreateShortcut "$SMPROGRAMS\Dispatcher\Остановить Диспетчер.lnk" "$INSTDIR\Dispatcher.exe" "--stop-ui"
+  CreateShortcut "$DESKTOP\Dispatcher.lnk" "$INSTDIR\Dispatcher.exe"
+  WriteRegStr HKCU "${KEY}" "DisplayName" "Диспетчер (Dispatcher)"
+  WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Dispatcher.exe"
+  WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "${KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+SectionEnd
+
+Function un.onInit
+  SetShellVarContext current
+  SetRegView 64
+  ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
+  StrCmp "$INSTDIR" "${DEST}" 0 invalid
+  StrCmp "$0" "$INSTDIR" valid
+  invalid:
+    Abort
+  valid:
+FunctionEnd
+
+Section "Uninstall"
+  ClearErrors
+  Delete "$INSTDIR\Dispatcher.exe"
+  IfErrors 0 removed
+  MessageBox MB_ICONSTOP "Закройте Диспетчер и повторите удаление." /SD IDOK
+  Abort
+  removed:
+  Delete "$INSTDIR\Uninstall.exe"
+  Delete "$SMPROGRAMS\Dispatcher\Диспетчер.lnk"
+  Delete "$SMPROGRAMS\Dispatcher\Остановить Диспетчер.lnk"
+  Delete "$DESKTOP\Dispatcher.lnk"
+  RMDir "$SMPROGRAMS\Dispatcher"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "${KEY}"
+SectionEnd

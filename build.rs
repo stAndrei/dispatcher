@@ -22,7 +22,19 @@ fn add(path: &Path, h: &mut DefaultHasher) {
 }
 fn main() {
     let mut h = DefaultHasher::new();
-    for name in ["Cargo.toml", "Cargo.lock", "build.rs", "src", "web"] {
+    for name in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "src",
+        "web",
+        "docs/guide.html",
+        "docs/guide",
+        "windows/desktop.rs",
+        "windows/launch.sh",
+        "windows/update.rs",
+        "windows/wsl.rs",
+    ] {
         println!("cargo:rerun-if-changed={name}");
         add(Path::new(name), &mut h);
     }

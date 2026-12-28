@@ -149,3 +149,15 @@ test("Миграция со схемы 2 сохраняет очередь, от
   assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
   assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
 });
+
+test("Старые поля подключения не блокируют перенос. Права и фоновая работа требуют отдельного решения", async t=>{
+  const legacy={agent:{provider:"o3",access:"read",browser:"lowkey",model:"old",auto_close:true,
+    watch:true,prepare:true,auto_close_replies:true,version:8},
+    "chat-selection":{provider:"o3",model:"retired",effort:"high",version:2}};
+  const {api,read,sqlite}=await journal(t,{legacy});
+  const first=await api();
+  assert.deepEqual(first.agent.settings,{provider:"codex",browser:"lowkey",access:"read",version:8});
+  assert.deepEqual(first.chat_selection,{provider:"codex",harness:"o3_codex",model:"",effort:"",version:2});
+  assert.deepEqual(JSON.parse(await read("agent.json")),legacy.agent);
+  assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
+});

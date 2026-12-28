@@ -1,6 +1,7 @@
 //! CLI processes receive prompts via stdin. Only interactive working turns may use tools.
 mod claude;
 pub(crate) mod context;
+pub(crate) mod evidence;
 mod session;
 use crate::{
     Task,
@@ -159,8 +160,7 @@ pub async fn ask(
     let policy = if let Some(p) = live {
         let discussion = chat::workflow::prepare(t, selection, p).await;
         let browser = p.borrow().browser.name();
-        context["ссылки"] = json!(t.details.links);
-        context["исполнитель"] = json!(t.details.owner);
+        context::add_working_details(&mut context, t);
         let workflow = chat::workflow::instructions(p);
         format!(
             "Выполни поручение пользователя и проверь результат. Если нужен совет, ограничься ответом. Сначала используй MCP или API сервиса. При необходимости используй только {browser} в фоне. Не управляй рабочим столом. Не обходи отказ в доступе. Не редактируй журнал Диспетчера. Отправка, публикация, смена прав и необратимые действия требуют явного поручения пользователя. Выбор автопилота не даёт таких прав. {workflow} {discussion}"
@@ -205,7 +205,14 @@ pub async fn ask(
             .await
             .map_err(|_| "Не удалось открыть сессию. Проверьте CLI.")??;
         return server
-            .ask(thread, &prompt, model, effort, p, cwd.as_deref())
+            .ask(
+                thread,
+                &prompt,
+                model,
+                effort,
+                p,
+                platform::workspace_arg(cwd.as_deref())?.as_deref(),
+            )
             .await;
     }
     consult(&prompt, selection)

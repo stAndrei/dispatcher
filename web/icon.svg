@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Dispatcher</title>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="#07554d"/>
+  <rect x="13" y="12" width="31" height="34" rx="5" fill="#75dec1" transform="rotate(-8 28 29)"/>
+  <rect x="18" y="15" width="31" height="34" rx="5" fill="#f2fffa"/>
+  <path d="M25 23h16M25 30h16M25 37h6" fill="none" stroke="#07554d" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="44" cy="43" r="11" fill="#ffb443"/>
+  <path d="m39 43 3.5 3.5 7-8" fill="none" stroke="#083f38" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

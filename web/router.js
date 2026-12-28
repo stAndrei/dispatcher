@@ -34,10 +34,14 @@ function suggest(text, tasks, key, registered) {
   const phrase = " " + words(specified || subject).join(" ") + " ";
   const repository = registered.includes(specified) ? specified : "";
   const query = new Set(tokens(subject));
+  const codes=new Set(subject.toLowerCase().match(/[a-z][a-z0-9_]*-\d+/gi)||[]);
+  const knownSeries = tasks.some(t=>t.code && [...codes].some(c=>c.split("-")[0]===t.code.toLowerCase().split("-")[0]));
   const projects = new Set();
   const matches = [];
   for (const t of tasks) {
-    const byNumber = ids.size && ids.has(number(key(t)));
+    const byCode = t.code && /^[a-z][a-z0-9_]*-\d+$/i.test(t.code) &&
+      codes.has(t.code.toLowerCase());
+    const byNumber = byCode || (ids.size && ids.has(number(key(t))));
     const byLink = links.size && [t.source, ...(t.details?.links || []).map(([, url]) => url)]
       .some(url => url && links.has(normalizeLink(url)));
     const project = [t.project_id, t.project || t.details?.project, t.tag].find(name => {
@@ -51,7 +55,7 @@ function suggest(text, tasks, key, registered) {
     const shared = [...title].filter(word => query.has(word));
     if (byNumber || byLink) {
       matches.push({ id: t.id, score: Number.MAX_SAFE_INTEGER, reason: byNumber ? "Совпал номер дела" : "Совпала ссылка" });
-    } else if (!ids.size && (!specified || project) && (shared.length >= 2 || shared.length && (project || title.size === 1))) {
+    } else if (!ids.size && !knownSeries && (!specified || project) && (shared.length >= 2 || shared.length && (project || title.size === 1))) {
       matches.push({ id: t.id, score: shared.length + shared.length / title.size + (project ? 2 : 0),
         reason: project ? "Совпали проект и название" : "Совпало название" });
     }
@@ -73,7 +77,7 @@ function suggest(text, tasks, key, registered) {
   if (first && repository && tasks.find(t => t.id === first.id)?.project_id !== repository)
     return { ...result, id: null, reason: "Указанное дело относится к другому репозиторию. Проверьте выбор" };
   if (first) return { ...result, id: first.id, reason: first.reason };
-  if (ids.size) return { ...result, id: null, reason: "Не нашёл указанный номер. Выберите дело" };
+  if (ids.size || knownSeries) return { ...result, id: null, reason: "Не нашёл указанный номер. Выберите дело" };
   return { ...result, id: "", reason: "Похожих дел нет. Можно создать новое" };
 }
 

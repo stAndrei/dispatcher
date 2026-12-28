@@ -296,8 +296,18 @@ async fn answer(
     let temporary = mode == "live" && app.agent.read_only();
     let review = text.as_deref().is_none_or(is_review);
     let label = text.unwrap_or_else(|| "Проверить".into());
+    let (evidence, coverage) = if review && mode == "live" && !temporary {
+        if let Some(p) = progress {
+            activity(p, "Сверяю первичные источники…");
+        }
+        sources::evidence::collect(app, &d, original).await
+    } else {
+        Default::default()
+    };
     let question = if review {
-        "Сверь результат с условиями дела и историей. Назови доказательства, невыполненные шаги и пробелы. Ничего не меняй.".to_string()
+        format!(
+            "Сверь результат с условиями дела и историей. Назови доказательства, невыполненные шаги и пробелы. Ничего не меняй. {evidence}"
+        )
     } else if voice {
         format!("{label}\nОтвет прозвучит вслух. Ответь кратко, без разметки.")
     } else {
@@ -325,6 +335,10 @@ async fn answer(
         return Ok(Json(json!({"view":[label,answer]})));
     }
     let mut answer = answer;
+    if !coverage.is_empty() {
+        answer.push_str("\n\n");
+        answer.push_str(&coverage);
+    }
     let report = if let Some(p) = progress.filter(|p| p.borrow().workflow.is_some()) {
         // A status-only message is not a result.
         if workflow::visible(&answer) != answer {
@@ -342,7 +356,11 @@ async fn answer(
     app.refresh(&mode, &mut cur)?;
     let mut updated = cur.clone();
     let t = updated.task(&id).map_err(invalid)?;
-    if original.thread != t.thread || original.messages != t.messages || cur.owner != d.owner {
+    if (review && original != t)
+        || original.thread != t.thread
+        || original.messages != t.messages
+        || cur.owner != d.owner
+    {
         return Err((StatusCode::CONFLICT, "Диалог изменился. Обновите карточку."));
     }
     if review {

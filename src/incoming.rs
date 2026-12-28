@@ -1,0 +1,585 @@
+//! Read-only message source. The local profile is the only source
+//! of the executable, arguments and permalink prefix. Polling requires explicit consent.
+pub(crate) mod confirm;
+mod plan;
+pub(crate) mod proof;
+use crate::{App, Result, Task, chat::changes::safe_patch, invalid, platform, upstream};
+use axum::http::Uri;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::{HashSet, VecDeque},
+    fs,
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout},
+    time::{Instant, sleep, timeout_at},
+};
+
+const PROFILE: &str = "Проверьте локальный профиль history.json и путь к серверу MCP.";
+pub(crate) const CHANGED: &str =
+    "Учётная запись переписки изменилась. Войдите под прежней записью или выберите другой журнал.";
+pub(crate) const ACCESS: &str =
+    "Источник не ответил или отказал в доступе. Проверьте подключение и вход в MCP.";
+const FORMAT: &str = "Источник вернул неподдерживаемый формат истории.";
+const FRAME_LIMIT: u64 = 2 * 1024 * 1024;
+const PAGE_LIMIT: usize = 120;
+const CARD_LIMIT: usize = 3000;
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    command: PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+    label: String,
+    links: String,
+}
+
+fn profile() -> Option<Profile> {
+    let path = std::env::home_dir()?.join(".config/dispatcher/history.json");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 8192 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    let p: Profile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let url: Uri = p.links.parse().ok()?;
+    let host = url.host()?;
+    if !p.command.is_absolute()
+        || !p.command.is_file()
+        || p.args.len() > 16
+        || p.args
+            .iter()
+            .any(|s| s.chars().any(char::is_control) || !safe_patch(s))
+        || p.label.trim().is_empty()
+        || p.label.chars().count() > 32
+        || !p
+            .label
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_".contains(c))
+        || url.scheme_str() != Some("https")
+        || host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        || !p.links.ends_with('/')
+        || p.links.len() > 1024
+        || p.links.contains(['@', '?', '#', '\\', '%'])
+        || !url.path().split('/').all(|s| s.is_empty() || valid_id(s))
+        || !safe_patch(&p.links)
+    {
+        return None;
+    }
+    Some(p)
+}
+
+pub(crate) fn links() -> Option<String> {
+    profile().map(|p| p.links)
+}
+pub fn label() -> Option<String> {
+    profile().map(|p| p.label)
+}
+
+pub struct Batch {
+    pub tasks: Vec<Task>,
+    pub partial: bool,
+    pub account: String,
+    pub uid: String,
+}
+
+pub(crate) struct Peer {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    id: u32,
+}
+
+impl Peer {
+    async fn open(p: &Profile) -> Result<Self> {
+        Self::connect(&p.command, &p.args).await
+    }
+
+    pub(crate) async fn connect(command: &std::path::Path, args: &[String]) -> Result<Self> {
+        let mut child = platform::command(command)
+            .args(args)
+            .env("NODE_USE_SYSTEM_CA", "1")
+            .env("BROWSER", "false")
+            .current_dir(std::env::home_dir().ok_or_else(|| upstream(PROFILE))?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| upstream(PROFILE))?;
+        let mut server = Self {
+            input: child.stdin.take().ok_or_else(|| upstream(ACCESS))?,
+            output: BufReader::new(child.stdout.take().ok_or_else(|| upstream(ACCESS))?),
+            child,
+            id: 0,
+        };
+        server
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion":"2025-06-18","capabilities":{},
+                    "clientInfo":{"name":env!("CARGO_PKG_NAME"),"version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        server
+            .send(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))
+            .await?;
+        Ok(server)
+    }
+    async fn send(&mut self, msg: Value) -> Result<()> {
+        self.input
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .map_err(|_| upstream(ACCESS))
+    }
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.id += 1;
+        self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
+            .await?;
+        let mut line = Vec::new();
+        for _ in 0..64 {
+            line.clear();
+            (&mut self.output)
+                .take(FRAME_LIMIT)
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|_| upstream(ACCESS))?;
+            if !line.ends_with(b"\n") {
+                return Err(upstream(ACCESS));
+            }
+            let mut msg: Value = serde_json::from_slice(&line).map_err(|_| upstream(FORMAT))?;
+            if msg.get("method").is_some() {
+                if msg.get("id").is_some() {
+                    return Err(upstream(ACCESS));
+                }
+                continue;
+            }
+            if msg["id"] != self.id
+                || !msg["error"].is_null()
+                || !msg["result"].is_object()
+                || msg["result"]["isError"] == true
+            {
+                return Err(upstream(ACCESS));
+            }
+            return Ok(msg["result"].take());
+        }
+        Err(upstream(ACCESS))
+    }
+    pub(crate) async fn read(&mut self, name: &str, args: Value) -> Result<Value> {
+        let mut result = self
+            .rpc("tools/call", json!({"name":name,"arguments":args}))
+            .await?;
+        if result["structuredContent"].is_object() {
+            return Ok(result["structuredContent"].take());
+        }
+        let raw = result["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| upstream(FORMAT))?;
+        serde_json::from_str(raw).map_err(|_| upstream(FORMAT))
+    }
+    pub(crate) async fn close(mut self) {
+        drop(self.input);
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+    }
+}
+
+fn valid_id(s: &str) -> bool {
+    (1..=80).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && safe_patch(s)
+}
+fn login(s: &str) -> bool {
+    (1..=80).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && safe_patch(s)
+}
+fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or_default()
+}
+fn timestamp(row: &Value, key: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(field(row, key))
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+fn summary(text: &str) -> String {
+    if !safe_patch(text) {
+        return "Содержимое скрыто. Откройте исходное сообщение.".into();
+    }
+    text.split_whitespace()
+        .map(|s| {
+            if s.contains("://") {
+                "[ссылка]"
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(280)
+        .collect()
+}
+
+struct Scan<'a> {
+    profile: &'a Profile,
+    uid: &'a str,
+    mention: String,
+    since: i64,
+    pages: VecDeque<(&'static str, Value)>,
+    channels: HashSet<String>,
+    posts: HashSet<String>,
+    found: Vec<(i64, Task)>,
+    partial: bool,
+}
+impl Scan<'_> {
+    fn message(&mut self, row: &Value, users: &[Value], mentions: bool) -> Option<()> {
+        let created = timestamp(row, "create_at")?;
+        if created > Utc::now().timestamp() + 60 {
+            return None;
+        }
+        let id = field(row, "id");
+        let from = field(row, "author_id");
+        let text = field(row, "message");
+        if created < self.since
+            || !field(row, "delete_at").is_empty()
+            || from == self.uid
+            || text.trim().is_empty()
+            || !field(row, "type").is_empty()
+        {
+            return Some(());
+        }
+        if !valid_id(id) || !valid_id(from) {
+            return None;
+        }
+        let user = users
+            .iter()
+            .find(|u| u["id"] == from)
+            .unwrap_or(&Value::Null);
+        if user["is_bot"] == true || row["is_bot"] == true {
+            return Some(());
+        }
+        if mentions
+            && !text
+                .split(|c: char| !(c.is_alphanumeric() || "@._-".contains(c)))
+                .any(|s| s.trim_end_matches('.').eq_ignore_ascii_case(&self.mention))
+        {
+            return Some(());
+        }
+        if !self.posts.insert(id.into()) {
+            return Some(());
+        }
+        let excerpt = summary(text);
+        let title: String = excerpt
+            .replace(&self.mention, "")
+            .trim_matches(|c: char| c.is_whitespace() || ",:".contains(c))
+            .chars()
+            .take(84)
+            .collect();
+        let author = user["username"]
+            .as_str()
+            .filter(|s| login(s))
+            .unwrap_or("Собеседник");
+        let mut task = Task {
+            id: format!("post-{id}"),
+            source: format!("{}{id}", self.profile.links),
+            author: author.into(),
+            tag: self.profile.label.clone(),
+            title: if title.is_empty() {
+                "Сообщение".into()
+            } else {
+                title
+            },
+            excerpt,
+            step: "Разобрать обращение и решить, что делать дальше.".into(),
+            ..Task::default()
+        };
+        let sent = DateTime::parse_from_rfc3339(field(row, "create_at")).ok()?;
+        task.status = 7;
+        task.edited = sent.to_rfc3339();
+        let full = field(user, "full_name");
+        let display = if full.is_empty() {
+            format!("{} {}", field(user, "first_name"), field(user, "last_name"))
+        } else {
+            full.into()
+        };
+        if safe_patch(&display) && !display.chars().any(char::is_control) {
+            task.author_display = display.trim().chars().take(100).collect();
+        }
+        if row["message_truncated"] != true && text.chars().count() <= 280 && safe_patch(text) {
+            plan::suggest(&mut task, sent, crate::model::today());
+            proof::classify(&mut task, self.mention.trim_start_matches('@'));
+        }
+        self.found.push((created, task));
+        Some(())
+    }
+
+    fn page(&mut self, tool: &'static str, mut args: Value, page: Value) -> Result<()> {
+        self.partial |= page["partial"] == true
+            || page["truncated"] == true
+            || (page["has_more"] == true && field(&page, "next_cursor").is_empty());
+        let dialogs = tool == "find_channels";
+        let key = if dialogs { "channels" } else { "posts" };
+        let rows = match page.get(key) {
+            Some(Value::Array(rows)) => rows.as_slice(),
+            Some(Value::Null) => &[],
+            _ => return Err(upstream(FORMAT)),
+        };
+        let users = page["users"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut older = false;
+        for row in rows {
+            if self.found.len() >= CARD_LIMIT || self.channels.len() >= CARD_LIMIT && dialogs {
+                self.partial = true;
+                break;
+            }
+            if dialogs {
+                if row["type"] != "direct" || row["is_archived"] == true {
+                    continue;
+                }
+                if timestamp(row, "last_post_at").is_some_and(|t| t < self.since) {
+                    older = true;
+                    continue;
+                }
+                let id = field(row, "id");
+                if !valid_id(id) {
+                    self.partial = true;
+                    continue;
+                }
+                if self.channels.insert(id.into()) {
+                    self.pages
+                        .push_back(("get_channel_posts", json!({"channel":id,"limit":30})));
+                }
+            } else {
+                older |= timestamp(row, "create_at").is_some_and(|t| t < self.since);
+                if self.message(row, users, tool == "search_posts").is_none() {
+                    self.partial = true;
+                }
+            }
+        }
+        // The connector orders pages newest first. Keep paging mentions
+        // alongside direct dialogs instead of exhausting a single long chat.
+        if !older && !page["next_cursor"].is_null() {
+            let cursor = field(&page, "next_cursor");
+            if cursor.is_empty() && page["next_cursor"].is_string() {
+                return Ok(());
+            }
+            if cursor.is_empty()
+                || cursor.len() > 2048
+                || cursor.chars().any(char::is_control)
+                || args["next"] == cursor
+            {
+                self.partial = true;
+                return Ok(());
+            }
+            args["next"] = json!(cursor);
+            let at = if tool == "search_posts" {
+                self.pages.len().min(1)
+            } else {
+                self.pages.len()
+            };
+            self.pages.insert(at, (tool, args));
+        }
+        Ok(())
+    }
+}
+
+struct Session {
+    peer: Peer,
+    uid: String,
+    account: String,
+}
+impl Session {
+    async fn open(p: &Profile, expected: Option<&str>) -> Result<Self> {
+        let mut peer = Peer::open(p).await?;
+        let me = peer.read("whoami", json!({})).await?;
+        let uid = field(&me["user"], "id");
+        let account = field(&me["user"], "username");
+        if !valid_id(uid) || !login(account) {
+            return Err(upstream(FORMAT));
+        }
+        if expected.is_some_and(|bound| bound != uid) {
+            return Err((axum::http::StatusCode::CONFLICT, CHANGED));
+        }
+
+        Ok(Self {
+            peer,
+            uid: uid.into(),
+            account: account.into(),
+        })
+    }
+}
+pub(crate) fn binding(app: &App) -> Result<Option<String>> {
+    app.db
+        .incoming_uid()
+        .map_err(|_| upstream("Не удалось проверить владельца переписки."))
+}
+
+struct Conversation {
+    raw: Value,
+    uid: String,
+    account: String,
+    links: String,
+}
+pub(crate) async fn thread(app: &App, url: &str) -> Result<Option<Value>> {
+    Ok(conversation(app, url).await?.map(|c| c.raw))
+}
+pub(crate) async fn review(app: &App, task: &Task) -> Result<Option<(Value, Option<String>)>> {
+    let Some(c) = conversation(app, &task.source).await? else {
+        return Ok(None);
+    };
+    let proof = proof::inspect(task, &c.uid, &c.account, &c.links, &c.raw);
+    Ok(Some((c.raw, proof.map(|e| e.citation))))
+}
+pub(crate) async fn evidence(app: &App, task: &Task) -> Result<Option<proof::Evidence>> {
+    let Some(c) = conversation(app, &task.source).await? else {
+        return Ok(None);
+    };
+    Ok(proof::inspect(task, &c.uid, &c.account, &c.links, &c.raw))
+}
+pub(crate) async fn check(app: &App) -> Result<(String, String)> {
+    let p = profile().ok_or_else(|| upstream(PROFILE))?;
+    let session = tokio::time::timeout(
+        Duration::from_secs(15),
+        Session::open(&p, binding(app)?.as_deref()),
+    )
+    .await
+    .map_err(|_| upstream(ACCESS))??;
+    session.peer.close().await;
+    if profile().as_ref() != Some(&p) {
+        return Err(upstream(PROFILE));
+    }
+    Ok((session.account, session.uid))
+}
+async fn conversation(app: &App, url: &str) -> Result<Option<Conversation>> {
+    let Some(p) = profile() else { return Ok(None) };
+    let Some(id) = url.strip_prefix(&p.links).filter(|id| valid_id(id)) else {
+        return Ok(None);
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut session = Session::open(&p, binding(app)?.as_deref()).await?;
+        let raw = session
+            .peer
+            .read("get_thread", json!({"thread_id":id,"limit":30}))
+            .await?;
+        session.peer.close().await;
+        if profile().as_ref() != Some(&p) {
+            return Err(upstream(PROFILE));
+        }
+        if raw["root_post"]["id"] != id {
+            // Replies may resolve to a parent thread. Never match a different root.
+            return Ok(None);
+        }
+        Ok(Some(Conversation {
+            raw,
+            uid: session.uid,
+            account: session.account,
+            links: p.links.clone(),
+        }))
+    })
+    .await
+    .map_err(|_| upstream(ACCESS))?
+}
+
+pub async fn load(days: u8, expected: Option<&str>) -> Result<Batch> {
+    if !matches!(days, 0 | 7 | 14 | 30) {
+        return Err(invalid("Выберите сегодня, 7, 14 или 30 дней."));
+    }
+    let since = if days == 0 {
+        crate::model::today()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            - chrono::Duration::hours(3)
+    } else {
+        Utc::now() - chrono::Duration::days(days.into())
+    };
+    since_time(since, expected).await
+}
+pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> Result<Batch> {
+    let p = profile().ok_or_else(|| upstream(PROFILE))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let after = since
+        .date_naive()
+        .pred_opt()
+        .ok_or_else(|| upstream(FORMAT))?;
+    let Session {
+        mut peer,
+        uid,
+        account,
+    } = timeout_at(deadline, Session::open(&p, expected))
+        .await
+        .map_err(|_| upstream(ACCESS))??;
+    let uid = uid.as_str();
+    let mut scan = Scan {
+        profile: &p,
+        uid,
+        mention: format!("@{account}"),
+        since: since.timestamp(),
+        pages: VecDeque::from([
+            (
+                "search_posts",
+                json!({"query":format!("@{account} after:{after}"),"limit":30}),
+            ),
+            ("find_channels", json!({"types":["direct"]})),
+        ]),
+        channels: HashSet::new(),
+        posts: HashSet::new(),
+        found: Vec::new(),
+        partial: false,
+    };
+    for _ in 0..PAGE_LIMIT {
+        if scan.found.len() >= CARD_LIMIT {
+            break;
+        }
+        let Some((name, args)) = scan.pages.pop_front() else {
+            break;
+        };
+        let reply = timeout_at(deadline, async {
+            sleep(Duration::from_millis(350)).await;
+            peer.read(name, args.clone()).await
+        })
+        .await;
+        match reply {
+            Ok(page) => scan.page(name, args, page?)?,
+            Err(_) if !scan.found.is_empty() => {
+                scan.partial = true;
+                break;
+            }
+            Err(_) => return Err(upstream(ACCESS)),
+        }
+    }
+    peer.close().await;
+    if profile().as_ref() != Some(&p) {
+        return Err(upstream("Профиль изменился. Проверьте источник истории."));
+    }
+    scan.found.sort_by_key(|(created, _)| Reverse(*created));
+    Ok(Batch {
+        tasks: scan.found.into_iter().map(|(_, t)| t).collect(),
+        account,
+        uid: uid.into(),
+        partial: scan.partial || !scan.pages.is_empty(),
+    })
+}

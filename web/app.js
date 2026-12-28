@@ -1,4 +1,10 @@
 "use strict";
+import { accessCard, accessDialog } from "./access.js";
+import { templatesDialog } from "./templates.js";
+import { createAdvice } from "./advice.js";
+import { createCalendar, calendarLinks } from "./calendar.js";
+import { diagnosticButton, showDiagnostics, checkWindows, attachModels } from "./diagnostics.js";
+import { welcome } from "./welcome.js";
 import { openDiff } from "./diffview.js";
 import { teamDialog, teamButton } from "./team.js";
 import { trackerDialog } from "./tracker.js";
@@ -7,7 +13,7 @@ import { decisionDialog, decisionSummary, decisionContext, questionsDialog } fro
 import { projectOptions, routeDialog } from "./router.js";
 import { annotate } from "./annotations.js";
 import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo, continuation, reviewHint } from "./workflow.js";
-import { draftsFor } from "./retro.js";
+import { restoreLayout, measureTurn, draftsFor } from "./retro.js";
 import { closeVoice, openVoice } from "./voice.js";
 import { generalComposer, hubList, timeline, queueCard, moscowField, scheduleTime, workflowSummary } from "./hub.js";
 import { highlightShortcut, searchKeys, shortcut, shortcutHelp, showShortcutHints } from "./shortcuts.js";
@@ -148,6 +154,7 @@ const key = t => "№ " + String(t.no).padStart(3, "0");
 const open = (t) => !["done", "skip"].includes(t.s);
 const eligible = (t) => open(t) && !t.snooze;
 const openTask = (t, from = page) => from + "/" + t.id;
+restoreLayout();
 const readPrefs = (name, otherwise) => {
   try {
     return JSON.parse(localStorage.getItem("dispatcher-local-" + name)) ?? otherwise;
@@ -208,7 +215,8 @@ const preferencesFor = t => workPreferences.get(t.id) || { reviewer: true, autop
 const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
 let interrupted = [];
 const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
-let team, trackerLabel;
+let team, trackerLabel, historyLabel, firstRun, replyCandidates = new Set();
+const historyButton = () => allowActions() ? b("welcome", "Загрузить историю", "History", "smallbtn") : "";
 const resourceFor = id => team?.resources.find(r => r.id === id);
 const trackerButton = () => allowActions() ? b("tracker", trackerLabel ? "Из " + esc(trackerLabel) : "Из трекера", "Inbox", "smallbtn") : "";
 let hubFilter = "open", journalEvents = [], checkpoints = {}, queued = new Map(), queueVersion;
@@ -270,12 +278,14 @@ async function loadDrafts(journal, mode, data, state) {
   const permanent = mode === "demo" || !!(state?.settings.access === "actions" && owner);
   const id = JSON.stringify([journal, mode, owner, permanent]);
   const current = sessions.get(id);
-  if (!current || (!current.unsaved() && (current !== drafts || !current.loaded))) {
+  const incoming = mode === "live" && permanent && data.tasks.some(t => t.id.startsWith("post-") && !task(t.id));
+  if (incoming && current?.unsaved()) await current.flush();
+  if (!current || (!current.unsaved() && (current !== drafts || !current.loaded || incoming))) {
     const store = await draftsFor({
       journal, mode, owner, permanent, tasks: data.tasks, warn: toast,
       request: (path, body) => apiRequest(path, body, AbortSignal.timeout(8000)),
     });
-    sessions.set(id, store);
+    if (!current?.unsaved() && (store.loaded || !current)) sessions.set(id, store);
   }
   return sessions.get(id);
 }
@@ -301,6 +311,9 @@ function hydrate(result) {
     queueVersion = result.queue_version;
     team = allowActions() ? result.team : undefined;
     trackerLabel = allowActions() ? result.tracker_label : undefined;
+    replyCandidates = new Set(result.reply_candidates || []);
+    historyLabel = allowActions() ? result.history_label : undefined;
+    firstRun = allowActions() && result.needs_welcome;
   }
   if (result.interrupted) interrupted = result.interrupted;
   if ("jobs" in result && result.active_models) {
@@ -399,6 +412,8 @@ async function updateAgent(patch) {
   document.body.classList.add("busy");
   try {
     if (patch.access && $("#msg, #hub-input")) $("#msg, #hub-input").readOnly = true;
+    const question=patch.access==="read" ? $("#msg")?.value : undefined;
+    const currentId=cur()?.id;
     if (patch.access) await drafts.flush();
     const response = await fetch("/api/agent", {
       method: "POST",
@@ -411,6 +426,7 @@ async function updateAgent(patch) {
     setAgent(updated);
     if (patch.access && allowActions()) hydrate(await fetchJournal());
     else selectDrafts(await loadDrafts(journalKey, mode, data, updated));
+    if (question && currentId && readOnly() && !chatDrafts[currentId]) chatDrafts[currentId]=question;
     if (patch.access) toast((readOnly() ? "Только чтение" : "Действия") + " · Для всех рабочих дел");
   } catch (error) {
     toast(error.message);
@@ -772,7 +788,16 @@ function workspace() {
 
 function ref(t) {
   if (t.source?.startsWith("#")) return b("excerpt:" + t.id, "Пример сообщения", "MessagesSquare", "textbtn");
-  return external("Ссылка", t.source);
+  let label = "Ссылка";
+  if (t.source?.startsWith("https://")) {
+    try {
+      const url = new URL(t.source);
+      if (url.username || url.password) return "";
+      const issue = url.pathname.match(/^\/browse\/([a-z][a-z0-9_]*-\d+)\/?$/i)?.[1];
+      label = issue || (/^\/pl\//.test(url.pathname) ? "Сообщение" : url.hostname);
+    } catch { return ""; }
+  }
+  return external(label, t.source);
 }
 const external = (label, url) =>
   url?.startsWith("https://")
@@ -955,6 +980,7 @@ function openPicker(anchor) {
     `<label>Название модели${model}</label>
     <label>Уровень рассуждения<select id="model-effort">${options([["", "По умолчанию"], ...levels.map(k => [k, effortNames[k]])], chatSelection.effort)}</select></label>
     <p>По умолчанию агент использует настройки командной строки. Выбор действует для следующих запросов.</p>`, saveBtn("save-model"));
+  if (mode === "live") attachModels({apiRequest, harness:harness(t)});
 }
 
 
@@ -1254,7 +1280,7 @@ function card(t) {
   const due = t.due === day ? (t.snooze ? "сегодня" : "Сегодня") : dateText(t.due);
   return `<aside class="card sheet" aria-label="Карточка ${key(t)}">
  ${taskActions(t)}
- <div class="cardbar row">${ib("closecard", "PanelRightClose", "Закрыть карточку", "quiet")}<span class="code">${key(t)}</span>${ib("star", "Star", t.star ? "Убрать из важных" : "В важные", t.star ? "starred" : "")}<div class="kind">${I(types[t.kind][1])}${sel("kind", kindOptions, t.kind, "Тип карточки")}</div>
+ <div class="cardbar row">${ib("closecard", "PanelRightClose", "Закрыть карточку", "quiet")}<span class="code">${key(t)}${t.code ? " · "+esc(t.code) : ""}</span>${ib("star", "Star", t.star ? "Убрать из важных" : "В важные", t.star ? "starred" : "")}<div class="kind">${I(types[t.kind][1])}${sel("kind", kindOptions, t.kind, "Тип карточки")}</div>
     <div class="case-meta row wrap"><button data-do="status" title="Изменить статус">${stat(t.s)}</button>
     ${t.due ? badge(esc((t.snooze ? "Срок " : "") + due + (d.clock ? ", " + d.clock : "")), t.due < day && open(t) ? "amber" : "neutral", "Clock3") : ""}
     ${t.snooze ? badge(t.snooze === "forever" ? "До возврата вручную" : "Вернётся " + dateText(t.snooze), "amber", "AlarmClock") : ""}</div>
@@ -1266,7 +1292,13 @@ function card(t) {
  ${t.subtasks ? link("tree/" + t.id, childProgress(t), "Network") : ""}
  <div class="case-next">${nextStep(t)}</div>
  ${delegation(t)}
+ ${accessCard(t, allowActions() && open(t), needsRecovery(t) || agentErrors.has(t.id))}
  ${meetingTools(t, meeting)}
+ ${remoteCalendar.taskControls(t)}
+ ${allowActions() && open(t) && replyCandidates.has(t.id) && !queued.has(t.id) && !agentJobs.has(t.id) && !needsRecovery(t)
+    ? b("confirm-reply","Сверить ответ и закрыть","ScanLine","smallbtn","Закрыть только при совпадении ответа в переписке с черновиком или ссылкой") : ""}
+ ${!open(t) && t.details.fields.replyProof ? '<p class="textblock">'+esc(t.details.fields.replyProof)+'</p>' : ""}
+ ${open(t) ? advice.card(t,tasks) : ""}
  <div id="work-state">${workState(t)}</div>
  <div id="agent-status" role="status">${agentStatus(t)}</div>
  ${conditions(t)}
@@ -1295,7 +1327,7 @@ function inbox() {
   const tabs = `<nav class="seg" aria-label="Обращения">${a("inbox", "Новые · " + pending.length, "", inboxHistory ? "" : "active")}${a("inbox/history", "Разобранные", "", inboxHistory ? "active" : "")}</nav>`;
   const t = items.find((t) => t.id === part) || items[0];
   const description = t ? (t.excerpt || t.step).trim() : "";
-  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="row wrap between padrow">${tabs}${trackerButton()}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
+  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="row wrap between padrow">${tabs}${historyButton()}${trackerButton()}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
  <section class="reader">${
    t
      ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
@@ -1396,7 +1428,7 @@ function calendar() {
     end = Math.max(19, ...spans.map((s) => Math.ceil(s.to / 60)));
   const now = stamp(Date.now());
   const pos = (m) => (m - start * 60) * 1.2;
-  const related = picked ? tasks.filter(t => t.details.meeting === picked.id) : [];
+  const {related, materials} = calendarLinks(picked, tasks, key);
   const place = spans.map((s, i) => {
     let lane = 0;
     while (spans.slice(0, i).some((x) => collision(x, s) && x.lane === lane)) lane++;
@@ -1418,7 +1450,7 @@ function calendar() {
   return `<div class="timeview"><section class="schedule"><div class="row between wrap"><div class="seg">${[day, shift(day, 1)].map((s, i) => a("calendar/" + s, i ? "Завтра" : "Сегодня", "", d === s ? "active" : "")).join("")}</div>
  <div class="row">${ib("prevday", "ChevronLeft", "Предыдущий день")}<input id="date" type="date" aria-label="Дата" value="${d}" min="1900-01-01" max="2200-12-31">${ib("nextday", "ChevronRight", "Следующий день")}</div></div>
  ${title(dateText(d, { day: "numeric", month: "long" }), cap(dateText(d, { weekday: "long" })) + " · МСК")}
- <div class="row between wrap"><div class="caption">Встречи · ${list.length}</div>${b("planmeeting", "Новая встреча", "Plus", "smallbtn")}</div>
+ <div class="row between wrap"><div class="caption">Встречи · ${list.length}</div>${b("planmeeting", "Новая встреча", "Plus", "smallbtn")}${remoteCalendar.controls()}</div>
  ${conflicts ? hint("Пересекаются встречи · " + conflicts, "ClockAlert", "warn") : ""}
  ${
    list.length
@@ -1439,6 +1471,7 @@ function calendar() {
  ${overlaps.length ? hint("В это же время " + overlaps.map((m) => a("calendar/" + d + "/" + encodeURIComponent(m.id), time(m.start) + " · " + esc(m.title), "", "link")).join(", "), "ClockAlert", "warn") : ""}
  ${sub("Связанные дела", related.length, b("attachmeeting", "Привязать дело", "Link2", "textbtn"))}${related.map(meetingTask).join("")}
  ${sub("Вопросы и материалы")}${picked.briefing ? `<p class="textblock">${esc(picked.briefing)}</p>` : ""}${related.map(meetingSources).join("") || (picked.briefing || related.length ? "" : "<small>Привяжите дело, чтобы увидеть его следующий шаг и источники.</small>")}
+ ${materials}
  ${sub("Мои заметки")}<textarea class="notepad" id="notes" data-id="${esc(picked.id)}" aria-label="Мои заметки" placeholder="Запишите решение или вопрос…">${esc(picked.notes)}</textarea>
  ${sub("Итоги встречи")}<textarea class="notepad" id="outcome" aria-label="Итоги встречи">${esc(picked.outcome)}</textarea>
  <div class="row padrow">${b("savenotes", "Сохранить", "Check", "primary")}<small>Только в журнале</small></div>`
@@ -1535,6 +1568,7 @@ function health() {
       ${workflowBar(chatSelection, {}, false, false)}
       <div class="row wrap settings-model">${pickerButton("model", "Выбрать модель", "")}${pickerButton("effort", "Уровень рассуждения", "")}</div>
       <p>Установите выбранный инструмент и выполните вход в терминале. Уже начатые поручения продолжат работу с прежними настройками.</p>
+      ${mode === "live" ? diagnosticButton() : ""}
     </section>
     ${agent ? `<section class="box background"><h2>Доступ</h2>
       <label class="row wrap between">Режим ${sel("access", [["actions","Действия"],["read","Только чтение"]], agent.settings.access, "Режим работы")}</label>
@@ -1548,17 +1582,51 @@ function health() {
       <p>Привяжите репозиторий к новому делу. При первом поручении Диспетчер создаст для него отдельную ветку и рабочую копию.</p>
       <div id="git-projects" role="status">Загружаю проекты…</div>
     </section>` : ""}
+    ${allowActions()?`<section class="box background"><h2>Подготовка решений</h2><div id="advice-prefs">Открываю настройки…</div></section>`:""}
     <section class="box background"><h2>Журнал</h2>
       <p>Дела, переписка, черновики и настройки агента хранятся в локальной базе SQLite. При запуске агент получает запрос и данные соответствующего дела.</p>
-      ${b("mode", "Сменить журнал", "BookOpen")} ${b("shortcuts", "Горячие клавиши", "Keyboard")}
+      ${historyButton()} ${allowActions()?b("templates","Шаблоны входящих","NotebookPen"):""} ${b("mode", "Сменить журнал", "BookOpen")} ${b("shortcuts", "Горячие клавиши", "Keyboard")}
     </section>`;
+}
+
+// Keep the help text in sync with the site and usable offline. Work in a
+// modal so closing help returns to the same card without unloading drafts.
+async function showManual() {
+  modal("Руководство", '<div id="offline-guide" role="status">Загружаю разделы…</div>');
+  const output = $("#offline-guide");
+  try {
+    const response = await fetch("/manual.html", {redirect:"error"});
+    if (!response.ok) throw Error();
+    const doc = new window.DOMParser().parseFromString(await response.text(), "text/html");
+    const sections = doc.querySelectorAll("#manual > section");
+    if (!sections.length) throw Error();
+    output.removeAttribute("role");
+    output.replaceChildren();
+    for (const section of sections) {
+      const block = document.createElement("details");
+      const heading = document.createElement("summary");
+      heading.textContent = section.querySelector("h2").textContent;
+      section.querySelector("h2").remove();
+      for (const link of section.querySelectorAll("a")) {
+        if (link.getAttribute("href").startsWith("https://")) {
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        } else link.replaceWith(...link.childNodes);
+      }
+      block.append(heading, ...section.childNodes);
+      output.append(block);
+    }
+  } catch {
+    output.textContent = "Не удалось открыть справку. Проверьте связь с локальным сервером и повторите.";
+  }
 }
 
 function guide() {
   return title("Как работать", "Диспетчер") +
     `<section class="box background"><h2>Начните с поручения</h2>
+      <div class="row wrap">${historyButton()} ${b("manual","Руководство без сети","BookOpen")} ${external("На сайте","https://standrei.github.io/dispatcher/guide.html")}</div>
       <p>Откройте «Поручения». В общем поле опишите задачу или продиктуйте её. Enter подберёт дело локально. При открытой карточке сообщение уходит прямо её агенту.</p>
-      <p>Фильтр «Ждут меня» собирает вопросы агента и открытые вопросы карточек. «Новые ответы» показывает результаты до просмотра в переписке.</p>
+      <p>Фильтр «Ждут меня» собирает вопросы агента и открытые вопросы карточек. «Непрочитанные» показывает результаты до просмотра в переписке.</p>
       <p>В карточке напишите уточнение и выберите «После ответа» или «По времени». Вопросы агента требуют отдельного ответа. Отложенные запуски проверяются при работающем Диспетчере. В карточке можно перенести или отменить запуск.</p>
       <p>«Подобрать локально» работает на этом компьютере. «Подобрать с ИИ» отправляет агенту текст и краткий список дел и проектов. Проверьте предложенные карточки перед запуском.</p>
       <p>Если ваш O3 · Codex работает только с правом записи в рабочую папку, используйте локальный подбор и выберите Codex или O3 · Claude для проверки. Проверяющий оценит условия и риски перед запуском, а затем сверит результат.</p>
@@ -1575,7 +1643,7 @@ function resetHub() {
   hubFilter = "open";
   interrupted = [];
   queued.clear();
-  queueVersion = team = trackerLabel = undefined;
+  queueVersion = team = trackerLabel = historyLabel = firstRun = undefined;
   checkpoints = {};
   journalEvents = [];
   previousAnswers.clear();
@@ -1623,7 +1691,7 @@ function hub() {
       ${!tasks.length ? `<div class="welcome hub-start">
         <h2>Начните с одного дела</h2>
         <p>Создайте карточку для себя или опишите поручение в общем поле. План, вопросы и результат останутся в деле.</p>
-        <div class="row wrap">${b("new", "Новое дело", "Plus")}${writing ? b("route-work", "Дать поручение", "Split") : ""}</div>
+        <div class="row wrap">${historyButton()}${b("new", "Новое дело", "Plus")}${writing ? b("route-work", "Дать поручение", "Split") : ""}</div>
         ${b("demo", "Посмотреть примеры", "BookOpen", "textbtn")}</div>` : ""}
     </section>
     ${chosen ? "" : `<div class="hub-composer">${generalComposer(chatSelection, writing ? drafts.work("route").read() || "" : "", writing)}</div>
@@ -1823,6 +1891,8 @@ function render(keep = false) {
   if (approvalInput?.isConnected) approvalInput.focus({ preventScroll: true });
   if ($(".hub-list")) $(".hub-list").scrollTop = listPosition || 0;
   if ($(".hub-log")) $(".hub-log").scrollTop = logPosition || 0;
+  remoteCalendar.mounted();
+  if (t || page==="health") void advice.refresh();
   restoreHubFocus($(".hub-shell"), hubFocus);
   if (selection && $("#" + input.id)) {
     const restored = $("#" + input.id);
@@ -1898,6 +1968,7 @@ function navigate() {
   dismiss();
   document.body.classList.remove("showmenu");
   route();
+  if (location.hash === "#import") showWelcome();
 }
 const saveBtn = (cmd, text = "Сохранить") =>
   b("dismiss", "Отмена", "", "quiet") + b(cmd, text, "", "primary");
@@ -1986,7 +2057,7 @@ function lookup(text) {
   const matches = q ? contacts.filter((p) => matchesPerson(p, q)).slice(0, 5) : [];
   const items = tasks
     .filter((t) =>
-      [key(t), t.title, t.due, t.project, t.author_display || t.author, personName(t.owner), t.step, t.excerpt, t.details.notes, t.details.status_note]
+      [key(t), t.code, t.title, t.due, t.project, t.author_display || t.author, personName(t.owner), t.step, t.excerpt, t.details.notes, t.details.status_note]
         .join(" ")
         .toLowerCase()
         .includes(q),
@@ -2413,6 +2484,28 @@ function routeWork(projects, projectVersion, kickoff) {
         uncertain = true;
         throw Error("Запуск не подтверждён. Обновите журнал и проверьте дела перед повтором.");
       } finally { busy = ""; }
+    },
+  });
+}
+
+function showWelcome() {
+  if (!allowActions() || busy) return;
+  const journal = journalKey, version = agent.settings.version;
+  welcome({modal, dismiss, toast, apiRequest, journalKey:journal, agentVersion:version, rev:data.rev,
+    label:historyLabel, trackerLabel, tracker:importTracker, settings:() => go("health"),
+    async finish(to) {
+      if (!allowActions() || journalKey !== journal) return;
+      try {
+        await apiRequest("welcome", {journal_key:journal, agent_version:version});
+        firstRun = false;
+      } catch (error) { toast(error.message); }
+      if (!to || !allowActions() || journalKey !== journal) return;
+      try {
+        const latest = await fetchJournal();
+        if (journalKey !== journal || mode !== "live") return;
+        if (latest.data.rev >= data.rev) hydrate(latest);
+        go(to);
+      } catch { toast("Обновите журнал, чтобы увидеть результат импорта."); }
     },
   });
 }
@@ -2850,6 +2943,7 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
     if (error) return {error};
   }
   const job = { action: "ask", id, text, index: t.messages.length, stage: "sending", chat_selection: selectionSnapshot(t), ...resumed };
+  const metric = !resumed && allowActions() ? measureTurn(verify ? "verify" : voice ? "voice" : text === doTask ? "preset" : "typed") : null;
   agentJobs.set(id, job);
   let follow = false, shown, approvalId, activity, workflowState;
   agentErrors.delete(id);
@@ -2865,7 +2959,8 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
   }
   try {
     if (!resumed) {
-      const accepting = fetchJournal({ action: "ask", id, text, background: true, voice, changes_version, workflow: preferencesFor(t) });
+      const recent = readOnly() ? (readReplies.get(id) || []).slice(-4).map(pair => pair.map(text => text.slice(0,8000))) : undefined;
+      const accepting = fetchJournal({ action: "ask", id, text, recent, background: true, voice, changes_version, workflow: preferencesFor(t) });
       scrollChat();
       Object.assign(job, (await accepting).job);
       accepted?.();
@@ -2892,6 +2987,7 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
       const response = await fetch(`/api/${mode}/chat/${job.run}/${job.stage}`, { headers: { "X-Dispatcher": "local" } });
       if (!response.ok) throw Error((await response.text()).slice(0, 250));
       Object.assign(job, await response.json());
+      if(job.partial || job.result) metric?.reply();
     }
     if (job.cancelled) {
       toast(key(t) + " · Ответ остановлен");
@@ -2934,6 +3030,7 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
       chatDrafts[id] = text;
       if (chosen === id && $("#msg")) $("#msg").value = text;
     }
+    metric?.finish(job.cancelled ? "cancelled" : agentErrors.has(id) ? "failed" : "success");
     finishJob(job);
     if (chosen === id) sizePrompt();
   }
@@ -2985,11 +3082,32 @@ async function ask(t, action = "ask") {
   }
 }
 let binding;
+async function confirmReply(t) {
+  if (busy || !allowActions() || !replyCandidates.has(t.id)) return;
+  const context = {id:t.id, journal_key:journalKey, mode, agent_version:agent.settings.version, rev:data.rev};
+  busy = "confirm-reply";
+  document.body.classList.add("busy");
+  toast("Сверяю ответ в исходной ветке…");
+  let result;
+  try {
+    result = await apiRequest("history/confirm-reply", context, AbortSignal.timeout(45000));
+  } catch (err) {
+    return toast(err.status ? err.message : "Обновите дело и проверьте результат сверки.");
+  } finally {
+    busy = "";
+    document.body.classList.remove("busy");
+  }
+  if (await apply()) toast(result.citation);
+  return;
+}
+
 function handle(command, button) {
   if (busy) return;
   const [op, n] = command.split(":"),
     t = cur(),
     m = task(n);
+  if (op.startsWith("advice-")) return advice.handle(op);
+  if (op.startsWith("cal-")) return remoteCalendar.handle(op);
   switch (op) {
     case "menu":
       document.body.classList.toggle("showmenu");
@@ -3018,6 +3136,19 @@ function handle(command, button) {
     case "access":
       dismiss();
       return updateAgent({access:n});
+    case "review-access": {
+      if (t?.kind !== "access" || !allowActions() || !open(t)) return;
+      if (occupied(t) || queued.has(t.id)) return toast("Сначала дождитесь завершения поручения.");
+      const journal = journalKey, revision = data.rev, version = agent.settings.version;
+      const interrupted = needsRecovery(t) || agentErrors.has(t.id);
+      return accessDialog({task:t, interrupted, modal, dismiss,
+        current:() => cur()?.id === t.id && journalKey === journal && data.rev === revision &&
+          allowActions() && agent.settings.version === version && !busy && !occupied(t) && !queued.has(t.id) &&
+          interrupted === (needsRecovery(t) || agentErrors.has(t.id)) && !!$("#msg"),
+        fill:text => fillPrompt(t,text)});
+    }
+    case "windows-update": return checkWindows({modal, apiRequest});
+    case "diagnostics": return showDiagnostics({modal, apiRequest, harness:harness(null)});
     case "save-model": {
       const model = $("#model-name").value.trim(), effort = $("#model-effort").value;
       dismiss();
@@ -3094,6 +3225,10 @@ function handle(command, button) {
         return toast("Напишите поручение или вопрос.");
       }
       return withProjects((projects, version) => routeWork(projects, version, n));
+    case "manual":
+      return showManual();
+    case "welcome":
+      return showWelcome();
     case "tracker":
       return importTracker();
     case "diff":
@@ -3160,6 +3295,10 @@ function handle(command, button) {
       );
     case "state":
       return changeStatus(t, n);
+    case "templates":
+      if (allowActions()) return templatesDialog({modal,dismiss,toast,apiRequest,journalKey,agentVersion:agent.settings.version,
+        rev:data.rev,task:n==="new" ? t : undefined,finish:()=>apply()});
+      return;
     case "more":
       return modal(
         "Действия с делом",
@@ -3168,6 +3307,7 @@ function handle(command, button) {
             ? t.kind === "work" ? planButton(t.details.fields) : b("fields", t.kind === "reply" ? "Черновик ответа" : "Детали", "NotebookPen")
             : ""}
           ${b("edit", "Изменить дело", "ListChecks")}${b("status", "Изменить статус", "Circle")}
+          ${allowActions()?b("templates:new","Сохранить шаблон","NotebookPen"):""}
           ${b("manualreview", "Сверить условия вручную", "ScanLine")}${b("linkref", "Добавить ссылку", "Link2")}
           ${b("historylog", "История решений", "Clock3")}${b("skip:" + t.id, "Не моё", "CircleMinus")}</div>`,
       );
@@ -3266,6 +3406,8 @@ function handle(command, button) {
       return planner();
     case "save-meeting":
       return saveMeeting();
+    case "confirm-reply":
+      return confirmReply(t);
     case "verify":
       return ask(t, "verify");
     case "manualreview":
@@ -3598,7 +3740,7 @@ document.addEventListener("drop", (e) => {
 });
 // AppKit asks before closing the window. Keep private text inside the page.
 window.dispatcherExitState = () => {
-  if (busy) return "busy";
+  if (busy || $("#modal[open] #welcome[data-saving]")) return "busy";
   if (drafts?.unsaved()) void drafts.flush();
   if (dirty || $("#modal[open][data-edited]") || unsavedDrafts())
     return "unsaved";
@@ -3666,6 +3808,23 @@ setInterval(() => {
 setInterval(() => refreshScheduled(true), 4000);
 window.addEventListener("hashchange", navigate);
 document.documentElement.classList.toggle("dark", readPrefs("dark", false));
-request()
-  .then(() => route())
+const advice = createAdvice({get:()=>({enabled:allowActions(),journal:journalKey,rev:data?.rev,
+  agent:agent?.settings.version,selection:chatSelection.version,t:cur()}),apiRequest,toast,modal,key,fillPrompt,update});
+setInterval(()=>{ if(data && !document.hidden && (cur() || page==="health") && !busy) void advice.refresh(); },45000);
+const remoteCalendar = createCalendar({apiRequest, modal, dismiss, toast,
+  get:()=>({mode, enabled:allowActions(), journalKey, version:agent?.settings.version, rev:data?.rev,
+    page, day:calendarDay, dirty:dirty||!!busy, task:cur()}), changed:()=>apply(), go});
+async function startJournal() {
+  // The browser can remember the sample journal from a different installation.
+  if (mode === "demo" && (location.hash === "#import" || (await apiRequest("live")).needs_welcome)) {
+    mode = "live";
+    pref("journal", mode);
+  }
+  await request();
+}
+startJournal()
+  .then(() => {
+    route();
+    if ((firstRun || location.hash === "#import") && !$("#modal").open) showWelcome();
+  })
   .catch((err) => ($("#root").textContent = "Ошибка загрузки. " + err.message));

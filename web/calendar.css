@@ -1,0 +1,52 @@
+.cal-tools {
+  flex-basis: 100%;
+  min-width: 0;
+  margin-block: 4px;
+}
+.cal-tools:empty, #cal-status:empty, #cal-result:empty, #cal-feedback:empty { display: none }
+#cal-status { margin-top: 6px }
+#cal-editor, #cal-preview, #cal-result {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#cal-editor label:not(.cal-close) {
+  display: grid;
+  gap: 5px;
+  font-size: .92rem;
+  min-width: 0;
+}
+#cal-editor input:not([type="checkbox"]), #cal-editor textarea {
+  width: 100%;
+  min-width: 0;
+  font-size: 1rem;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+}
+#cal-editor .cal-close, .cal-material {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cal-material {
+  margin-block: 12px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.cal-material .link {
+  min-width: 0;
+  white-space: normal;
+  gap: 4px;
+}
+.cal-material .ic { width: 15px; flex: none }
+.cal-tools button:disabled, #cal-result button:disabled, #cal-send:disabled, #cal-revise:disabled, #cal-find:disabled {
+  opacity: .55;
+  cursor: default;
+}
+#cal-feedback, #cal-result { color: var(--soft) }
+@media (max-width: 520px) {
+  #cal-result .btn, #cal-send, #cal-revise { min-height: 44px; flex: 1 1 auto }
+}

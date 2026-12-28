@@ -1,3 +1,22 @@
+// Local counters contain no message text or identifiers. Failed measurements
+// never prevent a turn, and resumed jobs must not count as another request.
+export function measureTurn(input) {
+  const started = performance.now();
+  const elapsed = () => Math.min(3600000, Math.round(performance.now() - started));
+  let shown = null, answer = null;
+  if (!document.hidden) requestAnimationFrame(() => { if (!document.hidden) shown = elapsed(); });
+  return {
+    reply() { answer ??= elapsed(); },
+    finish(outcome) {
+      void fetch("/api/retro", {
+        method: "POST", keepalive: true,
+        headers: { "X-Dispatcher": "local", "Content-Type": "application/json" },
+        body: JSON.stringify({ input, shown, answer, outcome }),
+      }).catch(() => {});
+    },
+  };
+}
+
 // Each input has a separate row. Serialize writes to one row, including a
 // delete after sending. Other windows can edit unrelated cases independently.
 export async function draftsFor({ journal, mode, owner, permanent, tasks, request, warn }) {
@@ -99,6 +118,8 @@ export async function draftsFor({ journal, mode, owner, permanent, tasks, reques
   for (const task of tasks) {
     const id = chatKey(task.id);
     migrate(id, "dispatcher-local-draft-v1:" + key(scope, task.id));
+    // Old installations used an owner-specific prefix and no journal path.
+    if(mode==="live" && owner && owner!=="local") migrate(id,"dispatcher-draft-v1:" + key("live:"+owner,task.id));
     if (values.has(id)) chat[task.id] = values.get(id);
   }
   return {
@@ -129,4 +150,24 @@ export async function draftsFor({ journal, mode, owner, permanent, tasks, reques
     unsaved: () => permanent ? active.size > 0 : values.size > 0,
     flush: () => Promise.all(Array.from(active, ([id, entry]) => flushOne(id, entry))),
   };
+}
+
+// Only copy presentation preferences from this same browser origin. A stale
+// demo flag, imported-journal marker or chat permission must never migrate.
+export function restoreLayout() {
+  const bool = v => typeof v === "boolean";
+  const columns = v => Array.isArray(v) && v.every(k => ["owner","due","progress","agent"].includes(k));
+  const valid = {
+    dark:bool, suggestions:bool, singleKeys:bool, columns,
+    paneWidths:v => v && typeof v === "object" && !Array.isArray(v) &&
+      Object.entries(v).every(([name, width]) => /^[a-z]+$/i.test(name) && Number.isFinite(width) && width > 0),
+  };
+  for (const [name, accepts] of Object.entries(valid)) {
+    try {
+      const key = "dispatcher-local-" + name;
+      if (localStorage.getItem(key) !== null) continue;
+      const raw = localStorage.getItem("dispatcher-" + name);
+      if (raw !== null && accepts(JSON.parse(raw))) localStorage.setItem(key, raw);
+    } catch { /* Invalid or unavailable storage must not block first launch. */ }
+  }
 }

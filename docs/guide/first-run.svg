@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="740" height="664" viewBox="0 0 740 664" lang="ru" role="img" aria-labelledby="title desc" font-family="Arial, sans-serif">
+  <title id="title">Загрузка истории из предыдущей версии Диспетчера</title>
+  <desc id="desc">Выбран источник «Из файла». После выбора live.json доступна кнопка «Предпросмотр». Внизу слева можно пропустить загрузку.</desc>
+  <rect x="0" y="0" width="740" height="664" rx="20" fill="#e2ece7"/>
+  <rect x="26" y="30" width="688" height="612" rx="21" fill="#1926230a"/>
+  <rect x="27" y="31" width="686" height="610" rx="20" fill="#1926230a"/>
+  <rect x="28" y="32" width="684" height="608" rx="19" fill="#1926230a"/>
+  <rect x="29" y="33" width="682" height="606" rx="18" fill="#1926230a"/>
+  <rect x="30" y="30" width="680" height="604" rx="17" fill="#fff" stroke="#dce4df" stroke-width="1"/>
+  <text x="59" y="76" font-size="23" fill="#192623" font-weight="bold">Загрузка истории</text>
+  <g transform="translate(657 57) scale(1)" stroke="#53625e" color="#53625e" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></g>
+  <path d="M31 99h678" stroke="#dce4df"/>
+  <rect x="58" y="124" width="28" height="28" rx="14" fill="#20332e"/>
+  <text x="72" y="143" font-size="15" fill="#fff" font-weight="bold" text-anchor="middle">1</text>
+  <text x="95" y="143" font-size="16" fill="#14614e" font-weight="bold">Источник</text>
+  <rect x="290" y="124" width="28" height="28" rx="14" fill="#f6f8f7" stroke="#dce4df" stroke-width="1"/>
+  <text x="304" y="143" font-size="15" fill="#53625e" font-weight="bold" text-anchor="middle">2</text>
+  <text x="327" y="143" font-size="16" fill="#53625e">Проверка</text>
+  <rect x="520" y="124" width="28" height="28" rx="14" fill="#f6f8f7" stroke="#dce4df" stroke-width="1"/>
+  <text x="534" y="143" font-size="15" fill="#53625e" font-weight="bold" text-anchor="middle">3</text>
+  <text x="557" y="143" font-size="16" fill="#53625e">Начало работы</text>
+  <path d="M190 138h84" stroke="#dce4df"/>
+  <path d="M421 138h83" stroke="#dce4df"/>
+  <text x="58" y="203" font-size="28" fill="#192623" font-weight="bold">С чего начнём?</text>
+  <text x="58" y="236" font-size="18" fill="#53625e">Соберите дела в одном журнале. Если у вас есть прежний журнал,</text>
+  <text x="58" y="262" font-size="18" fill="#53625e">начните с файла. Сначала вы увидите, что можно добавить.</text>
+  <text x="58" y="288" font-size="18" fill="#53625e">Агенты не запустятся.</text>
+  <g transform="translate(0 26)">
+  <rect x="58" y="287" width="200" height="52" rx="11" fill="#fff" stroke="#dce4df" stroke-width="1"/>
+  <g transform="translate(79 302) scale(0.9167)" stroke="#192623" color="#192623" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /> <path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1" /></g>
+  <text x="110" y="319" font-size="17" fill="#192623">Из переписки</text>
+  <rect x="270" y="287" width="200" height="52" rx="11" fill="#e8f4ee" stroke="#14614e" stroke-width="1.5"/>
+  <g transform="translate(311 302) scale(0.9167)" stroke="#14614e" color="#14614e" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /> <path d="M14 2v5a1 1 0 0 0 1 1h5" /> <path d="M10 9H8" /> <path d="M16 13H8" /> <path d="M16 17H8" /></g>
+  <text x="341" y="319" font-size="17" fill="#14614e" font-weight="bold">Из файла</text>
+  <rect x="482" y="287" width="200" height="52" rx="11" fill="#fff" stroke="#dce4df" stroke-width="1"/>
+  <g transform="translate(503 302) scale(0.9167)" stroke="#192623" color="#192623" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" /> <path d="M13 5v2" /> <path d="M13 17v2" /> <path d="M13 11v2" /></g>
+  <text x="534" y="319" font-size="17" fill="#192623">Из трекера</text>
+  <g transform="translate(646 304) scale(0.75)" stroke="#53625e" color="#53625e" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="m9 18 6-6-6-6" /></g>
+  <rect x="58" y="356" width="624" height="143" rx="12" fill="#f6f8f7"/>
+  <text x="78" y="388" font-size="18" fill="#192623" font-weight="bold">Журнал предыдущей версии</text>
+  <text x="78" y="416" font-size="16" fill="#53625e">Выберите файл live.json с делами, встречами и перепиской.</text>
+  <text x="78" y="438" font-size="16" fill="#53625e">До 32 МиБ. Исходный файл сохранится.</text>
+  <rect x="78" y="449" width="175" height="38" rx="8" fill="#fff" stroke="#dce4df" stroke-width="1"/>
+  <g transform="translate(89 459) scale(0.75)" stroke="#192623" color="#192623" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M20 5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h2.5a1.5 1.5 0 0 1 1.2.6l.6.8a1.5 1.5 0 0 0 1.2.6z" /> <path d="M3 8.268a2 2 0 0 0-1 1.738V19a2 2 0 0 0 2 2h11a2 2 0 0 0 1.732-1" /></g>
+  <text x="175.5" y="473.78" font-size="17" fill="#192623" text-anchor="middle">Выбрать файл</text>
+  <text x="268" y="474" font-size="16" fill="#53625e">live.json</text>
+  <text x="59" y="531" font-size="16" fill="#53625e">К этому шагу можно вернуться через «Настройки → Загрузить историю».</text>
+  <path d="M31 550h678" stroke="#dce4df"/>
+  <text x="72" y="587" font-size="17" fill="#192623">Пропустить</text>
+  <rect x="492" y="559" width="190" height="40" rx="9" fill="#20332e"/>
+  <g transform="translate(503 570) scale(0.75)" stroke="#fff" color="#fff" fill="none" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M2 12s3.5-7.5 10-7.5S22 12 22 12s-3.5 7.5-10 7.5S2 12 2 12Z"/> <circle cx="12" cy="12" r="3"/></g>
+  <text x="597" y="584.78" font-size="17" fill="#fff" text-anchor="middle">Предпросмотр</text>
+  </g>
+</svg>

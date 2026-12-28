@@ -35,6 +35,8 @@ app="$stage/Dispatcher.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Frameworks,Resources}
 cp "target/$host/release/dispatcher" "$contents/MacOS/dispatcher"
+swift -module-cache-path "$PWD/target/swift-cache" macos/Icon.swift "$stage/Dispatcher.iconset"
+iconutil -c icns "$stage/Dispatcher.iconset" -o "$contents/Resources/Dispatcher.icns"
 cp "$stage/LICENSE" "$contents/Resources/Sparkle-LICENSE.txt"
 swiftc -swift-version 6 -O -target "$(uname -m)-apple-macosx$minimum" \
     -module-cache-path "$PWD/target/swift-cache" -file-prefix-map "$PWD=/source" \
@@ -47,9 +49,11 @@ plutil -create xml1 "$plist"
 set_key() { plutil -insert "$1" "-$2" "$3" "$plist"; }
 set_key CFBundlePackageType string APPL
 set_key CFBundleIdentifier string io.github.standrei.dispatcher
+plutil -insert CFBundleURLTypes -json '[{"CFBundleTypeRole":"Viewer","CFBundleURLName":"io.github.standrei.dispatcher.calendar","CFBundleURLSchemes":["standrei-dispatcher"]}]' "$plist"
 set_key CFBundleExecutable string DispatcherDesktop
 set_key CFBundleName string Dispatcher
 set_key CFBundleDisplayName string Dispatcher
+set_key CFBundleIconFile string Dispatcher.icns
 set_key CFBundleDevelopmentRegion string ru
 set_key CFBundleShortVersionString string "$version"
 set_key CFBundleVersion string "$version"
@@ -60,6 +64,7 @@ set_key NSAppTransportSecurity json '{"NSAllowsLocalNetworking":true}'
 set_key SUFeedURL string https://standrei.github.io/dispatcher/appcast.xml
 set_key SUPublicEDKey string "$public"
 set_key SURequireSignedFeed bool YES
+set_key SUVerifyUpdateBeforeExtraction bool YES
 set_key SURequireFeedBundleIdentifier bool YES
 set_key SUAllowsPackageUpdates bool NO
 set_key SUEnableAutomaticChecks bool YES
@@ -82,6 +87,11 @@ done
 "${sign[@]}" "$contents/MacOS/dispatcher"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
+# A correct EdDSA signature alone does not prove the updater can start.
+swiftc -parse-as-library -swift-version 6 -module-cache-path "$PWD/target/swift-cache" \
+    -F "$contents/Frameworks" -framework Sparkle -Xlinker -rpath -Xlinker "$contents/Frameworks" \
+    macos/CheckUpdater.swift -o "$stage/check-updater"
+"$stage/check-updater" "$app" >&2
 if [[ -d "$output/Dispatcher.app" ]]; then mv "$output/Dispatcher.app" "$stage/previous.app"; fi
 mv "$app" "$output/Dispatcher.app"
 if [[ -d "$output/bin" ]]; then mv "$output/bin" "$stage/previous-bin"; fi

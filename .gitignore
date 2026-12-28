@@ -11,6 +11,8 @@ data/
 private/
 settings/
 tracker.json
+history.json
+live.json
 logs/
 *.log
 *.jsonl

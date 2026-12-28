@@ -84,6 +84,10 @@ fn windows_tool(name: &str, script: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn o3() -> tokio::process::Command {
+    #[cfg(windows)]
+    if let Some(distro) = selected_wsl() {
+        return wsl::launch(distro, "o3", None);
+    }
     let name = if cfg!(windows) { "o3.exe" } else { "o3" };
     let path = env::split_paths(&command_path())
         .filter(|dir| dir.is_absolute())
@@ -95,6 +99,12 @@ pub(crate) fn o3() -> tokio::process::Command {
 }
 
 pub(crate) fn o3_agent(agent: &'static str, cwd: Option<&Path>) -> tokio::process::Command {
+    #[cfg(windows)]
+    if let Some(distro) = selected_wsl() {
+        let mut cmd = wsl::launch(distro, "o3", cwd);
+        cmd.args(["agent", agent]);
+        return cmd;
+    }
     let mut cmd = o3();
     cmd.args(["agent", agent])
         .env("O3_NONINTERACTIVE", "true")
@@ -107,6 +117,10 @@ pub(crate) fn o3_agent(agent: &'static str, cwd: Option<&Path>) -> tokio::proces
 }
 
 pub(crate) fn codex() -> tokio::process::Command {
+    #[cfg(windows)]
+    if let Some(distro) = selected_wsl() {
+        return wsl::launch(distro, "codex", None);
+    }
     let path = env::var_os("DISPATCHER_CODEX").map(PathBuf::from);
     #[cfg(windows)]
     let path = path.or_else(|| windows_tool("codex", "@openai/codex/bin/codex.js"));
@@ -133,4 +147,49 @@ pub(crate) fn command(path: &Path) -> tokio::process::Command {
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.env("PATH", command_path());
     cmd
+}
+
+#[cfg(any(windows, test))]
+#[path = "../windows/wsl.rs"]
+mod wsl;
+
+#[cfg(windows)]
+static WSL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) async fn initialize() {
+    WSL.get_or_init(|| {
+        env::var_os("DISPATCHER_WSL_DISTRO")
+            .map(|v| v.to_string_lossy().trim().to_owned())
+            .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("windows"))
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn selected_wsl() -> Option<&'static str> {
+    WSL.get()?.as_deref()
+}
+
+#[cfg(windows)]
+pub(crate) async fn distributions() -> Vec<String> {
+    let mut cmd = wsl::program();
+    cmd.args(["--list", "--quiet"]);
+    crate::diagnostics::capture(cmd)
+        .await
+        .map(|output| wsl::names(&output))
+        .unwrap_or_default()
+}
+
+pub(crate) fn workspace_arg(cwd: Option<&Path>) -> Result<Option<PathBuf>, &'static str> {
+    #[cfg(windows)]
+    if selected_wsl().is_some() {
+        return cwd
+            .map(|p| {
+                p.to_str().and_then(wsl::mounted).map(PathBuf::from).ok_or(
+                    "Для WSL выберите проект на локальном диске со стандартным подключением.",
+                )
+            })
+            .transpose();
+    }
+    Ok(cwd.map(Path::to_path_buf))
 }

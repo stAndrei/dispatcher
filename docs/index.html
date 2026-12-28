@@ -12,7 +12,7 @@
   <header>
     <strong class="brand"><span aria-hidden="true">↳</span> Dispatcher</strong>
     <nav aria-label="Ссылки проекта">
-      <a href="#start">Установка</a>
+      <a href="guide.html">Руководство</a>
       <a href="https://github.com/stAndrei/dispatcher">GitHub ↗</a>
     </nav>
   </header>
@@ -23,10 +23,12 @@
         <h1>Вся работа<br>в одной<br>карточке<span>.</span></h1>
         <p class="lead">Поручите работу Codex или o3 agent. Сразу видно, кому нужен ваш ответ, что запланировано и чем закончилась проверка.</p>
         <div class="links">
-          <a class="primary" href="https://github.com/stAndrei/dispatcher/releases/latest">Скачать для Mac ↓</a>
-          <a href="#start">Из исходников</a>
+          <a class="primary" href="https://github.com/stAndrei/dispatcher/releases/download/v0.4.1/Dispatcher-0.4.1.zip">Скачать для Mac ↓</a>
+          <a href="https://github.com/stAndrei/dispatcher/releases/download/v0.4.1/Dispatcher-0.4.1-windows-x64-Setup.exe">Windows x64 ↓</a>
         </div>
-        <p class="small">Версия 0.4.0 · Apple Silicon · macOS 13+<br>Без нотариального заверения Apple. <a href="#notice">Подробнее</a></p>
+        <p class="small">Версия 0.4.1 · Mac с Apple Silicon, macOS 13+ · Windows 10/11 x64<br>
+        <a href="https://github.com/stAndrei/dispatcher/releases/download/v0.4.1/Dispatcher-0.4.1-windows-x64.zip">Windows ZIP</a> · <a href="https://github.com/stAndrei/dispatcher/releases/tag/v0.4.1">Проверить SHA-256</a> · <a href="#start">Из исходников</a><br>
+        Сборки без подтверждения издателя. <a href="#notice">Подробнее</a></p>
       </div>
       <div class="preview">
         <div class="sheet">
@@ -44,7 +46,7 @@
       </div>
     </section>
     <section class="features" aria-label="Работа с поручениями">
-      <article><span>01</span><h2>Найдите дело</h2><p>Напишите или продиктуйте поручение. Подключите трекер через MCP и выберите задачи для импорта. Они появятся во входящих без автоматического запуска агентов.</p></article>
+      <article><span>01</span><h2>Соберите дела</h2><p>В мастере <a href="guide.html#history">загрузите историю</a> из файла или переписки. Напишите или продиктуйте поручение. Подключите трекер через MCP и выберите задачи для импорта. Они появятся во входящих без автоматического запуска агентов.</p></article>
       <article><span>02</span><h2>Свяжите дела</h2><p>Разрешите двум делам одного проекта обмениваться записками. Если им нужен один стенд, задайте общий ресурс. Второе поручение дождётся своей очереди.</p></article>
       <article><span>03</span><h2>Проверьте итог</h2><p>Второй агент проверит результат. Откройте изменения Git в карточке и добавьте замечания к строкам. Перед отправкой Диспетчер проверит, актуальна ли версия кода.</p></article>
     </section>
@@ -60,8 +62,10 @@ cargo run --locked</code></pre>
       </div>
       <div>
         <h3 id="notice">Приложение для macOS</h3>
-        <p>Для сборки на своём Mac запустите <code>macos/bundle.sh</code>. Скачанная сборка 0.4.0 имеет локальную подпись без Developer ID. Gatekeeper может заблокировать её запуск.</p>
-        <p>Перед обновлением закройте приложение и сделайте копию журнала. Версия 0.4.0 обновит структуру SQLite. Обновления через Sparkle используют подписанную <a href="appcast.xml">ленту</a> и подписанные архивы.</p>
+        <p>Для сборки на своём Mac запустите <code>macos/bundle.sh</code>. Скачанная сборка 0.4.1 имеет локальную подпись без Developer ID. Gatekeeper может заблокировать её запуск.</p>
+        <p>Перед обновлением закройте приложение и сделайте копию журнала. Если Sparkle не запускался, один раз замените приложение вручную. Обновления через Sparkle используют подписанную <a href="appcast.xml">ленту</a> и подписанные архивы.</p>
+        <h3>Windows x64</h3>
+        <p>Запустите установщик или распакуйте ZIP и откройте <code>Dispatcher.exe</code>. Оставьте консоль открытой. Подробнее в <a href="guide.html#install">инструкции по запуску</a>.</p>
         <h3>Где хранятся данные</h3>
         <p>Дела, переписка и черновики хранятся в локальной базе SQLite. Для каждого дела с проектом Git создаётся отдельная рабочая копия. Когда вы даёте поручение, выбранный CLI получает запрос и контекст карточки. Условия обработки зависят от вашего провайдера.</p>
       </div>

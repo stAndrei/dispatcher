@@ -12,7 +12,7 @@ const stop = new Set(words(`как какие какая какой какому
   прошлый прошлое похожее напомни тогда там этому этом том из по до за от на их об во со этот сделать`).map(stem));
 const terms = value => new Set(words(value).map(stem).filter(w => w.length > 1 && !stop.has(w)).slice(0, 64));
 const idsIn = text => new Set(Array.from(text.matchAll(/(?:^|\s)[№#]\s*(\d+)/g), m => +m[1]));
-const labels = t => [t.title, t.project_id, t.project, t.tag].filter(Boolean).join(" ");
+const labels = t => [t.code, t.title, t.project_id, t.project, t.tag].filter(Boolean).join(" ");
 const statuses = { working: "В работе", mine: "Мой ход", waiting: "Жду других", done: "Готово",
   check: "Проверить", skip: "Не моё", promised: "Обещал", inbox: "Входящие" };
 

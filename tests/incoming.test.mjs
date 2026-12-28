@@ -1,0 +1,369 @@
+import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { journal } from "./request-fixture.mjs";
+
+const profile = {label:"Чат", command:resolve("tests/incoming-fixture.mjs"),
+  args:["serve","messages"], links:"https://localhost/pl/"};
+
+async function setup(t, scenario="") {
+  const ctx=await journal(t);
+  const root=join(ctx.dir,".config","dispatcher");
+  await mkdir(root,{recursive:true});
+  const configure = data => writeFile(join(root,"history.json"),JSON.stringify(data),{mode:0o600});
+  await configure(profile);
+  if (scenario) await ctx.save("scenario",scenario);
+  const {journal_key, agent, data}=await ctx.api();
+  const envelope={journal_key,agent_version:agent.settings.version,mode:"live",rev:data.rev};
+  const preview=(days,extra={},status=200)=>ctx.api("history/preview",{...envelope,days,...extra},status);
+  const confirm=({token,rev})=>ctx.api("history/import",{...envelope,token,rev});
+  return {...ctx,configure,preview,confirm,envelope};
+}
+
+test("Импорт сообщений начинается только при предпросмотре. Выбранный срок ограничивает историю",async t=>{
+  const {api,read,preview,confirm,stop,start}=await setup(t);
+  const before=await api();
+  assert.equal(before.history_label,profile.label);
+  assert.equal((await api("demo")).history_label,undefined);
+  await assert.rejects(read("requests"),{code:"ENOENT"});
+  for (const [days,n] of [[7,2],[14,3],[30,4]]) {
+    const result=await preview(days);
+    assert.equal(result.account,"reader");
+    assert.equal(result.added,n);
+    assert.equal(result.partial,false);
+    assert.deepEqual((await api()).data,before.data);
+    if (days!==30) continue;
+    const calls=await read("requests");
+    await confirm(result);
+    assert.equal(await read("requests"),calls);
+  }
+  await stop();await start();
+  const state=await api();
+  const cards=state.data.tasks.slice(0,-1);
+  assert.deepEqual(cards.map(c=>c.id),["post-latest","post-both","post-week","post-month"]);
+  assert.equal(cards[1].title,"проверь ответ");
+  assert.equal(cards[1].author,"sender");
+  assert.ok(cards.every(c=>c.source===profile.links+c.id.slice(5) && c.status===7 && c.thread==="" && c.messages.length===0));
+  assert.deepEqual(state.jobs,[]);
+  assert.deepEqual(state.queue,[]);
+  const again=await preview(30,{rev:state.data.rev});
+  assert.equal(again.added,0);
+  assert.equal(again.existing,4);
+  await assert.rejects(read("trace"),{code:"ENOENT"});
+});
+
+test("Страницы упоминаний, диалогов и сообщений объединяются, ссылки и параметры доступа скрыты",async t=>{
+  const {api,read,preview,confirm}=await setup(t,"pages");
+  const p=await preview(7);
+  assert.equal(p.partial,false);
+  assert.equal(p.added,4);
+  await confirm(p);
+  const state=await api();
+  const calls=(await read("requests")).trim().split("\n");
+  assert.equal(calls.filter(s=>s==="search_posts").length,2);
+  assert.equal(calls.filter(s=>s==="find_channels").length,2);
+  assert.equal(calls.filter(s=>s==="get_channel_posts").length,3);
+  assert.doesNotMatch(JSON.stringify([p,state]),/discarded|localhost\/private/);
+  assert.ok(state.data.tasks.some(card=>card.id==="post-link" && card.excerpt==="Смотри [ссылка]"));
+});
+
+test("Пропуск некорректной ссылки отмечает предпросмотр неполным",async t=>{
+  const {preview}=await setup(t,"partial");
+  const p=await preview(7);
+  assert.equal(p.partial,true);
+  assert.equal(p.added,2);
+  assert.doesNotMatch(JSON.stringify(p),/invalid|bad/);
+});
+
+test("Устаревшая сессия и отказ источника останавливают чтение без повтора или сохранения",async t=>{
+  const {read,save,api,envelope,port}=await setup(t);
+  for (const [scenario,calls] of [["denied",3],["broken",1],["bad-account",1]]) {
+    await save("scenario",scenario);
+    await save("requests","");
+    const response=await fetch("http://127.0.0.1:"+port+"/api/history/preview",{
+      method:"POST",headers:{"X-Dispatcher":"local","Content-Type":"application/json"},
+      body:JSON.stringify({...envelope,days:7}),
+    });
+    assert.equal(response.status,502);
+    assert.doesNotMatch(await response.text(),/private denial/);
+    assert.equal((await read("requests")).trim().split("\n").length,calls);
+  }
+  assert.equal((await api()).data.rev,0);
+});
+
+test("Профиль нельзя задать из интерфейса. Запрещённые параметры не запускают MCP",async t=>{
+  const {api,read,preview,configure}=await setup(t);
+  await preview(5,{},400);
+  await preview(7,{command:profile.command},400);
+  await preview(7,{mode:"demo"},403);
+  for (const patch of [{command:"relative"},{links:"https://localhost/pl/../"},
+    {links:"https://localhost/pl/?x/"},{tool:"write"}]) {
+    await configure({...profile,...patch});
+    await preview(7,{},502);
+  }
+  await configure(profile);
+  await api("agent",{access:"read"});
+  await preview(7,{},403);
+  await assert.rejects(read("requests"),{code:"ENOENT"});
+});
+
+test("Сообщение, ранее перенесённое из файла, не дублируется даже при смене ID",async t=>{
+  const {api,preview,confirm,envelope}=await setup(t);
+  const card={id:"legacy-name",source:profile.links+"both",title:"Решено ранее",status:3};
+  const archive=await api("history/preview",{...envelope,journal:JSON.stringify({tasks:[card]})});
+  await confirm(archive);
+  const result=await preview(7,{rev:(await api()).data.rev});
+  assert.equal(result.added,1);
+  assert.equal(result.existing,1);
+  await confirm(result);
+  const corresponding=(await api()).data.tasks.filter(t=>t.source===card.source);
+  assert.equal(corresponding.length,1);
+  assert.equal(corresponding[0].title,card.title);
+  assert.equal(corresponding[0].status,3);
+});
+
+test("Учётная запись привязывается атомарно при подтверждении. После смены UID читает только whoami",async t=>{
+  const {api,sqlite,read,save,preview,confirm,envelope,start,stop}=await setup(t);
+  const binding=()=>sqlite("SELECT body FROM preferences WHERE name='incoming-uid'").map(row=>JSON.parse(row.body));
+  const original=(await api()).data;
+  const first=await preview(7);
+  assert.deepEqual(binding(),[]);
+  sqlite("CREATE TRIGGER fail_insert BEFORE INSERT ON tasks BEGIN SELECT raise(ABORT,'stop'); END");
+  await api("history/import",{...envelope,token:first.token},500);
+  assert.deepEqual(binding(),[]);
+  assert.deepEqual((await api()).data,original);
+  sqlite("DROP TRIGGER fail_insert");
+  await confirm(await preview(7));
+  assert.deepEqual(binding(),["reader"]);
+  const previous=(await api()).data;
+  assert.equal(previous.owner,original.owner);
+  await stop();await start();
+  await save("scenario","switched");
+  await save("requests","");
+  await preview(7,{rev:previous.rev},409);
+  assert.equal(await read("requests"),"whoami\n");
+  assert.deepEqual((await api()).data,previous);
+  assert.deepEqual(binding(),["reader"]);
+  await save("scenario","");
+  await confirm(await preview(14,{rev:previous.rev}));
+  assert.equal((await api()).data.tasks.length,previous.tasks.length+1);
+});
+
+const watchOpts=(context,overrides={})=>({
+  context,version:0,enabled:true,confirmed:true,close_replies:false,close_withdrawn:false,...overrides,
+});
+const post=(id,message,ago=0,author_id="sender")=>({
+  id,message,author_id,create_at:new Date(Date.now()-ago).toISOString(),
+});
+test("Сегодня, приоритет, срок и типы определяются из обращения без принятия в работу",async t=>{
+  const {api,save,preview,confirm}=await setup(t,"watch");
+  const posts=[
+    post("urgent","@reader Срочно! Прошу проверить сегодня до 17:00"),
+    post("file","@reader пришли ссылку на протокол"),
+    post("decision","@reader согласуй поставку"),
+    post("access","@reader дай доступ к сайту"),
+    post("meeting","@reader собери встречу завтра"),
+    post("assign","@reader поручи это коллеге"),
+    post("old","@reader за вчера",86400000),
+    {...post("deleted","@reader удалено"),delete_at:new Date().toISOString()},
+  ];
+  await save("feed",JSON.stringify({posts}));
+  const before=await preview(0);
+  assert.equal(before.added,6);
+  const imported=await confirm(before);
+  const {today,data}=await api();
+  assert.deepEqual(imported.planned,[{id:"post-urgent",title:"Срочно! Прошу проверить сегодня до 17:00",due:today,clock:"17:00",star:true}]);
+  const cards=Object.fromEntries(data.tasks.map(card=>[card.id.slice(5),card]));
+  assert.equal(cards.urgent.due,today);
+  assert.equal(cards.urgent.details.clock,"17:00");
+  assert.equal(cards.urgent.details.star,true);
+  assert.equal(cards.file.details.kind,"reply");
+  for (const id of ["decision","access","meeting","assign"]) {
+    assert.equal(cards[id].details.kind,id);
+    assert.equal(cards[id].status,7);
+    assert.equal(cards[id].details.owner,"");
+  }
+});
+
+test("Фон требует проверки и явного согласия. Смена UID приостанавливает сбор до повторной настройки",async t=>{
+  const {api,read,save,envelope,start,stop}=await setup(t);
+  const status=()=>api("history/status",envelope);
+  assert.equal((await status()).enabled,false);
+  await api("history/watch",watchOpts(envelope),400);
+  await api("history/poll",envelope,400);
+  await assert.rejects(read("requests"),{code:"ENOENT"});
+  const checked=await api("history/check",envelope);
+  const {verification}=checked;
+  assert.equal(checked.account,"reader");
+  assert.equal(await read("requests"),"whoami\n");
+  await api("history/watch",watchOpts(envelope,{verification,confirmed:false}),400);
+  await api("history/watch",watchOpts(envelope,{verification:"other"}),409);
+  const active=await api("history/watch",watchOpts(envelope,{verification}));
+  assert.equal(active.enabled,true);
+  assert.equal(active.bound,true);
+  assert.equal(active.close_withdrawn,false);
+  await api("history/watch",watchOpts(envelope,{verification}),409);
+  await stop();await start();
+  assert.equal((await status()).enabled,true);
+  await save("scenario","switched");
+  await save("requests","");
+  await api("history/poll",envelope,409);
+  assert.equal((await status()).paused,true);
+  await api("history/poll",envelope,400);
+  assert.equal(await read("requests"),"whoami\n");
+  const disabled=await api("history/watch",watchOpts(envelope,{enabled:false,version:2,confirmed:false}));
+  assert.equal(disabled.enabled,false);
+  assert.equal(disabled.paused,false);
+});
+
+test("Фоновый сбор отсеивает приветствия. Не закрывает при неполной ветке и ждёт повторной сверки отзыва",async t=>{
+  const {api,save,envelope,read}=await setup(t,"watch");
+  const original=post("request","@reader пришли ссылку на протокол",20000);
+  const messages=[original,post("noise","@reader спасибо!"),post("withdrawal","@reader отбой")];
+  const reply={...post("answer","@reader, вопрос снят",10000),root_id:"request"};
+  const request={root_post:{...original,reply_count:1},posts:[reply]};
+  const feed=extra=>save("feed",JSON.stringify({posts:messages,threads:{request:{...request,...extra}}}));
+  await feed({});
+  const {verification}=await api("history/check",envelope);
+  await api("history/watch",watchOpts(envelope,{verification,close_withdrawn:true}));
+  const poll=async()=>api("history/poll",{...envelope,rev:(await api()).data.rev});
+  assert.equal((await poll()).last.added,1);
+  const card=async()=>(await api()).data.tasks[0];
+  assert.equal((await card()).id,"post-request");
+  assert.equal((await poll()).pending,1);
+  assert.equal((await card()).status,7);
+  await feed({partial:true});
+  assert.equal((await poll()).pending,0);
+  await feed({});
+  assert.equal((await poll()).pending,1);
+  assert.equal((await card()).status,7);
+  const final=await poll();
+  assert.equal(final.last.added,0);
+  assert.equal(final.last.closed,1);
+  assert.equal((await card()).status,3);
+  assert.match((await card()).events.at(-1),/Автор отозвал.*localhost\/pl\/answer/);
+  assert.deepEqual((await api()).jobs,[]);
+  await assert.rejects(read("trace"),{code:"ENOENT"});
+});
+
+test("Сохранённый ответ должен совпасть с фактически отправленной ссылкой в исходной ветке",async t=>{
+  const {api,save,envelope,confirm}=await setup(t,"watch");
+  const original=post("question","@reader пришли ссылку на инструкцию",20000);
+  const target="https://localhost/guide";
+  const task={id:"transferred",source:profile.links+"question",author:"sender",
+    title:"Ответить",step:"Ответить в ветке",excerpt:original.message,status:0,
+    details:{kind:"reply",links:[["Руководство",target]]}};
+  await confirm(await api("history/preview",{...envelope,journal:JSON.stringify({tasks:[task]})}));
+  const context={...envelope,rev:(await api()).data.rev};
+  const {verification}=await api("history/check",context);
+  await api("history/watch",watchOpts(context,{verification,close_replies:true}));
+  const answer={...post("sent","Инструкция "+target,10000,"reader"),root_id:original.id};
+  const feed=async extra=>{
+    const question={root_post:{...original,reply_count:1},posts:[{...answer,...extra}]};
+    await save("feed",JSON.stringify({posts:[original],threads:{question}}));
+    return api("history/poll",context);
+  };
+  assert.equal((await feed({message:"Инструкция https://localhost/other"})).pending,0);
+  assert.equal((await feed({})).pending,1);
+  assert.equal((await feed({edit_at:new Date().toISOString()})).pending,0);
+  assert.equal((await feed({})).pending,1);
+  const result=await feed({});
+  assert.equal(result.last.closed,1);
+  const card=(await api()).data.tasks[0];
+  assert.equal(card.status,3);
+  assert.match(card.events.at(-1),/Ответ от.*localhost\/pl\/sent/);
+});
+
+test("Явная сверка подтверждает только отправленный ответ двумя чтениями без фонового закрытия",async t=>{
+  const {api,save,envelope,confirm,read}=await setup(t,"watch");
+  const original=post("question","@reader пришли ссылку на инструкцию",20000);
+  const target="https://localhost/guide";
+  const task={id:"transferred",source:profile.links+"question",author:"sender",
+    title:"Ответить",excerpt:original.message,status:0,details:{kind:"reply",links:[["Инструкция",target]]}};
+  await confirm(await api("history/preview",{...envelope,journal:JSON.stringify({tasks:[task]})}));
+  const context={...envelope,rev:(await api()).data.rev};
+  const req={...context,id:task.id};
+  const verify=(status,patch)=>api("history/confirm-reply",{...req,...patch},status);
+  assert.deepEqual((await api()).reply_candidates,[]);
+  await verify(409);
+  const {verification}=await api("history/check",context);
+  await api("history/watch",watchOpts(context,{verification,close_replies:false,close_withdrawn:false}));
+  assert.deepEqual((await api()).reply_candidates,[task.id]);
+  const answer={...post("sent","Инструкция "+target,10000,"reader"),root_id:original.id};
+  const feed=async partial=>save("feed",JSON.stringify({posts:[],threads:{question:{
+    root_post:{...original,reply_count:1},posts:[answer],partial}}}));
+  await feed(true);
+  await verify(409);
+  assert.equal((await api()).data.tasks[0].status,0);
+  await feed(false);
+  await verify(403,{mode:"demo"});
+  await verify(409,{journal_key:"other"});
+  const requests=async()=>((await read("requests")).match(/get_thread/g)||[]).length;
+  const n=await requests();
+  assert.match((await verify(200)).citation,/localhost\/pl\/sent/);
+  const state=await api();
+  assert.equal(state.data.tasks[0].status,3);
+  assert.match(state.data.tasks[0].details.fields.replyProof,/localhost\/pl\/sent/);
+  await verify(409);
+  assert.equal(await requests(),n+2);
+  assert.deepEqual(state.reply_candidates,[]);
+  await assert.rejects(read("trace"),{code:"ENOENT"});
+});
+
+test("Разобранные сообщения из файла исключаются только для совпавшего UID и при ручном и при фоновом сборе",async t=>{
+  const {api,preview,confirm,read,save,envelope,sqlite,start,stop}=await setup(t,"watch");
+  const id="abcdefghijklmnopqrstuvwxyz";
+  const archive={owner:"reader",tasks:[],reviewed_posts:["cz-"+id,"post-"+id,"private_marker","cz-invalid?key=private_marker"]};
+  const inspect=async record=>api("history/preview",{...envelope,rev:(await api()).data.rev,journal:JSON.stringify(record)});
+  const selected=await inspect(archive);
+  assert.equal(selected.reviewed_posts,1);
+  assert.equal(selected.added,0);
+  const marks=()=>sqlite("SELECT body FROM preferences WHERE name LIKE 'reviewed-posts:%'");
+  const bound=()=>sqlite("SELECT body FROM preferences WHERE name='incoming-uid'");
+  assert.deepEqual(marks(),[]);
+  await confirm(selected);
+  assert.equal(marks().length,1);
+  assert.doesNotMatch(JSON.stringify(marks()),/private_marker/);
+  assert.deepEqual(bound(),[]);
+  await stop();await start();
+  await assert.rejects(read("requests"),{code:"ENOENT"});
+  const again=await inspect(archive);
+  assert.equal(again.reviewed_posts,undefined);
+  await confirm(again);
+  const context={...envelope,rev:(await api()).data.rev};
+  assert.equal(context.rev,envelope.rev+1);
+  const legacy={id,message:"@reader рассмотренное обращение",author_id:"sender",create_at:new Date().toISOString()};
+  await save("feed",JSON.stringify({posts:[legacy,post("fresh","@reader новый вопрос")]}));
+  const batch=await preview(7,{rev:context.rev});
+  assert.equal(batch.reviewed_skipped,1);
+  assert.equal(batch.added,1);
+  assert.equal(batch.examples[0].title,"новый вопрос");
+  assert.deepEqual(bound(),[]);
+  const {verification}=await api("history/check",context);
+  await api("history/watch",watchOpts(context,{verification}));
+  const result=await api("history/poll",context);
+  assert.equal(result.last.added,1);
+  assert.equal((await api()).data.tasks[0].id,"post-fresh");
+  assert.ok(!(await api()).data.tasks.some(t=>t.id==="post-"+id));
+});
+
+test("Отметки другого владельца не скрывают сообщения. Сбой сохранения отметок откатывает весь импорт",async t=>{
+  const {api,preview,confirm,save,envelope,sqlite}=await setup(t,"watch");
+  const id="abcdefghijklmnopqrstuvwxy1";
+  const journal=JSON.stringify({owner:"other",tasks:[{id:"local-1",title:"Прежняя запись"}],reviewed_posts:["cz-"+id]});
+  const inspect=()=>api("history/preview",{...envelope,journal});
+  sqlite("CREATE TRIGGER fail_exclusions BEFORE INSERT ON preferences WHEN NEW.name LIKE 'reviewed-posts:%' BEGIN SELECT raise(ABORT,'stop'); END");
+  await api("history/import",{...envelope,token:(await inspect()).token},500);
+  assert.equal((await api()).data.rev,envelope.rev);
+  assert.equal((await api()).data.tasks.length,1);
+  sqlite("DROP TRIGGER fail_exclusions");
+  await confirm(await inspect());
+  await save("feed",JSON.stringify({posts:[post(id,"@reader это новое сообщение")]}));
+  const current=await preview(7,{rev:(await api()).data.rev});
+  assert.equal(current.added,1);
+  assert.equal(current.reviewed_skipped,undefined);
+  await confirm(current);
+  assert.equal((await api()).data.tasks[0].id,"post-"+id);
+  assert.equal(sqlite("SELECT body FROM preferences WHERE name='incoming-uid'")[0].body,JSON.stringify("reader"));
+});

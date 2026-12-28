@@ -1,0 +1,74 @@
+html { scroll-padding-top: 1.5rem }
+body { overflow-wrap: anywhere }
+header,footer,header nav { flex-wrap: wrap }
+.brand { color: var(--ink); text-decoration: none }
+.skip { position: absolute; top: -100vh }
+.skip:focus { top: 1rem; background: #fff; padding: .75rem }
+:focus-visible { outline: 3px solid #b04a25; outline-offset: 4px }
+.manual {
+  display: grid;
+  grid-template-columns: 12rem minmax(0,1fr);
+  gap: clamp(2rem,6vw,5rem);
+  align-items: start;
+  padding: 3rem 0 4rem;
+}
+.contents {
+  position: sticky;
+  top: 1.5rem;
+  max-height: calc(100vh - 3rem);
+  overflow-y: auto;
+  font-size: .9rem;
+  padding: .4rem;
+}
+.contents nav { display: grid; gap: .55rem; margin-top: 1rem }
+.contents a { font-weight: 500 }
+.contents a:hover { color: var(--accent) }
+article { max-width: 44rem; min-width: 0 }
+article h1 { font-size: clamp(2.45rem,5.5vw,4.4rem); letter-spacing: -.05em; line-height: 1.04; margin: .85rem 0 1.2rem }
+article .lead { max-width: 36rem; font-size: 1.1rem }
+article section { border-top: 1px solid var(--line); margin-top: 2.3rem; padding-top: 2rem }
+article h2 { margin: 0 0 1rem; font-size: clamp(1.6rem,3vw,2.25rem); letter-spacing: -.035em; line-height: 1.1 }
+article h3 { margin: 1.45rem 0 .45rem; font-size: 1.1rem; line-height: 1.35 }
+article p+p { margin-top: .75rem }
+article strong, dt { color: var(--ink); font-weight: 650 }
+article ol { padding-left: 1.5rem; color: var(--sub) }
+article li { display: list-item; margin: .7rem 0; padding-left: .3rem }
+article li::before { content: none }
+article li::marker { font-weight: bold; color: var(--accent) }
+article figure { margin: 1.5rem 0 }
+figure a { display: block; border-radius: 1rem }
+figure img { width: 100%; height: auto; display: block; border-radius: 1rem }
+figcaption { margin-top: .7rem; font-size: .85rem; color: var(--sub) }
+article .tip { margin-top: 1.2rem; padding: .9rem 1rem; background: #e1efdf; color: var(--ink); border-radius: .8rem }
+article .warning { background: #fff0dc }
+dl { display: grid; grid-template-columns: minmax(8rem,auto) 1fr; margin: 1.2rem 0 0; font-size: .95rem }
+dd,dt { margin: 0; padding: .75rem 0; border-top: 1px solid var(--line) }
+dt { padding-right: 1.3rem }
+dd { color: var(--sub) }
+kbd { border: 1px solid var(--line); padding: .1rem .35rem; background: #fff; border-radius: .3rem; font-size: .87em }
+details { border-top: 1px solid var(--line); padding: .9rem 0 }
+summary { cursor: pointer; color: var(--accent); font-weight: 600 }
+details[open] summary { margin-bottom: .5rem }
+footer { border-top: 1px solid var(--line) }
+@media (max-width: 870px) {
+  .manual { grid-template-columns: minmax(0,1fr); gap: 1.8rem; padding-top: 1rem }
+  .contents { position: static; max-height: none; padding: .35rem 0; overflow: visible }
+  .contents nav { grid-template-columns: repeat(2,minmax(0,1fr)); gap: .4rem 1rem; margin-top: .6rem }
+  .contents a { text-decoration: underline; color: var(--accent) }
+}
+@media (max-width: 550px) {
+  header nav a:first-child { display: inline }
+  header,header nav { gap: .8rem }
+  article dl { display: block }
+  article dt { padding-bottom: 0 }
+  article dd { padding-top: .35rem; border: 0 }
+  article figure { margin-inline: -.5rem }
+  article h1 { font-size: 2.25rem }
+}
+@media print {
+  header,.contents,footer,.skip { display: none }
+  .manual { display: block; padding: 0 }
+  article { max-width: none }
+  figure { break-inside: avoid; max-width: 32rem }
+  details > * { display: block }
+}

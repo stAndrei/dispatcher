@@ -3780,3 +3780,15 @@ body.busy button {
 .route-time strong { flex-basis: 100% }
 .modalbody .route-time label[hidden] { display: none }
 .route-time .btn[aria-pressed=true] { color: var(--key); border-color: var(--key); background: var(--tint) }
+
+/* Illustrated help is bundled with the server for offline use. */
+#modal:has(#offline-guide) { width:min(92vw, 820px); }
+#offline-guide { line-height:1.55; overflow-wrap:anywhere; }
+#offline-guide details { border-bottom:1px solid var(--line); padding-block:10px; }
+#offline-guide summary { cursor:pointer; font-weight:650; }
+#offline-guide dt { font-weight:600; margin-top:12px; }
+#offline-guide dd { margin-left:0; }
+#offline-guide li { margin-block:6px; }
+#offline-guide figure { margin:16px 0; }
+#offline-guide img { display:block; width:100%; height:auto; }
+#offline-guide a { text-decoration:underline; }

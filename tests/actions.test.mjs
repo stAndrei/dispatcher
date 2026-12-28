@@ -313,3 +313,36 @@ test("Ветка и путь рабочей копии видны как тек�
   assert.match(view, /copy\/&lt;img&gt;/);
   assert.match(workspaceInfo(null), /при запуске/);
 });
+
+test("При переезде в том же браузере доступны тема, столбцы и клавиши. Новый выбор и доступы защищены", async () => {
+  const {restoreLayout} = await import("../web/retro.js");
+  const storage = new Map(Object.entries({
+    "dispatcher-dark":"true", "dispatcher-singleKeys":"false", "dispatcher-suggestions":"true",
+    "dispatcher-local-suggestions":"false", "dispatcher-columns":'["due","progress"]',
+    "dispatcher-paneWidths":'{"rail":238}', "dispatcher-journal":'"demo"', "dispatcher-skipImport":"true",
+    "dispatcher-live-views":"[]", "dispatcher-agent":"true",
+  }));
+  const prev = Object.getOwnPropertyDescriptor(globalThis,"localStorage");
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
+    getItem:key=>storage.get(key) ?? null, setItem:(key,value)=>storage.set(key,value),
+  }});
+  try {
+    restoreLayout();
+    assert.equal(storage.get("dispatcher-local-dark"),"true");
+    assert.equal(storage.get("dispatcher-local-singleKeys"),"false");
+    assert.equal(storage.get("dispatcher-local-suggestions"),"false");
+    assert.equal(storage.get("dispatcher-local-columns"),'["due","progress"]');
+    assert.equal(storage.get("dispatcher-local-paneWidths"),'{"rail":238}');
+    for (const name of ["journal","agent","skipImport","live-views"])
+      assert.ok(!storage.has("dispatcher-local-"+name));
+    storage.delete("dispatcher-local-columns");
+    for (const bad of ['["unknown"]','{}','invalid']) {
+      storage.set("dispatcher-columns",bad);
+      restoreLayout();
+      assert.ok(!storage.has("dispatcher-local-columns"));
+    }
+  } finally {
+    if (prev) Object.defineProperty(globalThis,"localStorage",prev);
+    else delete globalThis.localStorage;
+  }
+});

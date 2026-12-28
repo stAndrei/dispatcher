@@ -1,15 +1,25 @@
 mod agent;
+mod calendar;
 mod chat;
+#[cfg(any(windows, all(test, target_os = "macos")))]
+#[path = "../windows/desktop.rs"]
+mod desktop;
+mod diagnostics;
 mod drafts;
+mod history;
+mod incoming;
 #[cfg(target_os = "macos")]
 mod macos;
 mod model;
 mod platform;
+mod preparation;
 mod projects;
 mod queue;
+mod retro;
 mod sources;
 mod storage;
 mod team;
+mod templates;
 mod tracker;
 use axum::{
     Json, Router,
@@ -38,6 +48,7 @@ fn upstream(s: &'static str) -> Error {
 #[derive(Clone)]
 struct App {
     db: Arc<storage::Store>,
+    history: Arc<history::Cache>,
     demo: Arc<Mutex<Data>>,
     live: Arc<Mutex<Data>>,
     dir: PathBuf,
@@ -130,10 +141,55 @@ async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<V
     queue::read(&app, &mode, &data, &mut result.0)?;
     if mode == "live" && !app.agent.read_only() {
         result.0["team"] = team::view(&app, &data.owner)?;
+        result.0["history_label"] = json!(incoming::label());
+        result.0["reply_candidates"] = json!(incoming::confirm::available(&app, &data)?);
+        let first = data.tasks.is_empty()
+            && data.meetings.is_empty()
+            && app
+                .db
+                .with(|db| {
+                    db.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM preferences WHERE name='welcome')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .map_err(|_| upstream("Не удалось проверить настройки первого запуска."))?;
+        result.0["needs_welcome"] = json!(first);
         result.0["tracker_label"] = json!(sources::tracker_label());
     }
     Ok(result)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Welcome {
+    journal_key: String,
+    agent_version: u64,
+}
+
+// Remember an explicit choice even when the port or WebView storage changes.
+async fn finish_welcome(State(app): State<App>, Json(req): Json<Welcome>) -> Result<StatusCode> {
+    let _live = app.live.lock().await;
+    if app.agent.read_only() {
+        return Err((StatusCode::FORBIDDEN, "Включите режим действий."));
+    }
+    if app.chats.closing()
+        || req.journal_key != journal_key(&app)
+        || req.agent_version != app.agent.settings().version
+    {
+        return Err((StatusCode::CONFLICT, "Обновите журнал."));
+    }
+    app.db
+        .with(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO preferences(name,body) VALUES('welcome','true')",
+                [],
+            )
+        })
+        .map_err(|_| upstream("Не удалось сохранить настройки первого запуска."))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 struct Change {
     access: Option<agent::Access>,
@@ -204,6 +260,8 @@ enum Action {
         text: String,
         #[serde(default)]
         background: bool,
+        #[serde(default)]
+        recent: Vec<[String; 2]>,
         #[serde(default)]
         voice: bool,
         #[serde(default)]
@@ -611,6 +669,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             id,
             text,
             background,
+            recent,
             voice,
             workflow,
         } => {
@@ -619,6 +678,17 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             }
             if mode == "live" && !app.agent.read_only() {
                 team::available(&app, &d.owner, &id)?;
+            }
+            if !recent.is_empty() {
+                if mode != "live"
+                    || !app.agent.read_only()
+                    || recent.len() > 4
+                    || recent.iter().flatten().any(|s| s.len() > 32768)
+                {
+                    return Err(invalid("Обновите временный чат."));
+                }
+                // This copy is only passed to the read-only turn. It is never committed.
+                d.task(&id).map_err(invalid)?.messages.extend(recent);
             }
             let guard = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
             let selection = app
@@ -700,6 +770,9 @@ fn commit_with(
                 "Не удалось записать журнал",
             )
         })?;
+    if mode == "live" {
+        retro::changes(&app.db, cur, &d);
+    }
     *cur = d;
     Ok(())
 }
@@ -721,7 +794,14 @@ async fn serve() -> io::Result<()> {
             .parse::<u16>()
             .expect("Неверный порт")
     );
+    #[cfg(windows)]
+    let dir = platform::data_dir()?.canonicalize()?;
+    #[cfg(windows)]
+    if desktop::forward(&dir).await? {
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind(&host).await?;
+    #[cfg(not(windows))]
     let dir = platform::data_dir()?.canonicalize()?;
     let lock_path = dir.join("dispatcher.lock");
     let lock = platform::private_file()
@@ -733,6 +813,7 @@ async fn serve() -> io::Result<()> {
         .map_err(|_| io::Error::other("Журнал уже открыт другим процессом"))?;
     let db = Arc::new(storage::Store::open(&dir)?);
     let app = App {
+        history: Arc::default(),
         demo: Arc::new(Mutex::new(db.load("demo")?)),
         live: Arc::new(Mutex::new(db.load("live")?)),
         agent: Arc::new(agent::Agent::load(&db)?),
@@ -753,9 +834,24 @@ async fn serve() -> io::Result<()> {
         };
     }
     let router = Router::new()
+        .merge(preparation::routes())
+        .merge(templates::routes())
+        .route("/templates.js",asset!("templates.js","text/javascript"))
+        .merge(history::routes())
+        .route("/advice.js",asset!("advice.js","text/javascript"))
+        .merge(calendar::routes())
+        .merge(diagnostics::routes())
+        .route("/diagnostics.js",asset!("diagnostics.js","text/javascript"))
+        .route("/access.js",asset!("access.js","text/javascript"))
         .route("/",asset!("index.html","text/html"))
         .route("/style.css",asset!("style.css","text/css"))
+        .route("/icon.svg",asset!("icon.svg","image/svg+xml"))
+        .route("/manual.html",asset!("../docs/guide.html","text/html"))
+        .route("/guide/first-run.svg",asset!("../docs/guide/first-run.svg","image/svg+xml"))
+        .route("/guide/task.svg",asset!("../docs/guide/task.svg","image/svg+xml"))
         .route("/app.js",asset!("app.js","text/javascript"))
+        .route("/welcome.js",asset!("welcome.js","text/javascript"))
+        .route("/welcome.css",asset!("welcome.css","text/css"))
         .route("/team.js",asset!("team.js","text/javascript"))
         .route("/team.css",asset!("team.css","text/css"))
         .route("/tracker.js",asset!("tracker.js","text/javascript"))
@@ -777,6 +873,11 @@ async fn serve() -> io::Result<()> {
         .route("/api/chat-selection",get(chat::selection::read).post(chat::selection::update))
         .route("/api/{mode}/drafts",get(drafts::list).post(drafts::save))
         .route("/api/projects",get(projects::list).post(projects::save))
+        .route("/api/retro",get(retro::view).post(retro::turn))
+        .route("/api/history/confirm-reply",post(incoming::confirm::confirm))
+        .route("/api/welcome",post(finish_welcome))
+        .route("/api/history/preview",post(history::preview).layer(axum::extract::DefaultBodyLimit::max(129 * 1024 * 1024)))
+        .route("/api/history/import",post(history::import))
         .route("/api/team",post(team::change))
         .route("/api/queue",post(queue::change))
         .route("/api/changes/{id}",get(chat::changes::read))
@@ -802,6 +903,12 @@ async fn serve() -> io::Result<()> {
         .route("/api/{mode}", get(read).post(change));
     #[cfg(target_os = "macos")]
     let (router, shutdown) = macos::attach(router, &lock, &lock_path)?;
+    #[cfg(windows)]
+    platform::initialize().await;
+    #[cfg(windows)]
+    let shutdown = desktop::attach(app.clone())?;
+    tokio::spawn(preparation::run(app.clone()));
+    tokio::spawn(history::watch(app.clone()));
     tokio::spawn(queue::run(app.clone()));
     let router = router
         .layer(middleware::from_fn_with_state(app.clone(), protect))
@@ -809,7 +916,7 @@ async fn serve() -> io::Result<()> {
     println!("Диспетчер · http://{host}/");
 
     let server = axum::serve(listener, router);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     let server = server.with_graceful_shutdown(shutdown);
     server.await
 }

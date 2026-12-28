@@ -63,7 +63,7 @@ class PublicationChecks(unittest.TestCase):
 
     def test_denied_paths_and_formats(self):
         for path in ["data/" + CANARY + ".md", "logs/run.txt", ".env", "vendor/lib.rs",
-                     "settings.toml", "config.toml", "tracker.json", "backup.zip", "trace.jsonl", "dump.sql", "report.db",
+                     "settings.toml", "config.toml", "tracker.json", "history.json", "live.json", "backup.zip", "trace.jsonl", "dump.sql", "report.db",
                      "secret.pem", "secret.key", "package.dmg", "program.exe"]:
             with self.subTest(path=path):
                 self.stage(path, CANARY)
@@ -99,6 +99,14 @@ class PublicationChecks(unittest.TestCase):
             "version " + "https://" + "git-lfs" + ".invalid",
         ]:
             self.stage("README.md", value)
+            self.scan()
+
+    def test_only_release_prefix_is_public(self):
+        release = PUBLIC + "/releases/download/v0.4.1/"
+        self.stage("README.md", release + "Dispatcher-0.4.1.zip")
+        self.scan(allowed=True)
+        for suffix in ["", "asset?name=", "asset#"]:
+            self.stage("README.md", release + suffix + "A1b" + CANARY + "abcd1234EFGH")
             self.scan()
 
     def test_public_content_and_pinned_key(self):
@@ -176,7 +184,7 @@ class PublicationChecks(unittest.TestCase):
         for value in [PUBLIC, CANARY, "/" + "Users/" + CANARY, "gh" + "p_" + "x" * 24]:
             with ZipFile(archive, "w") as app:
                 for path in ["Info.plist", "MacOS/dispatcher", "MacOS/DispatcherDesktop",
-                             "Resources/Sparkle-LICENSE.txt", "_CodeSignature/CodeResources"]:
+                             "Resources/Dispatcher.icns", "Resources/Sparkle-LICENSE.txt", "_CodeSignature/CodeResources"]:
                     app.writestr("Dispatcher.app/Contents/" + path, b"\x00" + value.encode())
             self.scan("--deny-file", deny, "--archive", archive, allowed=value == PUBLIC)
         with ZipFile(archive, "w") as app:

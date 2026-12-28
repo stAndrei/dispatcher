@@ -1,6 +1,6 @@
 //! All agents see the same owner-confirmed facts independently of the
 //! model's conversation window. The card never grants permission to act.
-use crate::Task;
+use crate::{Task, chat::changes::safe_patch};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -41,6 +41,42 @@ pub(crate) fn sensitive(value: &str) -> bool {
         })
 }
 
+// Never alter the journal. Only copy safe values into the outbound context.
+// A pair is one unit: dropping just one half could change its meaning.
+fn clean(text: &str) -> &str {
+    if safe_patch(text) { text } else { "" }
+}
+
+pub(super) fn add_working_details(card: &mut Value, t: &Task) {
+    let links: Vec<_> = t
+        .details
+        .links
+        .iter()
+        .filter(|(label, url)| safe_patch(label) && safe_patch(url))
+        .collect();
+    card["ссылки"] = json!(links);
+    card["исполнитель"] = json!(clean(&t.details.owner));
+}
+
+// A partial card can still help its executor, but must not produce a
+// misleading independent review if current facts had to be dropped.
+// Prior messages are optional. direct() filters those pairs separately.
+pub(crate) fn reviewable(t: &Task) -> bool {
+    let d = &t.details;
+    [
+        &t.title, &t.excerpt, &t.step, &t.due, &d.kind, &d.project, &d.clock, &d.notes, &d.owner,
+    ]
+    .into_iter()
+    .all(|s| safe_patch(s))
+        && d.fields
+            .iter()
+            .all(|(k, v)| safe_patch(k) && safe_patch(v) && !sensitive(&format!("{k}={v}")))
+        && d.checks.iter().all(|(label, _)| safe_patch(label))
+        && d.links
+            .iter()
+            .all(|(label, url)| safe_patch(label) && safe_patch(url))
+}
+
 fn fields(t: &Task) -> BTreeMap<&str, &str> {
     t.details
         .fields
@@ -49,7 +85,9 @@ fn fields(t: &Task) -> BTreeMap<&str, &str> {
             (!matches!(
                 k.as_str(),
                 "myDecision" | "caseConstraint" | "caseQuestion" | "casePrivate"
-            ) && !sensitive(v))
+            ) && safe_patch(k)
+                && safe_patch(v)
+                && !sensitive(&format!("{k}={v}")))
             .then_some((k.as_str(), v.as_str()))
         })
         .collect()
@@ -67,16 +105,21 @@ pub(crate) fn card(t: &Task) -> Value {
             .fields
             .get(key)
             .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !sensitive(s))
+            .filter(|s| !s.is_empty() && safe_patch(s))
         {
             confirmed[name] = json!(text);
         }
     }
+    let checks: Vec<_> = d
+        .checks
+        .iter()
+        .filter(|(label, _)| safe_patch(label))
+        .collect();
     let mut card = json!({
-        "тип": d.kind, "проект":d.project,
-        "поля":fields(t), "дело":t.title, "срок":t.due, "время_мск":d.clock,
-        "контекст":d.notes,"условия":d.checks,"выдержка":t.excerpt,
-        "следующий шаг":if sensitive(&t.step) {""} else {&t.step},
+        "тип": clean(&d.kind), "проект":clean(&d.project),
+        "поля":fields(t), "дело":clean(&t.title), "срок":clean(&t.due), "время_мск":clean(&d.clock),
+        "контекст":clean(&d.notes),"условия":checks,"выдержка":clean(&t.excerpt),
+        "следующий шаг":clean(&t.step),
         "подтверждено в карточке":confirmed,
     });
     if let Value::Object(fields) = &mut card {
@@ -90,13 +133,63 @@ pub(crate) fn direct(t: &Task, facts: &Value) -> Value {
     let recent = &t.messages[t.messages.len().saturating_sub(4)..];
     let history: Vec<_> = recent
         .iter()
-        .filter(|pair| !pair.iter().any(|s| sensitive(s)))
+        .filter(|pair| pair.iter().all(|s| safe_patch(s)))
         .collect();
     if !history.is_empty() {
         value["история"] = json!(history);
     }
-    if !facts.as_object().is_some_and(serde_json::Map::is_empty) {
+    if !facts.as_object().is_some_and(serde_json::Map::is_empty) && safe_patch(&facts.to_string()) {
         value["сведения"] = facts.clone();
     }
     value
+}
+
+#[test]
+fn private_imported_values_stay_in_journal_not_in_prompts() {
+    let secret = ["пароль", " = ", "masked-example"].concat();
+    let other = ["ghp", "_masked-example"].concat();
+    let mut task = Task {
+        title: secret.clone(),
+        excerpt: secret.clone(),
+        step: secret.clone(),
+        messages: vec![
+            ["Первый вопрос".into(), other.clone()],
+            ["Обычный вопрос".into(), "Ответ".into()],
+        ],
+        ..Default::default()
+    };
+    let d = &mut task.details;
+    d.notes = secret.clone();
+    d.project = secret.clone();
+    d.owner = secret.clone();
+    d.fields.insert("token".into(), "masked-example".into());
+    d.fields.insert("myDecision".into(), other.clone());
+    d.fields.insert(
+        "caseConstraint".into(),
+        "Проверить пароль и срок жизни токена".into(),
+    );
+    d.checks = vec![(secret.clone(), false), ("Проверить доступ".into(), true)];
+    d.links = vec![
+        (other.clone(), "https://localhost/private".into()),
+        ("Описание".into(), "https://localhost/info".into()),
+    ];
+    assert!(!reviewable(&task));
+    let original = task.clone();
+    let review = card(&task);
+    let mut working = direct(&task, &json!({"result":secret}));
+    add_working_details(&mut working, &task);
+    for value in [&review, &working] {
+        assert!(!value.to_string().contains("masked-example"));
+        assert_eq!(value["условия"], json!([["Проверить доступ", true]]));
+        assert_eq!(
+            value["подтверждено в карточке"]["ограничение"],
+            "Проверить пароль и срок жизни токена"
+        );
+    }
+    assert_eq!(
+        working["ссылки"],
+        json!([["Описание", "https://localhost/info"]])
+    );
+    assert_eq!(working["история"], json!([["Обычный вопрос", "Ответ"]]));
+    assert_eq!(task, original);
 }
