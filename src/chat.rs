@@ -23,6 +23,10 @@ use std::time::Duration;
 use tokio::{sync::watch, time::timeout};
 
 const STOPPED: Error = (StatusCode::CONFLICT, "Запрос остановлен.");
+pub(crate) const CHANGED: Error = (
+    StatusCode::CONFLICT,
+    "Дело или поручение изменилось. Прежнее разрешение отозвано. Проверьте результат перед повтором.",
+);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Turn {
@@ -30,6 +34,7 @@ enum Turn {
     Reviewing,
     SkipReview,
     Stopping,
+    Revoked,
     Saving,
 }
 
@@ -90,6 +95,7 @@ impl Job {
             *turn = match (*turn, next) {
                 (Turn::Active, _) => next,
                 (Turn::Reviewing, Turn::Stopping) => Turn::SkipReview,
+                (Turn::Reviewing | Turn::SkipReview, Turn::Revoked) => Turn::Revoked,
                 (Turn::Reviewing | Turn::SkipReview, Turn::Saving) => Turn::Saving,
                 _ => return false,
             };
@@ -146,20 +152,28 @@ pub async fn progress(
     Ok(Json(changes.borrow().clone()))
 }
 
+// Temporary conversation history belongs to the prompt only. It must
+// never alter the card snapshot used for approval or completion.
+#[derive(Default)]
+pub struct Conversation {
+    pub voice: bool,
+    pub recent: Vec<[String; 2]>,
+}
+
 pub async fn start(
     app: App,
     guard: Permit,
     d: Data,
     text: Option<String>,
     background: Option<workflow::Options>,
-    voice: bool,
+    conversation: Conversation,
     selection: Selection,
 ) -> Result<Json<Value>> {
     let (mode, id) = guard.task();
     let settings = app.agent.settings();
     guard.set_model(&selection);
     let Some(options) = background else {
-        return answer(&app, (mode, id), d, text, voice, &selection, None).await;
+        return answer(&app, (mode, id), d, text, conversation, &selection, None).await;
     };
     let task = d
         .tasks
@@ -204,14 +218,21 @@ pub async fn start(
     if job.workflow.is_some() {
         job.team = crate::team::Context::capture(&app, &d, task)?;
     }
-    let progress = app.chats.register(job, &app.db, &d)?;
+    let progress = {
+        let mut current = app.data(&mode)?.lock().await;
+        app.refresh(&mode, &mut current)?;
+        if current.owner != d.owner || !current.tasks.contains(task) {
+            return Err(CHANGED);
+        }
+        app.chats.register(job, &app.db, &d)?
+    };
     let accepted = Json(json!({"job": &*progress.borrow()}));
     tokio::spawn(async move {
         // Dropping the answer future also kills its in-flight CLI process.
         let result = tokio::select! {
             biased;
-            _ = control.wait_for(|turn| *turn == Turn::Stopping) => Err(STOPPED),
-            result = answer(&app, (mode, id), d, text, voice, &selection, Some(&progress)) => result,
+            _ = control.wait_for(|turn| matches!(turn, Turn::Stopping | Turn::Revoked)) => Err(STOPPED),
+            result = answer(&app, (mode, id), d, text, conversation, &selection, Some(&progress)) => result,
         };
         progress.send_modify(|job| {
             job.stage = "finished".into();
@@ -219,7 +240,9 @@ pub async fn start(
             job.activity = "";
             job.approval = None;
             job.cancelled = *job.turn.borrow() == Turn::Stopping;
-            if !job.cancelled {
+            if *job.turn.borrow() == Turn::Revoked {
+                job.error = Some(CHANGED.1);
+            } else if !job.cancelled {
                 match result {
                     Ok(Json(value)) => job.result = Some(value),
                     Err((_, message)) => job.error = Some(message),
@@ -283,7 +306,7 @@ async fn answer(
     (mode, id): (String, String),
     d: Data,
     text: Option<String>,
-    voice: bool,
+    conversation: Conversation,
     selection: &Selection,
     progress: Option<&Progress>,
 ) -> Result<Json<Value>> {
@@ -308,13 +331,24 @@ async fn answer(
         format!(
             "Сверь итог с условиями и историей. Укажи доказательства, пробелы и что осталось сделать владельцу. Ничего не меняй. {evidence}"
         )
-    } else if voice {
+    } else if conversation.voice {
         format!("{label}\nОтвет прозвучит вслух. Ответь кратко, без разметки.")
     } else {
         label.clone()
     };
     let working = progress.filter(|p| can_solve(p));
-    let request = sources::ask(original, &question, app, selection, progress);
+    let context = (temporary && !conversation.recent.is_empty()).then(|| {
+        let mut context = original.clone();
+        context.messages.extend(conversation.recent);
+        context
+    });
+    let request = sources::ask(
+        context.as_ref().unwrap_or(original),
+        &question,
+        app,
+        selection,
+        progress,
+    );
     let (thread, answer) = if let Some(live) = working {
         tokio::select! {
             biased;
@@ -329,6 +363,11 @@ async fn answer(
             .map_err(|_| upstream("Время ожидания ответа истекло"))?
     }.map_err(upstream)?;
     if temporary {
+        let mut cur = app.data(&mode)?.lock().await;
+        app.refresh(&mode, &mut cur)?;
+        if cur.owner != d.owner || !cur.tasks.contains(original) {
+            return Err(CHANGED);
+        }
         if let Some(p) = progress {
             finish_consultation(p)?;
         }
@@ -356,12 +395,14 @@ async fn answer(
     app.refresh(&mode, &mut cur)?;
     let mut updated = cur.clone();
     let t = updated.task(&id).map_err(invalid)?;
-    if (review && original != t)
-        || original.thread != t.thread
-        || original.messages != t.messages
-        || cur.owner != d.owner
-    {
-        return Err((StatusCode::CONFLICT, "Диалог изменился. Обновите карточку."));
+    if original != t || cur.owner != d.owner {
+        return Err(CHANGED);
+    }
+    if let Some(p) = working {
+        let job = p.borrow();
+        if job.thread != thread || thread.is_empty() || job.chat_selection != *selection {
+            return Err(CHANGED);
+        }
     }
     if review {
         t.review_index = Some(t.messages.len());

@@ -43,7 +43,7 @@ export function calendarLinks(meeting, tasks, key, prefix = "") {
       } else if (!tickets.has(id)) tickets.set(id,"");
     }
   }
-  for (const text of [meeting.title,meeting.briefing,meeting.report,meeting.notes,meeting.outcome]) scan(text,true);
+  for (const text of [meeting.title,meeting.preparation,meeting.summary,meeting.briefing,meeting.report,meeting.notes,meeting.outcome]) scan(text,true);
   const related = tasks.filter(t=>t.details.meeting===meeting.id || codes.has(t.id) ||
     numbers.has(Number(key(t).replace(/^№\s*/, ""))));
   for (const t of related) {
@@ -61,6 +61,7 @@ export function calendarLinks(meeting, tasks, key, prefix = "") {
   });
   const materials = (items.length ? `<div class="cal-material"><strong>Тикеты</strong>${items.join("")}</div>` : "") +
     (urls.size ? `<div class="cal-material">${[...urls].map(([url,label])=>anchor(url,label)).join("")}</div>` : "") +
+    (meeting.summary ? `<h3>Разбор встречи</h3><p class="textblock">${esc(meeting.summary)}</p>` : "") +
     (meeting.report ? `<h3>Итоги из источников</h3><p class="textblock">${esc(meeting.report)}</p>` : "");
   return {related,materials};
 }

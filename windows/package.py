@@ -180,6 +180,7 @@ def main():
     parser.add_argument("--installer", action="store_true")
     parser.add_argument("--deny-file", type=Path)
     args = parser.parse_args()
+    run("python3", "-I", "scripts/product.py", "verify", cwd=ROOT)
     require(os.getenv("LLVM_MINGW"), "Set LLVM_MINGW to the LLVM-MinGW UCRT directory")
     llvm = Path(os.environ["LLVM_MINGW"]).resolve(strict=True)
     require(re.fullmatch(r"\d+\.\d+\.\d+", VERSION), "Expected a three-part release version")
@@ -191,6 +192,7 @@ def main():
     artifacts = [portable(raw, scan)]
     if args.installer:
         artifacts.append(installer(raw, scan))
+    run("python3", "-I", "scripts/product.py", "verify", cwd=ROOT)
     for path in artifacts:
         checksum = hashlib.sha256(path.read_bytes()).hexdigest()
         sha = f"{checksum}  {path.name}\n"

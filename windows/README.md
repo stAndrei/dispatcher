@@ -69,7 +69,7 @@ py -3 windows/smoke.py .\Dispatcher.exe
 
 ## Сборка на macOS
 
-Потребуются Python 3.11+, Swift с AppKit, Rust с целью `x86_64-pc-windows-gnullvm` и LLVM-MinGW UCRT. Укажите в `LLVM_MINGW` корень распакованного LLVM-MinGW. Для установщика добавьте `makensis` из NSIS 3 и `7zz` из 7-Zip в PATH. Для переносимой сборки достаточно первой команды.
+Потребуются Python 3.11+, Swift с AppKit, Rust с целью `x86_64-pc-windows-gnullvm` и LLVM-MinGW UCRT. Укажите в `LLVM_MINGW` корень распакованного LLVM-MinGW. Для установщика добавьте `makensis` из NSIS 3 и `7zz` из 7-Zip в PATH. Для переносимой сборки достаточно первой команды. Перед упаковкой запустите из корня проекта `DISPATCHER_TEST_DOM=1 scripts/check.sh` и сверьте [чек-лист](../docs/acceptance.md#release).
 
 ```sh
 python3 -I windows/package.py

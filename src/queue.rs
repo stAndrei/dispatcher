@@ -209,6 +209,15 @@ pub fn read(app: &App, mode: &str, data: &Data, result: &mut Value) -> Result<()
     Ok(())
 }
 
+pub(crate) fn changed(db: &Connection, owner: &str, id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE outbox SET state='held',reason=?,version=version+1
+         WHERE owner=? AND task_id=? AND state='waiting'",
+        params![CHANGED, owner, id],
+    )?;
+    Ok(())
+}
+
 // A follow-up becomes eligible only inside the same transaction that records
 // its predecessor's answer. A crash can never convert missing proof to success.
 pub fn answered(
@@ -601,7 +610,7 @@ async fn tick(app: &App, limit: usize) -> Result<()> {
             snapshot,
             Some(plan.text.clone()),
             Some(options),
-            false,
+            Default::default(),
             plan.selection.clone(),
         )
         .await?;

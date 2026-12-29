@@ -17,7 +17,7 @@ impl Harness {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Selection {
     pub provider: Provider,
     #[serde(default, skip_serializing_if = "Harness::is_default")]

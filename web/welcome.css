@@ -625,3 +625,46 @@
 #welcome-batch-panel > small, .batch-mode small { color: var(--soft); line-height: 1.4; }
 #welcome-actions:has(#welcome-batch-start) button { min-height: 40px; }
 #welcome-batch-start:disabled { cursor: default; opacity: .5; }
+
+.welcome-timetable {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.welcome-timetable label, .welcome-source label:has(#welcome-goal) {
+  display: grid;
+  gap: 5px;
+  font-size: .85rem;
+}
+.welcome-timetable input, .welcome-timetable select, #welcome-goal {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding-inline: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.welcome-coverage dl {
+  margin: 0;
+  display: grid;
+  gap: 8px;
+  font-size: .89rem;
+  font-variant-numeric: tabular-nums;
+}
+.welcome-coverage dl > div {
+  display: grid;
+  grid-template-columns: 5.5em minmax(0, 1fr);
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.welcome-coverage dd { margin: 0; }
+.welcome-coverage dd small { display: block; }
+.welcome-source summary { cursor: pointer; font-weight: 550; }
+.welcome-coverage details { font-size: .85rem; }
+.welcome-coverage details summary { color: var(--gold); }
+.welcome-coverage ul { max-height: 10rem; overflow: auto; padding-left: 1.2rem; }
+
+@media (max-width: 600px) {
+  .welcome-timetable { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .welcome-coverage dl > div { grid-template-columns: minmax(0, 1fr); }
+}

@@ -2,6 +2,12 @@
 # Run from the project root. Enable index checks on commit with
 # git config core.hooksPath .githooks
 set -eu
+cd "$(dirname "$0")/.."
+# The parent records a successful run only for a stable working tree.
+if [ "${1:-}" != "--suite" ]; then
+    exec python3 -I scripts/product.py run "$@"
+fi
+shift
 python3 -I scripts/privacy.py --worktree
 python3 -I scripts/privacy.py "$@"
 python3 -I -m unittest discover -s tests -p '*_test.py'

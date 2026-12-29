@@ -29,6 +29,7 @@ const REQUEST: &str = "Выберите один источник истории
 
 #[derive(Default)]
 pub struct Cache {
+    pub(crate) chat_progress: incoming::Progress,
     loading: tokio::sync::Mutex<()>,
     pending: Mutex<Option<Snapshot>>,
     polling: watcher::Runtime,
@@ -158,6 +159,59 @@ fn valid_source(url: &str) -> bool {
     }
 }
 
+// Shared by preview, direct import and polling. A legacy item or an
+// explicit link represents the whole post. Two independently extracted
+// actions may share the permalink but never the same identifier.
+struct Existing<'a> {
+    ids: HashSet<&'a str>,
+    sources: HashMap<&'a str, &'a str>,
+    whole: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Existing<'a> {
+    fn new(current: &'a Data, external: bool) -> Self {
+        let mut index = Self {
+            ids: HashSet::new(),
+            sources: HashMap::new(),
+            whole: HashMap::new(),
+        };
+        for t in &current.tasks {
+            index.ids.insert(&t.id);
+            if !t.source.is_empty() {
+                index.sources.insert(&t.source, &t.id);
+                if incoming::post_key(&t.id) == t.id {
+                    index.whole.insert(&t.source, &t.id);
+                }
+            }
+            if external {
+                for (_, url) in &t.details.links {
+                    if !url.is_empty() {
+                        index.whole.entry(url).or_insert(&t.id);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn duplicate(&self, task: &Task) -> Option<&'a str> {
+        let post = incoming::post_key(&task.id);
+        if let Some(&id) = self
+            .ids
+            .get(task.id.as_str())
+            .or_else(|| self.ids.get(post))
+        {
+            return Some(id);
+        }
+        if let Some(&id) = self.whole.get(task.source.as_str()) {
+            return Some(id);
+        }
+        let &other = self.sources.get(task.source.as_str())?;
+        let sibling = post != task.id && incoming::post_key(other) == post;
+        (!sibling).then_some(other)
+    }
+}
+
 impl Archive {
     fn parse(body: &str) -> Result<Self> {
         if body.len() > 32 * 1024 * 1024 {
@@ -180,6 +234,8 @@ impl Archive {
         for task in &mut items.tasks {
             // Imported files cannot assign local review or sorting hints.
             task.chat_review.clear();
+            task.auto_due = false;
+            task.auto_star = false;
             // IDs are also client-side route segments and action arguments.
             if task.id.is_empty()
                 || task.id.len() > 256
@@ -245,29 +301,16 @@ impl Archive {
     // Preserve local edits, numbering and discussions. Messages received
     // through another connector can have a new ID and the same canonical URL.
     fn compare(&mut self, current: &Data, external: bool) -> Value {
-        let ids: HashSet<_> = current.tasks.iter().map(|t| t.id.as_str()).collect();
-        let mut sources: HashMap<_, _> = HashMap::new();
-        for task in &current.tasks {
-            if !task.source.is_empty() {
-                sources.insert(task.source.as_str(), task.id.as_str());
-            }
-            if external {
-                for (_, url) in &task.details.links {
-                    sources.entry(url.as_str()).or_insert(&task.id);
-                }
-            }
-        }
+        let existing = Existing::new(current, external);
         let mut aliases = HashMap::new();
         let count = self.tasks.len();
         let mut skipped = 0;
         self.tasks.retain(|t| {
-            if ids.contains(t.id.as_str()) {
+            if let Some(dest) = existing.duplicate(t) {
                 skipped += t.messages.len();
-                return false;
-            }
-            if let Some(&dest) = sources.get(t.source.as_str()) {
-                skipped += t.messages.len();
-                aliases.insert(t.id.clone(), dest);
+                if dest != t.id {
+                    aliases.insert(t.id.clone(), dest);
+                }
                 return false;
             }
             true
@@ -612,6 +655,7 @@ fn commit_incoming(app: &App, current: &mut Data, mut next: Data, uid: &str) -> 
 }
 pub(crate) mod batch;
 mod relations;
+pub(crate) mod reminders;
 mod reviewed;
 pub(crate) mod sorting;
 pub(crate) mod triage;

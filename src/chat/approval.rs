@@ -64,6 +64,10 @@ pub async fn respond(
 ) -> Result<StatusCode> {
     let mut error = (StatusCode::CONFLICT, "Запрос уже закрыт или изменился.");
     let progress = app.chats.get(run).ok_or(error)?;
+    let _current = app.data(&mode)?.lock().await;
+    if mode != "live" || progress.authorize().is_err() {
+        return Err(super::CHANGED);
+    }
     let sent = progress.send_if_modified(|job| {
         if !job.active(&mode) || job.run != run || *job.turn.borrow() != Turn::Active {
             return false;
@@ -94,6 +98,48 @@ pub async fn respond(
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
+}
+
+pub(crate) fn is_post(tool: &str) -> bool {
+    tool.rsplit(['.', '/', ':'])
+        .next()
+        .unwrap_or_default()
+        .rsplit("__")
+        .next()
+        == Some("send_post")
+}
+
+// Gate only calls actually presented for approval. The provider retains the
+// original arguments. Never insert or change the prefix on the user's behalf.
+pub(crate) fn post_preview(args: &Value) -> Option<String> {
+    let mut messages = ["message", "text"].into_iter().filter_map(|k| args.get(k));
+    let message = messages.next()?.as_str()?;
+    let body = message.strip_prefix("Агент:")?.trim();
+    let destination = [
+        "channel",
+        "channel_id",
+        "recipient",
+        "user",
+        "user_id",
+        "username",
+        "thread_id",
+        "root_id",
+        "to",
+    ];
+    if messages.next().is_some()
+        || body.is_empty()
+        || body.starts_with("Агент:")
+        || !destination
+            .iter()
+            .any(|key| !text(args, key).trim().is_empty())
+    {
+        return None;
+    }
+    let detail = serde_json::to_string_pretty(args).ok()?;
+    (detail.len() <= 32_768
+        && super::changes::safe_patch(&detail)
+        && super::changes::safe_patch(message))
+    .then_some(detail)
 }
 
 impl Question {
@@ -267,13 +313,40 @@ impl Request {
                 // A plain MCP confirmation can also have an empty schema.
                 // Only expose the option offered by Codex for this tool call.
                 let meta = &p["_meta"];
-                can_always = questions.is_empty()
-                    && meta["codex_approval_kind"] == "mcp_tool_call"
-                    && !text(meta, "tool_name").trim().is_empty()
-                    && meta["persist"]
-                        .as_array()
-                        .is_some_and(|options| options.iter().any(|option| option == "always"));
-                detail.push(p["message"].as_str()?.into());
+                if [meta, p].iter().any(|v| {
+                    ["tool_name", "toolName", "tool"]
+                        .iter()
+                        .any(|k| is_post(text(v, k)))
+                }) {
+                    if !questions.is_empty() {
+                        return None;
+                    }
+                    let mut supplied = [meta, p].into_iter().flat_map(|v| {
+                        [
+                            "tool_arguments",
+                            "tool_args",
+                            "toolArguments",
+                            "arguments",
+                            "input",
+                        ]
+                        .into_iter()
+                        .filter_map(|k| v.get(k))
+                    });
+                    let args = supplied.next()?;
+                    if supplied.next().is_some() {
+                        return None;
+                    }
+                    detail.push("Сверьте адресата и точный текст перед отправкой в чат.".into());
+                    detail.push(post_preview(args)?);
+                } else {
+                    can_always = questions.is_empty()
+                        && meta["codex_approval_kind"] == "mcp_tool_call"
+                        && !text(meta, "tool_name").trim().is_empty()
+                        && meta["persist"]
+                            .as_array()
+                            .is_some_and(|options| options.iter().any(|option| option == "always"));
+                    detail.push(p["message"].as_str()?.into());
+                }
                 ("mcp", format!("Запрос от {}", p["serverName"].as_str()?))
             }
             _ => return None,
@@ -461,7 +534,9 @@ impl Queue {
             let progress = progress.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                progress.send_if_modified(|job| automatic(job, id));
+                if progress.authorize().is_ok() {
+                    progress.send_if_modified(|job| automatic(job, id));
+                }
             });
         }
     }
@@ -597,4 +672,48 @@ fn autopilot_requires_one_unambiguous_non_secret_choice_per_question() {
     q["isSecret"] = json!(false);
     q["options"][0]["label"] = json!("A (Рекомендую)");
     assert!(pick(json!([q])).is_none());
+}
+
+#[test]
+fn chat_posts_require_an_explicit_destination_exact_prefix_and_one_manual_approval() {
+    let mut event = json!({"method":"mcpServer/elicitation/request","params":{
+        "mode":"form","serverName":"chat","message":"Недостоверный предварительный текст",
+        "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"send_post","persist":["always"]},
+        "requestedSchema":{"type":"object","properties":{}}
+    }});
+    let request = |e: &Value| Request::new(e, "", mpsc::channel(1).0);
+    assert!(request(&event).is_none());
+    for unsafe_input in [
+        json!({"message":"Агент: готово"}),
+        json!({"channel":"team","message":"Готово"}),
+        json!({"channel":"team","message":" Агент: готово"}),
+        json!({"channel":"team","message":"Агент: "}),
+        json!({"channel":"team","message":"Агент: Агент: готово"}),
+        json!({"channel":"team","message":"Агент: готово","text":"Другое"}),
+        json!({"channel":"team","message":"Агент: пароль = скрыто"}),
+        json!({"channel":"team","message":"Агент: готово","cookie":String::from("скрыто")}),
+    ] {
+        event["params"]["_meta"]["tool_arguments"] = unsafe_input;
+        assert!(request(&event).is_none());
+    }
+    assert!(is_post("mcp__chat__send_post"));
+    assert!(!is_post("mcp__chat__get_post"));
+    event["params"]["_meta"]["tool_arguments"] =
+        json!({"channel":"team","message":"Агент: готово"});
+    let valid = request(&event).unwrap();
+    assert!(valid.detail.contains("team") && valid.detail.contains("Агент: готово"));
+    assert!(!valid.detail.contains("Недостоверный"));
+    assert!(valid.recommended().is_none());
+    let mut decision = Decision {
+        id: 1,
+        accept: true,
+        always: true,
+        answers: HashMap::new(),
+    };
+    assert!(valid.answer(&decision).is_none());
+    decision.always = false;
+    assert_eq!(
+        valid.answer(&decision),
+        Some(json!({"action":"accept","content":{}}))
+    );
 }

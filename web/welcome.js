@@ -84,7 +84,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   const active = () => dialog.open && root.isConnected && !signal.aborted;
   const envelope = {mode:"live", journal_key:journalKey, agent_version:agentVersion, rev};
   const files = {};
-  let source = label ? "chat" : "journal", days = 7, file, preview, result;
+  let source = label ? "chat" : "journal", days = 14, file, preview, result;
   const nav = setup && get("nav");
   async function reload() {
     const latest = await setup.reload();
@@ -182,7 +182,8 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     const other = batch ? `<details id="welcome-alternatives" ${extrasOpen ? "open" : ""}>
       <summary>Другие способы</summary>` : "";
     show(`${setup ? "" : progress(0)}
-      ${batch ? batch.panel() + periodsMarkup + batch.options() + other : `
+      ${batch ? batch.panel() + periodsMarkup + batch.options() +
+        button("connection", "Расписание сбора переписки", "Clock3", "quiet smallbtn") + other : `
       <h3 tabindex="-1">С чего начнём?</h3>
       <p>Соберите дела в одном журнале. Если у вас есть прежний журнал, начните с файла. Сначала вы увидите, что можно добавить.</p>`}
       <div class="welcome-sources" role="group" aria-label="Откуда загрузить историю">
@@ -195,7 +196,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
           <strong>${label ? esc(label) + " · Упоминания и личные сообщения" : "Источник переписки не подключён"}</strong>
           ${label ? (batch ? "" : periodsMarkup + "<small>Новые обращения попадут во «Входящие».</small>") :
             "<small>Настройте доступ к переписке или выберите файл журнала.</small>"}
-          ${button("connection", "Входящие и подключение", "Radio")}` : `
+          ${batch ? "" : button("connection", "Входящие и подключение", "Radio")}` : `
           <strong>Журнал предыдущей версии</strong>
           <small>Выберите файл live.json с делами, встречами и перепиской. До 32 МиБ. Исходный файл сохранится.</small>
           <input id="welcome-file" type="file" accept=".json,application/json" hidden>
@@ -219,7 +220,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
         get(name).focus();
       };
     }
-    if (fromChat) get("connection").onclick = () => connection();
+    if (batch || fromChat) get("connection").onclick = () => connection();
     batch?.bind();
     if (batch || (fromChat && label)) {
       for (const n of periods) get("days-" + n).onclick = () => {
@@ -269,6 +270,10 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     waiting(true, path === "watch" || path === "poll");
     announce(path === "check" ? "Проверяю учётную запись…" : path === "poll" ? "Проверяю входящие…" : "");
     try {
+      if (path === "status" && setup) {
+        await reload();
+        if (!active()) return;
+      }
       const data = await apiRequest("history/" + path, payload, signal);
       if (!active()) return;
       if (path === "check") {
@@ -279,7 +284,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       label = data.label;
       if (path === "poll" && (data.last?.added || data.last?.closed)) {
         result = data.last;
-        show('<h3 tabindex="-1">Входящие обновлены</h3><p>' + scanReport(data) + '</p>',
+        show('<h3 tabindex="-1">Входящие обновлены</h3><p>' + scanReport(data) + '</p>' + scheduleReport(data),
           button("inbox", "Открыть входящие", "Inbox", "primary"));
         get("inbox").onclick = () => leave("inbox");
         return;
@@ -294,15 +299,64 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   }
 
   let incoming;
+  function at(data, seconds) {
+    if (!seconds) return "—";
+    // Display historical ranges on a single axis with the offset reported
+    // by the server, even if the browser is in another time zone.
+    const offset = /^([+-])(\d{2}):(\d{2})$/.exec(data.offset || "");
+    const shift = offset ? (offset[1] === "-" ? -1 : 1) * (+offset[2]*60 + +offset[3]) : 0;
+    return esc(new Date((seconds + 60*shift)*1000).toLocaleString("ru-RU", {
+      day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:"UTC",
+    }));
+  }
+
   function scanReport(data) {
     const last = data.last;
     if (!last) return "";
-    if (last.error) return esc(last.error);
-    const time = new Date(last.at * 1000).toLocaleString("ru-RU", {timeZone:"Europe/Moscow"});
-    return esc(time) + " МСК · Добавлено " + esc(last.added) + " · Закрыто " + esc(last.closed) +
+    const time = at(data, last.at);
+    if (last.error) return time + " · " + esc(last.error);
+    return time + " · Добавлено " + esc(last.added) + " · Закрыто " + esc(last.closed) +
       (data.pending ? " · Ждут повторной сверки " + esc(data.pending) : "") +
       (last.deferred_checks ? " · Источник ограничил частоту запросов. Сверка ответов отложена." : "") +
-      (last.partial ? " · Источник вернул часть истории. Автозакрытие пропущено." : "");
+      (last.partial ? " · Охват неполный. Автозакрытие пропущено." : "");
+  }
+
+  function scheduleReport(data) {
+    if (!data.enabled) return "";
+    const s = data.schedule;
+    if (!s) return "<small>Прежний режим · каждые 45 секунд. Можно задать часы сбора.</small>";
+    const p = data.progress || {};
+    const range = (from, to) => at(data, from) + " — " + at(data, to);
+    const reasons = new Map([
+      ["own","свои сообщения"], ["group","групповые чаты"], ["threads","список веток"],
+      ["sorting","ошибка разбора Codex, проверьте раздел «Разбор переписки»"],
+      ["attachments","вложения"], ["partial","неполная выдача"], ["replies","ответы в ветках"],
+      ["limit","лимит чтения"], ["cursor","продолжение списка"], ["format","формат ответа"],
+    ]);
+    const gaps = codes => (codes || []).map(code=>reasons.get(code) || "часть данных недоступна").join(", ");
+    const queue = (name, report, empty) => {
+      if (!report?.started) return `<div><dt>${name}</dt><dd>${empty}</dd></div>`;
+      const state = !report.done ? "Чтение не завершено" : report.gaps?.length ? "Есть пропуски" : "Прочитано";
+      return `<div><dt>${name}</dt><dd>${range(report.since, report.started)}
+          <small>${state} · страниц ${esc(report.pages)}
+          ${report.remaining ? " · осталось запросов " + esc(report.remaining) : ""}
+          ${report.gaps?.length ? " · " + gaps(report.gaps) : ""}</small></dd></div>`;
+    };
+    return `<section class="welcome-source welcome-coverage" aria-label="Расписание и охват переписки">
+      <strong>${esc(s.start)}–${esc(s.end)} · каждые ${esc(s.interval)} мин · UTC${esc(data.offset)}</strong>
+      <small>Последняя автоматическая проверка · ${p.auto_at ? at(data,p.auto_at) : "ещё не было"}</small>
+      <dl>
+        ${queue("Новые",p.current,"Ожидают первого запуска")}
+        ${queue("История",p.history,p.from < p.to ? range(p.from,p.to) + " · в очереди" : "Нет ожидающих периодов")}
+      </dl>
+      ${p.history && p.from < p.to ? `<small>Осталось в истории · ${range(p.from,p.to)}</small>` : ""}
+      ${p.gap_count ? `<details><summary>Периоды с пропусками · ${esc(p.gap_count)}</summary>
+        <ul>${(p.gaps || []).slice().reverse().map(gap=>
+          `<li>${range(gap.since,gap.until)} · ${gaps(gap.reasons)}</li>`).join("")}</ul>
+        <small>Показаны последние 40 периодов. Проверьте подключение и повторите загрузку нужных дней.</small>
+      </details>` : ""}
+      ${s.goal ? `<small>Цель ${sortInbox ? "для Codex" : "(разбор Codex выключен)"} · ${esc(s.goal)}</small>` : ""}
+    </section>`;
   }
 
   function renderConnection(data) {
@@ -311,12 +365,14 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       data.enabled ? "Сбор включён" : "Сбор отключён";
     show(`<h3 tabindex="-1">Входящие и подключение</h3>
       <p>${esc(label || "Источник не подключён")} · ${state}</p>
-      ${data.last ? `<small>${scanReport(data)}</small>` : ""}
+      ${scheduleReport(data)}
+      ${data.last ? `<small>Последний сбор · ${scanReport(data)}</small>` : ""}
       <div class="welcome-source">
-        <strong>Профиль переписки</strong>
-        <small>В домашней папке откройте <code>.config/dispatcher/history.json</code>. Укажите название в <code>label</code>, абсолютный путь к программе MCP в <code>command</code>, список аргументов в <code>args</code> и префикс HTTPS-ссылок на сообщения с «/» на конце в <code>links</code>.</small>
-        <small>Проверка обращается только к учётной записи. Пароли и токены в профиль не добавляйте.</small>
-        ${button("check", "Проверить подключение", "Radio")}
+        <details ${label ? "" : "open"}><summary>Профиль переписки</summary>
+        <small>В домашней папке откройте <code>.config/dispatcher/history.json</code>. Укажите название в <code>label</code>, абсолютный путь к программе MCP в <code>command</code>, список аргументов в <code>args</code> и префикс HTTPS-ссылок на сообщения с «/» на конце в <code>links</code>.</small></details>
+        <small>Для настройки проверим учётную запись. Пароли и токены в профиль не добавляйте.</small>
+        <div class="row wrap">${button("check", data.enabled ? "Изменить расписание" : "Проверить подключение", "Radio")}
+        ${data.enabled ? button("refresh", "Обновить статус", "RefreshCw", "smallbtn") : ""}</div>
       </div>
       ${data.enabled ? `<small>Закрытие по ответу · ${data.close_replies ? "включено" : "выключено"}.
           Закрытие по отзыву · ${data.close_withdrawn ? "включено" : "выключено"}.</small>` : ""}`,
@@ -325,30 +381,60 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       (data.enabled && !data.paused ? button("poll", "Собрать сейчас", "Inbox", "primary") : ""));
     get("back").onclick = start;
     get("check").onclick = () => connection("check");
-    if (data.enabled) get("disable").onclick = () => connection("watch", {
-      context:envelope, version:data.version, enabled:false, confirmed:false, close_replies:false, close_withdrawn:false,
-    });
+    if (data.enabled) {
+      get("refresh").onclick = () => connection();
+      get("disable").onclick = () => connection("watch", {
+        context:envelope, version:data.version, enabled:false, confirmed:false, close_replies:false, close_withdrawn:false,
+      });
+    }
     if (get("poll")) get("poll").onclick = () => connection("poll");
   }
 
   function setupPolling({account,verification}) {
     const toggle = (id, caption, checked) =>
       `<label><input type="checkbox" id="welcome-${id}" ${checked ? "checked" : ""}>${caption}</label>`;
-    show(`<h3 tabindex="-1">Источник доступен</h3>
+    const s = incoming.schedule || {start:"09:00",end:"21:00",interval:30,days:14,goal:""};
+    const values = (list, unit, current) => list.map(value =>
+      `<option value="${value}" ${value===current ? "selected" : ""}>${value} ${unit}</option>`).join("");
+    show(`<h3 tabindex="-1">Расписание сбора переписки</h3>
       <p>${esc(label)} · <bdi>${esc(account)}</bdi></p>
+      <div class="welcome-source">
+        <strong>Ежедневно${incoming.offset ? " · UTC" + esc(incoming.offset) : ""}</strong>
+        <div class="welcome-timetable">
+          <label>Начало<input id="welcome-start" type="time" required value="${esc(s.start)}"></label>
+          <label>Конец<input id="welcome-end" type="time" required value="${esc(s.end)}"></label>
+          <label>Интервал<select id="welcome-interval">${values([5,10,15,30,60,120],"мин",s.interval)}</select></label>
+          <label>История<select id="welcome-depth">${values([7,14,30],"дней",s.days)}</select></label>
+        </div>
+        <small>Пока Диспетчер открыт в режиме действий, сначала проверяются новые сообщения, затем история по дням. Входящие сохраняются сразу. Сообщения не отправляются.</small>
+        ${sortInbox ? `<label>Цель для приоритета · необязательно
+          <input id="welcome-goal" type="text" maxlength="240" value="${esc(s.goal)}" placeholder="Например, подготовить открытие филиала" aria-describedby="welcome-goal-note"></label>
+          <small id="welcome-goal-note">Цель и отрывки сообщений будут переданы Codex для разбора входящих. Не вставляйте ссылки и личные данные.</small>` :
+          "<small>Чтобы указать цель для приоритета, выберите Codex в настройке «Разбор входящих».</small>"}
+      </div>
       <div class="welcome-source welcome-watch">
-        <strong>Фоновый сбор каждые 45 секунд</strong>
-        <small>В режиме действий Диспетчер проверяет упоминания и личные сообщения. Учётная запись закрепится за этим журналом. Сообщения не отправляются.</small>
         ${toggle("close-replies", "Закрывать дела после моего ответа", incoming.close_replies)}
         ${toggle("close-withdrawn", "Закрывать отозванные обращения", incoming.close_withdrawn)}
-        <small>Дело закроется после двух совпавших проверок. ${sortInbox ? "Codex сверит ваш ответ с вопросом в ветке или личном диалоге. Если вы обещали что-то сделать, дело останется открытым." : "Для ответа нужен сохранённый черновик или ссылка из дела. Сверку решений без черновика можно включить в настройке «Разбор входящих»."}</small>
+        <small>Дело закроется после двух совпавших проверок. ${sortInbox ? "Codex сверит ваш ответ с вопросом. Если вы обещали что-то сделать, дело останется открытым." : "Для ответа нужен сохранённый черновик или ссылка из дела."}</small>
       </div>`,
-      button("back", "Назад", "ArrowLeft", "quiet") + button("enable", "Подтвердить и включить", "Play", "primary"));
+      button("back", "Назад", "ArrowLeft", "quiet") + button("enable", incoming.enabled ? "Сохранить расписание" : "Подтвердить и включить", "Play", "primary"));
     get("back").onclick = () => renderConnection(incoming);
-    get("enable").onclick = () => connection("watch", {
-      context:envelope, version:incoming.version, verification, confirmed:true, enabled:true,
-      close_replies:!!get("close-replies").checked, close_withdrawn:!!get("close-withdrawn").checked,
-    });
+    get("enable").onclick = () => {
+      const start = get("start").value, end = get("end").value, interval = Number(get("interval").value);
+      const minute = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? +v.slice(0,2)*60 + +v.slice(3) : NaN;
+      const span = minute(end) - minute(start);
+      if (!Number.isFinite(span) || span < 0 || span % interval !== 0) {
+        announce("Выберите конец не раньше начала и с целым числом интервалов. Например, с 09:00 до 21:00 каждые 30 минут.", true);
+        get("end").focus();
+        return;
+      }
+      const goal = sortInbox ? get("goal").value.trim() : s.goal || "";
+      return connection("watch", {
+        context:envelope, version:incoming.version, verification, confirmed:true, enabled:true,
+        schedule:{start,end,interval,days:Number(get("depth").value),goal},
+        close_replies:!!get("close-replies").checked, close_withdrawn:!!get("close-withdrawn").checked,
+      });
+    };
   }
 
   function continuation({data, automatic, blocked}) {
@@ -534,7 +620,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
         <strong>Сроки и важность из переписки · ${planned.length}</strong>
         <small>Проверьте подсказки. Обращения останутся во «Входящих», пока вы не возьмёте их в работу.</small>
         ${rows.map((item, index) => {
-          const deadline = item.due ? item.due.split("-").reverse().join(".") + (item.clock ? " · " + item.clock + " МСК" : "") : "Без срока";
+          const deadline = item.due ? item.due.split("-").reverse().join(".") + (item.clock ? " · " + item.clock : "") : "Без срока";
           return `<div class="welcome-plan-row">
             <div><bdi id="welcome-title-${offset + index}">${esc(item.title)}</bdi>
               <small>${esc(deadline)}${item.star ? " · Важное" : ""}</small></div>
@@ -566,7 +652,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       <p><bdi>${esc(item.title)}</bdi></p>
       <div class="formrow">
         <label>Срок<input type="date" id="welcome-due" min="1900-01-01" max="2200-12-31" value="${esc(item.due)}"></label>
-        <label>Время, МСК<input type="time" id="welcome-clock" value="${esc(item.clock)}"></label>
+        <label>Местное время<input type="time" id="welcome-clock" value="${esc(item.clock)}"></label>
       </div>
       <div class="row between wrap">
         <label class="choice"><input type="checkbox" id="welcome-star" ${item.star ? "checked" : ""}>Важное</label>

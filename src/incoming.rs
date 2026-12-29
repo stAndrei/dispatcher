@@ -1,9 +1,14 @@
 //! Read-only message source. The local profile is the only source
 //! of the executable, arguments and permalink prefix. Polling requires explicit consent.
+mod checkpoint;
 pub(crate) mod confirm;
 pub(crate) mod decision;
 mod intent;
 mod obligations;
+mod survey;
+pub(crate) use checkpoint::{
+    Coverage, Progress, clear_checkpoints, save_checkpoint, watcher_batch,
+};
 pub(crate) use obligations::legacy_intent;
 mod plan;
 pub(crate) mod proof;
@@ -38,7 +43,7 @@ const FRAME_LIMIT: u64 = 2 * 1024 * 1024;
 const PAGE_LIMIT: usize = 120;
 const CARD_LIMIT: usize = 3000;
 
-#[derive(Deserialize, PartialEq, Clone)]
+#[derive(Deserialize, PartialEq, Clone, Hash)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     command: PathBuf,
@@ -111,6 +116,7 @@ pub fn label() -> Option<String> {
 }
 
 pub struct Batch {
+    pub coverage: Coverage,
     pub tasks: Vec<Task>,
     // Ephemeral input for the classifier. Never serialize it into a task.
     pub context: HashMap<String, Vec<(bool, String)>>,
@@ -184,6 +190,7 @@ fn throttled(msg: &Value) -> bool {
 }
 
 pub(crate) struct Peer {
+    advertises_tools: bool,
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -209,13 +216,14 @@ impl Peer {
             .spawn()
             .map_err(|_| upstream(PROFILE))?;
         let mut server = Self {
+            advertises_tools: false,
             input: child.stdin.take().ok_or_else(|| upstream(ACCESS))?,
             output: BufReader::new(child.stdout.take().ok_or_else(|| upstream(ACCESS))?),
             child,
             id: 0,
             retry_after: Duration::from_secs(60),
         };
-        server
+        let handshake = server
             .rpc(
                 "initialize",
                 json!({
@@ -224,6 +232,7 @@ impl Peer {
                 }),
             )
             .await?;
+        server.advertises_tools = handshake["capabilities"]["tools"].is_object();
         server
             .send(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))
             .await?;
@@ -244,6 +253,7 @@ impl Peer {
                     | "search_posts"
                     | "get_channel_posts"
                     | "get_thread"
+                    | "list_threads"
                     | "list_events"
             );
         self.id += 1;
@@ -351,6 +361,7 @@ fn summary(text: &str) -> String {
 }
 
 struct Scan {
+    survey: survey::Survey,
     context: obligations::Context,
     profile: Profile,
     uid: String,
@@ -363,8 +374,28 @@ struct Scan {
     found: Vec<(i64, Task)>,
     partial: bool,
 }
+// Native post ids never contain a dot. All components of a split request
+// share its source link and any earlier whole-post dismissal.
+pub(crate) fn post_key(id: &str) -> &str {
+    if let Some((post, key)) = id.split_once('.')
+        && post.starts_with("post-")
+        && key.len() == 16
+        && key.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        post
+    } else {
+        id
+    }
+}
+
 impl Scan {
-    fn message(&mut self, row: &Value, users: &[Value], intent: intent::Intent) -> Option<()> {
+    fn message(
+        &mut self,
+        row: &Value,
+        users: &[Value],
+        intent: intent::Intent,
+        direct: bool,
+    ) -> Option<()> {
         let created = timestamp(row, "create_at")?;
         if created > Utc::now().timestamp() + 60 {
             return None;
@@ -380,12 +411,54 @@ impl Scan {
             .iter()
             .find(|u| u["id"] == from)
             .unwrap_or(&Value::Null);
-        if self.found.len() >= CARD_LIMIT {
-            return None;
-        }
-        if !self.posts.insert(id.into()) {
+        if self.posts.contains(id) {
             return Some(());
         }
+        let sent = DateTime::parse_from_rfc3339(field(row, "create_at")).ok()?;
+        let mut actions = if intent != Intent::Review
+            && row["message_truncated"] != true
+            && text.chars().count() <= 280
+            && safe_patch(text)
+        {
+            intent::actions(text, &self.mention[1..], from == self.uid, direct)
+        } else {
+            vec![]
+        };
+        // The thread may have promoted a single request to a promise.
+        // Its original excerpt is also required for later reply verification.
+        let split = actions.len() > 1;
+        if !split {
+            actions = vec![(text, intent)];
+        }
+        if self.found.len() + actions.len() > CARD_LIMIT {
+            return None;
+        }
+        self.posts.insert(id.into());
+        let mut keys = HashSet::new();
+        for (text, intent) in actions {
+            let mut task = self.card(user, id, text, intent, sent);
+            if split {
+                task.id.push_str(&format!(
+                    ".{:016x}",
+                    intent::action_key(text, &self.mention)
+                ));
+            }
+            if keys.insert(task.id.clone()) {
+                self.found.push((created, task));
+            }
+        }
+        Some(())
+    }
+
+    fn card(
+        &self,
+        user: &Value,
+        id: &str,
+        text: &str,
+        intent: intent::Intent,
+        sent: DateTime<chrono::FixedOffset>,
+    ) -> Task {
+        use intent::Intent;
         let excerpt = summary(text);
         let title: String = excerpt
             .replace(&self.mention, "")
@@ -425,7 +498,6 @@ impl Scan {
             .into(),
             ..Task::default()
         };
-        let sent = DateTime::parse_from_rfc3339(field(row, "create_at")).ok()?;
         task.status = if intent == Intent::Review { 5 } else { 7 };
         task.edited = sent.to_rfc3339();
         let full = field(user, "full_name");
@@ -437,11 +509,7 @@ impl Scan {
         if safe_patch(&display) && !display.chars().any(char::is_control) {
             task.author_display = display.trim().chars().take(100).collect();
         }
-        if intent != Intent::Review
-            && row["message_truncated"] != true
-            && text.chars().count() <= 280
-            && safe_patch(text)
-        {
+        if intent != Intent::Review && text.chars().count() <= 280 && safe_patch(text) {
             plan::suggest(&mut task, text, sent, crate::model::today());
             if intent == Intent::Request {
                 proof::classify(&mut task, self.mention.trim_start_matches('@'));
@@ -450,98 +518,7 @@ impl Scan {
                 }
             }
         }
-        self.found.push((created, task));
-        Some(())
-    }
-
-    fn page(&mut self, tool: &'static str, mut args: Value, page: Value) -> Result<()> {
-        if tool == "get_thread" {
-            if self.thread(&args, &page).is_none() {
-                self.partial = true
-            }
-            return Ok(());
-        }
-        self.partial |= page["partial"] == true
-            || page["truncated"] == true
-            || (page["has_more"] == true && field(&page, "next_cursor").is_empty());
-        let dialogs = tool == "find_channels";
-        let key = if dialogs { "channels" } else { "posts" };
-        let rows = match page.get(key) {
-            Some(Value::Array(rows)) => rows.as_slice(),
-            Some(Value::Null) => &[],
-            _ => return Err(upstream(FORMAT)),
-        };
-        let users = page["users"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let mut older = false;
-        for row in rows {
-            if self.found.len() >= CARD_LIMIT || self.channels.len() >= CARD_LIMIT && dialogs {
-                self.partial = true;
-                break;
-            }
-            if dialogs {
-                if row["type"] != "direct" || row["is_archived"] == true {
-                    continue;
-                }
-                let id = field(row, "id");
-                if !valid_id(id) {
-                    self.partial = true;
-                    continue;
-                }
-                let new = self.channels.insert(id.into());
-                if timestamp(row, "last_post_at").is_some_and(|t| t < self.since) {
-                    older = true;
-                } else if new {
-                    self.pages
-                        .push_back(("get_channel_posts", json!({"channel":id,"limit":30})));
-                }
-            } else {
-                older |= timestamp(row, "create_at").is_some_and(|t| t < self.since);
-                if self.context.sort_inbox
-                    && tool == "search_posts"
-                    && self.channels.contains(field(row, "channel_id"))
-                {
-                    // The DM page has the surrounding messages, including
-                    // unmentioned owner replies missing from search results.
-                    continue;
-                }
-                if self
-                    .consider(row, users, tool == "get_channel_posts")
-                    .is_none()
-                {
-                    self.partial = true;
-                }
-            }
-        }
-        if self.context.sort_inbox && tool == "get_channel_posts" {
-            self.direct_context(field(&args, "channel"), rows, users, &page);
-        }
-        // The connector orders pages newest first. Keep paging mentions
-        // alongside direct dialogs instead of exhausting a single long chat.
-        if !older && !page["next_cursor"].is_null() {
-            let cursor = field(&page, "next_cursor");
-            if cursor.is_empty() && page["next_cursor"].is_string() {
-                return Ok(());
-            }
-            if cursor.is_empty()
-                || cursor.len() > 2048
-                || cursor.chars().any(char::is_control)
-                || args["next"] == cursor
-            {
-                self.partial = true;
-                return Ok(());
-            }
-            args["next"] = json!(cursor);
-            let at = if tool == "search_posts" {
-                self.pages.len().min(1)
-            } else {
-                self.pages.len()
-            };
-            self.pages.insert(at, (tool, args));
-        }
-        Ok(())
+        task
     }
 }
 
@@ -707,11 +684,20 @@ fn period(days: u8) -> Result<DateTime<Utc>> {
         return Err(invalid("Выберите сегодня, 7, 14 или 30 дней."));
     }
     let since = if days == 0 {
-        crate::model::today()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            - chrono::Duration::hours(3)
+        let today = crate::model::today();
+        let mut low = Utc::now().timestamp() - 48 * 3600;
+        let mut high = Utc::now().timestamp();
+        // Find the first instant of this local date, including DST shifts.
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            let stamp = DateTime::from_timestamp(mid, 0).ok_or_else(|| upstream(FORMAT))?;
+            if crate::model::local_time(stamp).date_naive() < today {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        DateTime::from_timestamp(high, 0).ok_or_else(|| upstream(FORMAT))?
     } else {
         Utc::now() - chrono::Duration::days(days.into())
     };
@@ -724,10 +710,13 @@ pub(crate) async fn since_time(
 ) -> Result<(Batch, Session)> {
     let p = profile().ok_or_else(|| upstream(PROFILE))?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let session = timeout_at(deadline, Session::open(&p, expected))
+    let mut session = timeout_at(deadline, Session::open(&p, expected))
         .await
         .map_err(|_| upstream(TIMEOUT))??;
-    let scan = new_scan(p, session.uid.clone(), &session.account, since, sort_inbox)?;
+    let mut scan = new_scan(p, session.uid.clone(), &session.account, since, sort_inbox)?;
+    timeout_at(deadline, scan.expand(&mut session.peer))
+        .await
+        .map_err(|_| upstream(TIMEOUT))??;
     collect(scan, session, deadline).await
 }
 
@@ -743,6 +732,7 @@ fn new_scan(
         .pred_opt()
         .ok_or_else(|| upstream(FORMAT))?;
     let mut scan = Scan {
+        survey: Default::default(),
         context: Default::default(),
         profile: p,
         uid,
@@ -801,6 +791,7 @@ pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
                     } else {
                         let mut next = new_scan(p.clone(), uid, &account, since, sort_inbox)?;
                         next.context.keep_review = true;
+                        next.expand(&mut peer).await?;
                         scan = Some(next);
                     }
                     verified = true;
@@ -831,6 +822,7 @@ pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
                             return Err(upstream(PROFILE));
                         }
                         save(Batch {
+                            coverage: s.coverage(),
                             context: std::mem::take(&mut s.context.messages),
                             direct: s.channels.clone(),
                             tasks: s.found[first..]
@@ -977,6 +969,7 @@ async fn collect(
     let partial = scan.partial || !scan.pages.is_empty();
     let deferred = pause > Duration::from_secs(300);
     let direct = scan.channels.clone();
+    let coverage = scan.coverage();
     let (tasks, context, continuation) =
         if !deferred && !scan.pages.is_empty() && scan.found.len() < CARD_LIMIT {
             let tasks = scan.found.iter().map(|(_, t)| t.clone()).collect();
@@ -997,6 +990,7 @@ async fn collect(
             )
         };
     let batch = Batch {
+        coverage,
         tasks,
         context,
         direct,

@@ -75,7 +75,9 @@ impl App {
             return Err(failure());
         }
         if rev != current.rev {
-            *current = self.db.load(mode).map_err(|_| failure())?;
+            let next = self.db.load(mode).map_err(|_| failure())?;
+            self.chats.invalidate_changed(mode, current, &next, None);
+            *current = next;
         }
         Ok(())
     }
@@ -146,6 +148,7 @@ async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<V
         result.0["team"] = team::view(&app, &data.owner)?;
         result.0["evidence_profiles"] = json!(sources::evidence::profile_count());
         result.0["pinned_projects"] = json!(app.db.pinned_projects()?);
+        result.0["reminders"] = history::reminders::view(&app, &data)?;
         result.0["history_label"] = json!(incoming::label());
         history::batch::describe(&app, &data, &mut result.0);
         result.0["reply_candidates"] = json!(incoming::confirm::available(&app, &data)?);
@@ -251,6 +254,11 @@ enum Action {
         id: String,
         status: u8,
     },
+    Materials {
+        id: String,
+        preparation: Option<String>,
+        summary: Option<String>,
+    },
     Notes {
         id: String,
         notes: String,
@@ -352,7 +360,10 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
     if mode == "live" {
         let changes_data = matches!(
             req.action,
-            Action::Route { .. } | Action::CompleteStep { .. } | Action::ResolveQuestions { .. }
+            Action::Route { .. }
+                | Action::CompleteStep { .. }
+                | Action::ResolveQuestions { .. }
+                | Action::Materials { .. }
         );
         if (changes_data || chat_id.is_some())
             && (req
@@ -594,6 +605,9 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             t.title = title.trim().into();
             t.step = step.trim().into();
             t.tag = tag;
+            if t.due != due {
+                t.auto_due = false;
+            }
             t.due = due;
             if let Some(info) = &details {
                 if status == 2 && !info.owner.is_empty() && info.owner != t.details.owner {
@@ -637,6 +651,29 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             }
             d.task(&id).map_err(invalid)?.record(status)
         }
+        Action::Materials {
+            id,
+            preparation,
+            summary,
+        } => {
+            let meeting = d
+                .meetings
+                .iter_mut()
+                .find(|m| m.id == id && !m.hidden)
+                .ok_or_else(|| invalid("Выберите актуальную встречу."))?;
+            let (field, text) = match (preparation, summary) {
+                (Some(text), None) => (&mut meeting.preparation, text),
+                (None, Some(text)) => (&mut meeting.summary, text),
+                _ => return Err(invalid("Обновите отдельно подготовку или итоги.")),
+            };
+            if text.trim().is_empty()
+                || text.chars().count() > 12000
+                || !chat::changes::safe_patch(&text)
+            {
+                return Err(invalid("Проверьте объём и содержание материалов."));
+            }
+            *field = text;
+        }
         Action::Notes { id, notes, outcome } => {
             let e = d
                 .meetings
@@ -669,6 +706,14 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             .await
             .map_err(|_| upstream("Время ожидания агента истекло"))?
             .map_err(upstream)?;
+            let mut current = store.lock().await;
+            app.refresh(&mode, &mut current)?;
+            if current.owner != d.owner || !current.tasks.contains(t) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Дело изменилось. Запросите варианты заново.",
+                ));
+            }
             return Ok(Json(json!({"options":options})));
         }
         Action::Ask {
@@ -684,17 +729,17 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
             }
             if mode == "live" && !app.agent.read_only() {
                 team::available(&app, &d.owner, &id)?;
+                if background {
+                    app.chats.check_retry(&d, &id, &text)?;
+                }
             }
-            if !recent.is_empty() {
-                if mode != "live"
+            if !recent.is_empty()
+                && (mode != "live"
                     || !app.agent.read_only()
                     || recent.len() > 4
-                    || recent.iter().flatten().any(|s| s.len() > 32768)
-                {
-                    return Err(invalid("Обновите временный чат."));
-                }
-                // This copy is only passed to the read-only turn. It is never committed.
-                d.task(&id).map_err(invalid)?.messages.extend(recent);
+                    || recent.iter().flatten().any(|s| s.len() > 32768))
+            {
+                return Err(invalid("Обновите временный чат."));
             }
             let guard = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
             let selection = app
@@ -709,7 +754,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                 d,
                 Some(text),
                 background.then_some(workflow),
-                voice,
+                chat::Conversation { voice, recent },
                 selection,
             )
             .await;
@@ -722,7 +767,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                 .unwrap()
                 .snapshot(req.selection_version)?;
             drop(cur);
-            return chat::start(app, guard, d, None, None, false, selection).await;
+            return chat::start(app, guard, d, None, None, Default::default(), selection).await;
         }
     }
     commit(&app, &mode, &mut cur, d)?;
@@ -753,19 +798,16 @@ fn commit_with(
         }
     }
     d.rev += 1;
-    let completion = finished.map(|run| {
-        let progress = app.chats.get(run);
-        let job = progress.as_ref().map(|p| p.borrow());
-        storage::Completion {
-            run,
-            question: job.as_ref().map(|j| j.last_question),
-            team: job.map(|j| j.team.clone()).unwrap_or_default(),
-        }
-    });
+    let completion = finished
+        .map(|run| app.chats.completion(mode, run))
+        .transpose()?;
     app.db
         .save(mode, cur, &d, requests, completion)
         .map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
+                if finished.is_some() {
+                    return chat::CHANGED;
+                }
                 return (
                     StatusCode::CONFLICT,
                     "Фоновое задание обновило журнал. Обновите страницу и повторите изменение.",
@@ -776,6 +818,7 @@ fn commit_with(
                 "Не удалось записать журнал",
             )
         })?;
+    app.chats.invalidate_changed(mode, cur, &d, finished);
     if mode == "live" {
         retro::changes(&app.db, cur, &d);
     }
@@ -890,6 +933,8 @@ async fn serve() -> io::Result<()> {
         .route("/api/history/confirm-reply",post(incoming::confirm::confirm))
         .route("/api/priorities",post(priorities::save))
         .route("/api/welcome",post(finish_welcome))
+        .route("/api/history/reminders",post(history::reminders::acknowledge))
+        .route("/api/history/decisions",post(history::reminders::history))
         .route("/api/history/preview",post(history::preview).layer(axum::extract::DefaultBodyLimit::max(129 * 1024 * 1024)))
         .route("/api/history/triage",post(history::triage::command))
         .route("/api/history/batch",get(history::batch::summary).post(history::batch::command))

@@ -158,12 +158,14 @@ pub async fn ask(
     };
     let guide = context::GUIDE;
     let policy = if let Some(p) = live {
+        p.authorize()?;
         let discussion = chat::workflow::prepare(t, selection, p).await;
+        p.authorize()?;
         let browser = p.borrow().browser.name();
         context::add_working_details(&mut context, t);
         let workflow = chat::workflow::instructions(p);
         format!(
-            "Выполни поручение и проверь результат. Если просят совет, только ответь. Сначала MCP, затем API. Для Confluence только MCP. Если API не хватает, работай в фоне только через {browser}, без управления экраном. Не обходи отказ в доступе и не меняй журнал. Отправка, публикация, смена прав и необратимые действия требуют явного поручения пользователя. Автопилот прав не даёт. {workflow} {discussion}"
+            "Выполни поручение и проверь результат. Если просят совет, только ответь. Сначала MCP, затем API. Для Confluence только MCP. Если API не хватает, работай в фоне только через {browser}, без управления экраном. Не обходи отказ в доступе и не меняй журнал. Отправка, публикация, смена прав и необратимые действия требуют явного поручения пользователя. Автопилот прав не даёт. Для отправки в чат сверь адресата, канал, ветку и точный текст с явным разрешением пользователя. Сообщение должно начинаться ровно с «Агент:». При расхождении покажи черновик и запроси согласие на итоговый текст. Не передавай секреты. Если результат отправки неизвестен, сначала проверь его без повторной отправки. {workflow} {discussion}"
         )
     } else {
         "Только анализ или черновик. Без команд, обращений к сервисам и изменений.".into()
@@ -190,6 +192,11 @@ pub async fn ask(
             cmd.current_dir(dir);
         }
         cmd.args(["app-server", "--stdio", "-c", "notify=[]"]);
+        if selection.harness == Harness::O3Codex {
+            // Load the profile's configured MCP plugins for live work only.
+            // Keep consult() isolated and the launcher's approval policy intact.
+            cmd.args(["-c", "features.plugins=true"]);
+        }
         // The optional launcher owns its process policy and refuses overrides.
         // Session::open still requires confirmation of workspace isolation,
         // restricted network access and manual approvals before sending text.

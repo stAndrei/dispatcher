@@ -17,6 +17,7 @@ jobs:
           persist-credentials: false
       - name: Check tracked files and history
         run: |
+          python3 -I scripts/product.py audit
           python3 -I scripts/privacy.py --history
           python3 -I -m unittest discover -s tests -p '*_test.py'
       - name: Scan commits with Gitleaks

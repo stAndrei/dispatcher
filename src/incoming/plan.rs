@@ -8,6 +8,15 @@ pub(super) fn suggest(
     created: DateTime<FixedOffset>,
     today: NaiveDate,
 ) {
+    let sent = crate::model::local_time(created.to_utc()).date_naive();
+    suggest_on(task, source, sent, today);
+    // A later promise can add a deadline to the original request while
+    // preserving the star already inferred from that request.
+    task.auto_due = !task.due.is_empty();
+    task.auto_star |= task.details.star;
+}
+
+fn suggest_on(task: &mut Task, source: &str, sent: NaiveDate, today: NaiveDate) {
     let text = super::intent::prose(source);
     let tokens: Vec<_> = text
         .split_whitespace()
@@ -39,10 +48,24 @@ pub(super) fn suggest(
                 .iter()
                 .any(|w| matches!(*w, "насколько" | "сколь" | "как"))
     });
-    let sent = created
-        .with_timezone(&FixedOffset::east_opt(10800).unwrap())
-        .date_naive();
-    if let Some((due, clock)) = deadline(&words, sent, task.details.star) {
+    // An action in one sentence does not make the date of a meeting in
+    // another sentence its deadline. Only explicit deadline markers can
+    // stand on their own. Do not guess between two different suggestions.
+    let mut candidate = None;
+    for sentence in text.split(['\n', '!', '?', ';']) {
+        let words: Vec<_> = sentence
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '@')))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if let Some(date) = deadline(&words, sent) {
+            if candidate.as_ref().is_some_and(|old| old != &date) {
+                return;
+            }
+            candidate = Some(date);
+        }
+    }
+    if let Some((due, clock)) = candidate {
         task.due = due.to_string();
         task.details.clock = clock;
         task.details.star |= due <= today;
@@ -50,32 +73,41 @@ pub(super) fn suggest(
 }
 
 fn request_word(word: &str) -> bool {
-    matches!(
-        word,
-        "прошу" | "нужно" | "нужен" | "нужна" | "надо" | "можешь" | "можете" | "жду"
-    ) || matches!(
-        word.strip_suffix("те").unwrap_or(word),
-        "пришли"
-            | "ответь"
-            | "проверь"
-            | "сделай"
-            | "согласуй"
-            | "подготовь"
-            | "отправь"
-            | "дай"
-            | "скинь"
-            | "подтверди"
-            | "посмотри"
-            | "напиши"
-            | "добавь"
-            | "заполни"
-            | "обнови"
-            | "подпиши"
-    )
+    super::intent::promise_word(word)
+        || matches!(
+            word,
+            "прошу"
+                | "нужно"
+                | "нужен"
+                | "нужна"
+                | "надо"
+                | "можешь"
+                | "можете"
+                | "жду"
+        )
+        || matches!(
+            word.strip_suffix("те").unwrap_or(word),
+            "пришли"
+                | "ответь"
+                | "проверь"
+                | "сделай"
+                | "согласуй"
+                | "подготовь"
+                | "отправь"
+                | "дай"
+                | "скинь"
+                | "подтверди"
+                | "посмотри"
+                | "напиши"
+                | "добавь"
+                | "заполни"
+                | "обнови"
+                | "подпиши"
+        )
 }
 
-fn deadline(words: &[&str], sent: NaiveDate, urgent: bool) -> Option<(NaiveDate, String)> {
-    let mut request = urgent;
+fn deadline(words: &[&str], sent: NaiveDate) -> Option<(NaiveDate, String)> {
+    let mut request = false;
     for (i, w) in words.iter().enumerate() {
         if request_word(w) {
             if words[..i].ends_with(&["не"]) {
@@ -225,13 +257,12 @@ mod tests {
     use super::*;
 
     fn card(message: &str) -> Task {
-        // 22 December in Moscow. The history is imported two days later.
-        let sent = DateTime::parse_from_rfc3339("2026-12-21T22:01:00Z").unwrap();
+        let sent = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
         let mut task = Task {
             excerpt: message.to_owned(),
             ..Task::default()
         };
-        suggest(
+        suggest_on(
             &mut task,
             message,
             sent,
@@ -241,8 +272,45 @@ mod tests {
     }
 
     #[test]
-    fn dates_are_relative_to_the_message_in_moscow() {
+    fn message_date_in_tokyo() {
+        // Time zone changes must stay inside isolated processes. In the
+        // second case local time and an explicit setting deliberately differ.
+        if std::env::var_os("DISPATCHER_DATE_TEST_CHILD").is_none() {
+            for explicit in [false, true] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", "incoming::plan::tests::message_date_in_tokyo"])
+                    .env("DISPATCHER_DATE_TEST_CHILD", "1")
+                    .env_remove("DISPATCHER_TIMEZONE")
+                    .env("TZ", if explicit { "UTC" } else { "Asia/Tokyo" });
+                if explicit || cfg!(windows) {
+                    child.env("DISPATCHER_TIMEZONE", "Asia/Tokyo");
+                }
+                assert!(child.status().unwrap().success());
+            }
+            return;
+        }
+        for time in ["2026-11-16T16:30:00Z", "2026-11-16T23:30:00Z"] {
+            let mut task = Task::default();
+            let sent = DateTime::parse_from_rfc3339(time).unwrap();
+            suggest(&mut task, "Я пришлю отчёт завтра", sent, sent.date_naive());
+            assert_eq!(task.due, "2026-11-18");
+            assert!(task.details.clock.is_empty());
+        }
+    }
+
+    #[test]
+    fn dates_are_relative_to_the_local_message_date() {
         for (message, due, clock, star) in [
+            ("Я пришлю смету завтра", "2026-12-23", "", true),
+            (
+                "Завтра до 15:00 я пришлю отчёт",
+                "2026-12-23",
+                "15:00",
+                true,
+            ),
+            ("Сделаю завтра", "2026-12-23", "", true),
+            ("Согласую документ до 2026-11-17", "2026-11-17", "", true),
             ("Сегодня пришли расчёт", "2026-12-22", "", true),
             (
                 "Сегодня пришли расчёт до 17:00",
@@ -286,6 +354,11 @@ mod tests {
             "Это критично?",
             "В отпуске до 25.12",
             "До завтра!",
+            "Пришли протокол. Завтра встреча",
+            "Завтра встреча. Пришли протокол",
+            "Пришли протокол; завтра встреча в 13:00",
+            "Пришли протокол сегодня. Срок завтра",
+            "Я пришлю расчёт. Завтра меня нет",
             "Сегодня отправил отчёт",
             "Проверь отчёт за 22.12.2026",
             "Ответь сегодня или завтра",

@@ -5,6 +5,10 @@ use super::{
 };
 
 pub(crate) fn candidate(t: &Task) -> bool {
+    // One reply to a compound post cannot prove that every action was done.
+    if super::post_key(&t.id) != t.id {
+        return false;
+    }
     // Taking a request into work is the only status change we accept.
     // A return from Done or a manual edit must not be undone by a poll.
     let original = match (t.status, t.events.as_slice()) {

@@ -77,7 +77,7 @@ pub(super) fn stage(app: &App, items: &mut Archive) -> Result<usize> {
 pub(super) fn filter(app: &App, uid: &str, tasks: &mut Vec<Task>) -> Result<usize> {
     let ids = stored(app, uid)?;
     let initial = tasks.len();
-    tasks.retain(|t| !ids.contains(&t.id));
+    tasks.retain(|t| !ids.contains(incoming::post_key(&t.id)));
     Ok(initial - tasks.len())
 }
 

@@ -737,6 +737,8 @@ async fn events(
 }
 fn upsert(data: &mut Data, mut m: Meeting) {
     if let Some(old) = data.meetings.iter_mut().find(|r| r.id == m.id) {
+        m.preparation = std::mem::take(&mut old.preparation);
+        m.summary = std::mem::take(&mut old.summary);
         m.notes = std::mem::take(&mut old.notes);
         m.outcome = std::mem::take(&mut old.outcome);
         if m.briefing.is_empty() {

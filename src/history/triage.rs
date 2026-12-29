@@ -78,7 +78,7 @@ pub(super) fn protected_work(app: &App, live: &Data, uid: &str) -> Result<HashSe
         let mut drafts = db.prepare("SELECT name FROM drafts WHERE mode='live' AND owner=?")?;
         for name in drafts.query_map([&live.owner], |r| r.get::<_,String>(0))? {
             // Current keys are JSON arrays; older keys used colon separators.
-            for id in name?.split(|c:char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+            for id in name?.split(|c:char| !c.is_ascii_alphanumeric() && !"_-.".contains(c)) {
                 if id.starts_with("post-") {
                     ids.insert(id.to_owned());
                 }
@@ -109,7 +109,7 @@ pub(super) fn protected_work(app: &App, live: &Data, uid: &str) -> Result<HashSe
 }
 
 pub(super) fn from_chat(t: &Task, prefix: &str, label: &str) -> bool {
-    let Some(post) = t.id.strip_prefix("post-") else {
+    let Some(post) = incoming::post_key(&t.id).strip_prefix("post-") else {
         return false;
     };
     incoming::valid_id(post) && t.source.strip_prefix(prefix) == Some(post) && t.tag == label

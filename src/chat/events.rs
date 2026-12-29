@@ -1,7 +1,11 @@
 //! A checkpoint belongs to its pending request. The reply transaction removes it.
 //! Only the last safe plan and, during final review, the executor's complete
 //! answer can survive a restart. No raw CLI events, prompts or permission data.
-use super::{Job, Turn, changes, idle, workflow::Step};
+use super::{
+    Job, Turn, changes, idle,
+    recovery::{Pending, Request, Scope},
+    workflow::Step,
+};
 use crate::{App, Data, Result, storage::Store, upstream};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -73,16 +77,29 @@ pub fn answered(
     append(db, mode, owner, &task.id, run, kind, label)
 }
 
+pub(crate) fn changed(db: &Connection, mode: &str, owner: &str, id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE run_checkpoints SET phase='conflict',stage='Условия дела изменились',
+         steps='[]',answer=NULL WHERE task_id=? AND phase<>'conflict'
+         AND run IN (SELECT run FROM pending WHERE mode=? AND owner=?)",
+        params![id, mode, owner],
+    )?;
+    Ok(())
+}
+
 // The journal process lock is already held. No worker from a previous
 // process may be considered live, even if the old turn was asking a question.
 pub(super) fn recover(db: &Store) -> io::Result<i64> {
     db.with(|db| {
         db.execute(
             "INSERT INTO task_events(mode,owner,task_id,run,at,kind,label)
-             SELECT p.mode,p.owner,c.task_id,c.run,?,'interrupted','Работа прервана'
+             SELECT p.mode,p.owner,c.task_id,c.run,?,
+                CASE c.phase WHEN 'conflict' THEN 'conflict' ELSE 'interrupted' END,
+                CASE c.phase WHEN 'conflict' THEN 'Поручение отозвано. Условия дела изменились'
+                    ELSE 'Работа прервана' END
              FROM run_checkpoints c JOIN pending p ON p.run=c.run
              WHERE NOT EXISTS (SELECT 1 FROM task_events e WHERE e.run=c.run
-                AND e.kind IN ('failed','stopped','interrupted','answered','incomplete'))",
+                AND e.kind IN ('failed','stopped','interrupted','answered','incomplete','conflict'))",
             [Utc::now().timestamp()],
         )?;
         db.query_row("SELECT COALESCE(MAX(run),0) FROM task_events", [], |row| {
@@ -216,7 +233,7 @@ impl Checkpoint {
 // a client cannot race its checkpoint. Streaming text bypasses this recorder.
 struct Recorder {
     db: Arc<Store>,
-    owner: String,
+    scope: Arc<Scope>,
     version: Arc<AtomicU64>,
     last: std::sync::Mutex<Option<Checkpoint>>,
 }
@@ -225,7 +242,19 @@ impl Recorder {
     fn record(&self, job: &Job) -> io::Result<()> {
         let mut last = self.last.lock().unwrap();
         let mut checkpoint = None;
-        let (kind, label) = if job.cancelled {
+        let (kind, label) = if job.error == Some(super::CHANGED.1) {
+            // An older review checkpoint may hold a full answer. Keep only
+            // the interrupted request and an explicit conflict marker.
+            checkpoint = Some(Checkpoint {
+                phase: "conflict",
+                stage: "Условия дела изменились".into(),
+                steps: vec![],
+            });
+            (
+                "conflict",
+                "Поручение отозвано. Условия дела изменились".into(),
+            )
+        } else if job.cancelled {
             ("stopped", "Поручение остановлено".into())
         } else if job.error.is_some() {
             ("failed", "Ошибка выполнения".into())
@@ -253,14 +282,22 @@ impl Recorder {
                     "INSERT INTO run_checkpoints(run,task_id,phase,stage,steps,answer)
                      VALUES(?,?,?,?,?,?) ON CONFLICT(run) DO UPDATE SET
                      phase=excluded.phase,stage=excluded.stage,steps=excluded.steps,
-                     answer=excluded.answer",
+                     answer=excluded.answer WHERE run_checkpoints.phase<>'conflict'",
                     params![job.run, job.id, c.phase, c.stage, steps, answer],
                 )?;
             }
             if job.cancelled {
                 tx.execute("DELETE FROM pending WHERE run=?", [job.run])?;
             }
-            append(&tx, &job.mode, &self.owner, &job.id, job.run, kind, &label)?;
+            append(
+                &tx,
+                &job.mode,
+                &self.scope.pending.owner,
+                &job.id,
+                job.run,
+                kind,
+                &label,
+            )?;
             tx.commit()
         })?;
         *last = checkpoint;
@@ -280,7 +317,8 @@ impl Progress {
     pub(super) fn new(
         job: Job,
         db: &Arc<Store>,
-        owner: &str,
+        data: &Data,
+        request: Request,
         version: Arc<AtomicU64>,
     ) -> Result<Self> {
         let recorder = if job.read_only {
@@ -288,7 +326,20 @@ impl Progress {
         } else {
             let recorder = Arc::new(Recorder {
                 db: db.clone(),
-                owner: owner.to_owned(),
+                scope: Arc::new(Scope {
+                    pending: Pending {
+                        mode: job.mode.clone(),
+                        owner: data.owner.clone(),
+                        rev: data.rev,
+                        request,
+                    },
+                    task: data
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == job.id)
+                        .ok_or(super::CHANGED)?
+                        .clone(),
+                }),
                 version,
                 last: std::sync::Mutex::new(None),
             });
@@ -306,6 +357,41 @@ impl Progress {
 
     pub(crate) fn borrow(&self) -> tokio::sync::watch::Ref<'_, Job> {
         self.sender.borrow()
+    }
+
+    pub(super) fn release_snapshot(&mut self) {
+        self.recorder = None;
+    }
+
+    // Check immediately before handing either a prompt or an approval
+    // to the CLI. A previously queued decision may already be obsolete.
+    pub(crate) fn authorize(&self) -> std::result::Result<(), &'static str> {
+        let job = self.borrow();
+        if !job.active("live") || job.read_only || *job.turn.borrow() != Turn::Active {
+            return Err(super::CHANGED.1);
+        }
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|r| r.scope.matches(&job) && r.db.permits(&r.scope).unwrap_or(false))
+        {
+            return Ok(());
+        }
+        job.claim(Turn::Revoked);
+        Err(super::CHANGED.1)
+    }
+
+    pub(crate) fn completion(&self) -> Result<crate::storage::Completion> {
+        let job = self.borrow();
+        let scope = &self.recorder.as_ref().ok_or(super::CHANGED)?.scope;
+        if !scope.matches(&job) || *job.turn.borrow() != Turn::Saving {
+            return Err(super::CHANGED);
+        }
+        Ok(crate::storage::Completion {
+            scope: scope.clone(),
+            question: Some(job.last_question),
+            team: job.team.clone(),
+        })
     }
 
     pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<Job> {

@@ -89,6 +89,8 @@ test("Сверка старого журнала и повторный импо�
   const original={id:event.id,...slot,title:event.subject,notes:"Личная запись"};
   const linked={...task,details:{...task.details,meeting:original.id}};
   const c=await setup(t,{events:[event]},{tasks:[linked],meetings:[original]});
+  c.sqlite("CREATE TABLE prior_meetings(original TEXT PRIMARY KEY,target TEXT,body TEXT NOT NULL)");
+  c.sqlite("INSERT INTO prior_meetings VALUES(?,?,?)",original.id,original.id,JSON.stringify(original));
   await c.call(sync);
   const {data,journal_key,agent}=await c.api();
   assert.equal(data.meetings.length,1);
@@ -106,6 +108,10 @@ test("Сверка старого журнала и повторный импо�
   assert.equal(final.meetings.length,1);
   assert.equal(final.meetings[0].notes,original.notes);
   assert.deepEqual(final.tasks.map(task=>task.details.meeting),[id,id]);
+  await c.stop();
+  await c.start();
+  assert.deepEqual((await c.api()).data,final);
+  assert.equal(c.sqlite("SELECT target FROM prior_meetings WHERE original=?",original.id)[0].target,id);
 });
 
 test("Полнота, смена аккаунта, отказ, сбой и параллельная запись защищают журнал",async t=>{
@@ -233,4 +239,27 @@ test("Карточка подсказывает только логины. Ка�
   assert.match(materials,/browse\/NO-22/);
   assert.doesNotMatch(materials,/<script>/);
   assert.match(materials,/&lt;script&gt;/);
+});
+
+test("Подготовка и разбор сохраняются отдельно при смене повестки и перезапуске", async t => {
+  const c = await setup(t,{events:[event]});
+  await c.call(sync);
+  const {meetings,rev} = (await c.api()).data;
+  const id = meetings[0].id;
+  await c.api("live",{action:"notes",id,rev,notes:"Личное",outcome:"Моё решение"});
+  const write = (value,version,code=200) => c.api("live",{action:"materials",id,rev:version,...value},code);
+  await write({summary:"Повтор"},rev,409);
+  await write({summary:""},rev+1,400);
+  await write({summary:"Итоги",preparation:"Вопрос"},rev+1,400);
+  await write({preparation:"Вопрос"},rev+1);
+  await write({summary:"Итоги"},rev+2);
+  await c.change({events:[{...event,agenda:"Повестка",report:"Внешние итоги"}]});
+  await c.call(sync);
+  await c.stop();
+  await c.start();
+  const current = await c.api(), m = current.data.meetings[0];
+  assert.deepEqual([m.preparation,m.summary,m.briefing,m.report,m.notes,m.outcome],
+    ["Вопрос","Итоги","Повестка","Внешние итоги","Личное","Моё решение"]);
+  await c.api("agent",{...current.agent.settings,access:"read"});
+  await write({summary:"Обновление"},current.data.rev,403);
 });

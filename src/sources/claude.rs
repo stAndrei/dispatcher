@@ -68,7 +68,12 @@ impl Approvals {
                 return false;
             }
         } else {
-            let detail = if tool == "Bash" && input.as_object().is_some_and(|v| v.len() == 1) {
+            let detail = if chat::approval::is_post(tool) {
+                let Some(preview) = chat::approval::post_preview(input) else {
+                    return false;
+                };
+                preview
+            } else if tool == "Bash" && input.as_object().is_some_and(|v| v.len() == 1) {
                 field(input, "command").to_owned()
             } else {
                 input.to_string()
@@ -188,6 +193,9 @@ pub(super) async fn ask(
         .map_err(|_| "Не удалось запустить o3 agent claude. Проверьте установку O3.")?;
     let mut stdin = child.stdin.take().ok_or(FAILED)?;
     let mut lines = BufReader::new(child.stdout.take().ok_or(FAILED)?).lines();
+    if let Some(p) = live {
+        p.authorize()?;
+    }
     send(
         &mut stdin,
         json!({
@@ -202,6 +210,7 @@ pub(super) async fn ask(
         let line = if let Some(p) = live {
             tokio::select! {
                 reply = approvals.answer(p) => {
+                    p.authorize()?;
                     send(&mut stdin, reply?).await?;
                     continue;
                 }

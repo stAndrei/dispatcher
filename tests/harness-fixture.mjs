@@ -21,8 +21,9 @@ const value = (flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : nul
 if (agent === "codex") {
   record((native ? "native " : "codex ") + args[0]);
   if (args[0] === "exec") {
-    for (const flag of ["--ephemeral", "--ignore-user-config", "mcp_servers={}", "features.shell_tool=false"])
+    for (const flag of ["--ephemeral", "--ignore-user-config", "mcp_servers={}", "features.shell_tool=false", "features.plugins=false"])
       assert.ok(args.includes(flag));
+    assert.ok(!args.includes("features.plugins=true"));
     assert.equal(value("--sandbox"), "read-only");
     assert.ok(!args.includes("resume"));
     let prompt = "";
@@ -35,6 +36,7 @@ if (agent === "codex") {
   } else {
     assert.equal(args[0], "app-server");
     assert.ok(args.includes("--stdio"));
+    assert.equal(args.includes("features.plugins=true"), !native);
     if (!native) {
       assert.ok(!args.some(arg=>arg.startsWith("sandbox_mode=") || arg.startsWith("approval_policy=")));
     }

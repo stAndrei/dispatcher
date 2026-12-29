@@ -49,9 +49,9 @@ test("История переписки загружается по запрос
   assert.equal(calls.length,0);
   assert.match(stage.innerHTML,/Из CRM/);
   assert.match(stage.innerHTML,/Команда &lt;img&gt;/);
-  assert.match(stage.innerHTML,/id="welcome-days-7"[^>]+aria-pressed="true"/);
-  for(const days of [7,14,30]) {
-    if(days!==7) get("days-"+days).onclick();
+  assert.match(stage.innerHTML,/id="welcome-days-14"[^>]+aria-pressed="true"/);
+  for(const days of [14,7,30]) {
+    if(days!==14) get("days-"+days).onclick();
     await get("preview").onclick();
     assert.deepEqual(calls.at(-1).slice(0,2),["history/preview",{...envelope,days}]);
     assert.match(stage.innerHTML,/часть истории/);
@@ -120,7 +120,7 @@ test("Дополнительные файлы добровольны. Прове
   assert.doesNotMatch(stage.innerHTML,/<img>/);
   get("chat").onclick();
   await get("preview").onclick();
-  assert.deepEqual(calls[1][1],{...envelope,days:7});
+  assert.deepEqual(calls[1][1],{...envelope,days:14});
 });
 
 for (const counts of [{parent_links:1,meeting_links:2,skipped_links:3},{reviewed_posts:5}]) {
@@ -236,10 +236,20 @@ test("Сегодня можно просмотреть вручную. Фоно�
   assert.deepEqual(flow.at(-1),["history/check",envelope]);
   assert.match(stage.innerHTML,/&lt;img&gt;/);
   assert.doesNotMatch(stage.innerHTML,/<img>/);
+  assert.equal(get("goal"),null);
+  assert.match(stage.innerHTML,/id="welcome-start"[^>]*value="09:00"/);
+  assert.match(stage.innerHTML,/id="welcome-end"[^>]*value="21:00"/);
+  assert.match(stage.innerHTML,/value="30" selected>30 мин/);
+  assert.match(stage.innerHTML,/value="14" selected>14 дней/);
+  get("start").value="09:00";
+  get("end").value="21:00";
+  get("interval").value="30";
+  get("depth").value="14";
   get("close-withdrawn").checked=true;
   await get("enable").onclick();
   assert.deepEqual(flow.at(-1),["history/watch",{context:envelope,version:2,enabled:true,confirmed:true,
-    verification:"checkid",close_replies:false,close_withdrawn:true}]);
+    verification:"checkid",close_replies:false,close_withdrawn:true,
+    schedule:{start:"09:00",end:"21:00",interval:30,days:14,goal:""}}]);
   await get("disable").onclick();
   assert.deepEqual(flow.at(-1),["history/watch",{context:envelope,version:3,enabled:false,confirmed:false,
     close_replies:false,close_withdrawn:false}]);
@@ -475,4 +485,41 @@ test("Отказ или смена учётной записи сбрасыва�
   await advance(120);
   assert.equal(requests.length,4);
   assert.ok(requests.every(r => r.path === "history/preview"));
+});
+
+test("Расписание показывает новые сообщения, историю и пропуски. Изменения требуют явного подтверждения", async t=>{
+  const flow=[];
+  const since=Date.parse("2026-11-17T11:00:00Z")/1000;
+  const schedule={start:"10:30",end:"18:30",interval:60,days:30,goal:'Проверить <img> "макет"'};
+  const cfg={label:"Чат",enabled:true,version:3,offset:"+09:00",schedule,
+    progress:{auto_at:since,from:since-3*86400,to:since-86400,
+      current:{since,started:since+3600,pages:5,done:true},
+      history:{since:since-86400,started:since,pages:2,remaining:3,done:false},
+      gap_count:1,gaps:[{since,until:since+300,reasons:["attachments","group","<img>"]}]}};
+  const {stage,get,message}=setup(t,{sortInbox:true,apiRequest:async(path,payload)=>{
+    flow.push([path,payload]);
+    if(path==="history/check")return {label:"Чат",account:"actor",verification:"current"};
+    return cfg;
+  }});
+  await get("connection").onclick();
+  assert.match(stage.innerHTML,/Последняя автоматическая проверка · 17\.11.*20:00/);
+  assert.match(stage.innerHTML,/Новые.*Прочитано · страниц 5.*История.*осталось запросов 3/s);
+  assert.match(stage.innerHTML,/Периоды с пропусками · 1.*вложения, групповые чаты/s);
+  assert.doesNotMatch(stage.innerHTML,/<img>/);
+  await get("refresh").onclick();
+  assert.deepEqual(flow.map(([path])=>path),["history/status","history/status"]);
+  await get("check").onclick();
+  assert.match(stage.innerHTML,/будут переданы Codex/);
+  assert.match(stage.innerHTML,/value="10:30"/);
+  assert.match(stage.innerHTML,/value="Проверить &lt;img&gt; &quot;макет&quot;"/);
+  get("start").value="08:00";get("end").value="17:50";
+  get("depth").value="7";get("interval").value="15";get("goal").value="  Доставка макета  ";
+  await get("enable").onclick();
+  assert.match(message.textContent,/целым числом интервалов/);
+  assert.equal(flow.at(-1)[0],"history/check");
+  get("end").value="18:00";
+  await get("enable").onclick();
+  assert.deepEqual(flow.at(-1),["history/watch",{context:envelope,version:3,enabled:true,confirmed:true,
+    verification:"current",close_replies:false,close_withdrawn:false,
+    schedule:{start:"08:00",end:"18:00",interval:15,days:7,goal:"Доставка макета"}}]);
 });

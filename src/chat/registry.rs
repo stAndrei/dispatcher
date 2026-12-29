@@ -157,6 +157,23 @@ impl Registry {
         self.state.lock().unwrap().busy(mode, task)
     }
 
+    // A lost HTTP reply or a failed CLI can leave a completed external
+    // operation with no confirmed result in the journal. A different
+    // question (for example, checking the outcome) must still be possible.
+    pub fn check_retry(&self, data: &Data, id: &str, text: &str) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        if state
+            .interrupted("live", data)
+            .any(|r| r.id == id && r.text.trim() == text.trim())
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Такое поручение уже прерывалось. Проверьте результат и нажмите «Убрать» у прерванного поручения перед повтором.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn reserve(self: &Arc<Self>, mode: &str, task: &Task) -> Result<Permit> {
         let mut state = self.state.lock().unwrap();
         if state.closing {
@@ -203,19 +220,19 @@ impl Registry {
     pub(super) fn register(&self, job: Job, db: &Arc<Store>, data: &Data) -> Result<Progress> {
         let mut state = self.state.lock().unwrap();
         let run = job.run;
+        let request = Request {
+            run,
+            id: job.id.clone(),
+            index: job.index,
+            text: job.text.clone(),
+            chat_selection: job.chat_selection.clone(),
+        };
         if !job.read_only && !state.recovery.contains(run) {
-            let request = Request {
-                run,
-                id: job.id.clone(),
-                index: job.index,
-                text: job.text.clone(),
-                chat_selection: job.chat_selection.clone(),
-            };
             state
                 .recovery
-                .remember(db, &job.mode, &data.owner, data.rev, request)?;
+                .remember(db, &job.mode, &data.owner, data.rev, request.clone())?;
         }
-        let progress = Progress::new(job, db, &data.owner, self.events.clone())?;
+        let progress = Progress::new(job, db, data, request, self.events.clone())?;
         state.runs.insert(run, progress.clone());
         state.activity_version += 1;
         Ok(progress)
@@ -230,6 +247,11 @@ impl Registry {
             // A successful reply is already durable. Its journal entry also
             // resolves the request after a crash or failed cleanup.
             let _ = state.recovery.remove(db, run);
+        }
+        if let Some(progress) = state.runs.get_mut(&run) {
+            // Keep the final response available to long polls without
+            // retaining another copy of the entire task and conversation.
+            progress.release_snapshot();
         }
         state.finished.push_back(run);
         state.activity_version += 1;
@@ -284,11 +306,59 @@ impl Registry {
     pub(crate) fn queue_source(&self, id: &str, run: i64) -> Option<Job> {
         let progress = self.get(run)?;
         let job = progress.borrow();
-        (!job.read_only && job.active("live") && job.id == id).then(|| job.clone())
+        (!job.read_only
+            && job.active("live")
+            && job.id == id
+            && !matches!(
+                *job.turn.borrow(),
+                super::Turn::Revoked | super::Turn::Stopping
+            ))
+        .then(|| job.clone())
     }
 
     pub(crate) fn get(&self, run: i64) -> Option<Progress> {
         self.state.lock().unwrap().runs.get(&run).cloned()
+    }
+
+    pub(crate) fn completion(&self, mode: &str, run: i64) -> Result<crate::storage::Completion> {
+        let state = self.state.lock().unwrap();
+        let progress = state.runs.get(&run).ok_or(super::CHANGED)?;
+        let completion = progress.completion()?;
+        let request = &completion.scope.pending.request;
+        let key = (mode.to_owned(), request.id.clone());
+        if request.run != run
+            || !state.busy.get(&key).is_some_and(|reservation| {
+                reservation.run == run
+                    && reservation.selection.as_ref() == Some(&request.chat_selection)
+            })
+        {
+            return Err(super::CHANGED);
+        }
+        Ok(completion)
+    }
+
+    // Run after a successful write while the journal is still locked. A
+    // different card or a failed write must not interrupt this worker.
+    pub(crate) fn invalidate_changed(
+        &self,
+        mode: &str,
+        old: &Data,
+        new: &Data,
+        finished: Option<i64>,
+    ) {
+        let state = self.state.lock().unwrap();
+        for ((journal, id), active) in &state.busy {
+            if journal != mode || Some(active.run) == finished {
+                continue;
+            }
+            if let Some(p) = state.runs.get(&active.run)
+                && (old.owner != new.owner
+                    || old.tasks.iter().find(|t| t.id == *id)
+                        != new.tasks.iter().find(|t| t.id == *id))
+            {
+                p.borrow().claim(super::Turn::Revoked);
+            }
+        }
     }
 
     pub(super) fn committed(&self, mode: &str, rev: u64, id: &str) {

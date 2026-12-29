@@ -121,8 +121,8 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   location.hash = "#inbox";
   await active(".leftpane [data-do=welcome]");
   click(".leftpane [data-do=welcome]");
-  await active("#welcome-days-7");
-  assert.equal($("#welcome-days-7").getAttribute("aria-pressed"), "true");
+  await active("#welcome-days-14");
+  assert.equal($("#welcome-days-14").getAttribute("aria-pressed"), "true");
   assert.match($("#welcome-stage").textContent, /Чат/);
   if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-connection");
@@ -195,10 +195,45 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   click("#welcome-update");
   assert.equal(window.dispatcherExitState(), "busy");
   await active("#welcome-plan-0");
-  assert.match($(".welcome-plan-row").textContent, /04\.03\.2030 · 14:15 МСК/);
+  assert.match($(".welcome-plan-row").textContent, /04\.03\.2030 · 14:15/);
   const task = (await api()).data.tasks.find(t => t.id === "post-urgent");
   assert.deepEqual([task.due,task.details.clock,task.details.star,task.status], ["2030-03-04","14:15",false,7]);
   click("#welcome-inbox");
   await until(() => document.querySelectorAll(".mailrow").length === 5, "обновления списка входящих");
 });
 console.log("Готово. Дата, время и важность исправлены в мастере. Обращение осталось во входящих.");
+
+await runDOM([],async ({$,profile,launch,active,click,posts,api,save,until})=>{
+  await profile("history",{command:resolve("tests/incoming-fixture.mjs"),
+    args:["serve","messages"],label:"Чат",links:"https://localhost/pl/"});
+  await save("scenario","watch");
+  await save("feed",JSON.stringify({posts:[]}));
+  await launch();
+  await active("#welcome-connection");
+  assert.equal($("#welcome-days-14").getAttribute("aria-pressed"),"true");
+  click("#welcome-connection");
+  await active("#welcome-check");
+  click("#welcome-check");
+  await active("#welcome-enable");
+  assert.deepEqual(["start","end","interval","depth"].map(k=>$("#welcome-"+k).value),["09:00","21:00","30","14"]);
+  assert.equal($("#welcome-goal"),null);
+  assert.equal(posts.filter(p=>p.path==="/api/history/watch").length,0);
+  $("#welcome-start").value="22:00";
+  click("#welcome-enable");
+  assert.match($("#welcome-message").textContent,/целым числом интервалов/);
+  $("#welcome-start").value="23:00";$("#welcome-end").value="23:00";
+  $("#welcome-interval").value="60";$("#welcome-depth").value="7";
+  click("#welcome-enable");
+  await active("#welcome-disable");
+  assert.match($("#welcome-stage").textContent,/23:00–23:00/);
+  click("#welcome-check");
+  await active("#welcome-enable");
+  assert.equal($("#welcome-depth").value,"7");
+  click("#welcome-back");
+  click("#welcome-disable");
+  await until(()=>!$("#welcome-disable"),"отключения фонового сбора");
+  await active("#welcome-check");
+  assert.equal($("#welcome-disable"),null);
+  assert.equal((await api()).data.tasks.length,0);
+});
+console.log("Проверены настройка расписания переписки, сохранение, возврат и отключение.");

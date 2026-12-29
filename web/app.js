@@ -307,6 +307,7 @@ function selectDrafts(store) {
   chatDrafts = store.chat;
 }
 const unsavedDrafts = () => [...sessions.values()].some(store => store.unsaved());
+let notices = [];
 function hydrate(result) {
   if (result.journal_key) journalKey = result.journal_key;
   if (result.chat_selection) setChatSelection(result.chat_selection);
@@ -327,6 +328,7 @@ function hydrate(result) {
     pinnedProjects = allowActions() ? result.pinned_projects || [] : [];
     trackerLabel = allowActions() ? result.tracker_label : undefined;
     replyCandidates = new Set(result.reply_candidates || []);
+    notices = allowActions() ? result.reminders || [] : [];
     historyLabel = allowActions() ? result.history_label : undefined;
     historySources = allowActions() ? result.history_sources : undefined;
     if (!historyJob?.pending) historyJob = allowActions() ? result.history_job : undefined;
@@ -1357,7 +1359,9 @@ function card(t) {
     ${children.length ? sub("Подзадачи") + children.map((child) => quickLink(child, "tree")).join("") : ""}
     ${meeting ? link("calendar/" + meeting.start.slice(0, 10) + "/" + encodeURIComponent(meeting.id), esc(meeting.title), "CalendarDays") : ""}
     ${t.source || t.excerpt ? `<div class="event">${ref(t)}${t.excerpt && t.excerpt !== d.notes ? `<p class="textblock">${esc(t.excerpt)}</p>` : ""}</div>` : ""}
+    ${t.auto_due || t.auto_star ? '<p><small>Из переписки · '+[t.auto_due && "срок", t.auto_star && "звезда"].filter(Boolean).join(" и ")+'</small></p>' : ""}
     ${decisionSummary(t, esc)}
+    ${d.fields.priorDecisions && allowActions() ? b("prior:0", d.fields.priorDecisions === "0" ? "Прежняя проверка" : "Прежние решения · " + esc(d.fields.priorDecisions), "Clock3", "smallbtn") : ""}
     ${t.events.map((s) => `<div class="event">${esc(s)}</div>`).join("")}`;
   const due = t.due === day ? (t.snooze ? "сегодня" : "Сегодня") : dateText(t.due);
   return `<aside class="card sheet" aria-label="Карточка ${key(t)}">
@@ -1370,6 +1374,7 @@ function card(t) {
  <div class="sheetbody" id="sheetbody">
  <h2>${esc(t.title)}</h2>
  ${inboxReason(t)}
+ ${d.fields.priorityReason && t.tier ? hint("Приоритет · " + esc(d.fields.priorityReason), "Star") : ""}
  ${t.project_id ? `<details class="git-workspace" data-panel="git-workspace">
    <summary>${I("GitBranch")}Git · ${esc(t.project_id)}</summary><div id="task-workspace"></div></details>` : ""}
  ${t.subtasks ? link("tree/" + t.id, childProgress(t), "Network") : ""}
@@ -1557,7 +1562,7 @@ function calendar() {
  <h2>${esc(picked.title)}</h2><p class="personname">${esc(picked.organizer)}</p>
  ${overlaps.length ? hint("В это же время " + overlaps.map((m) => a("calendar/" + d + "/" + encodeURIComponent(m.id), time(m.start) + " · " + esc(m.title), "", "link")).join(", "), "ClockAlert", "warn") : ""}
  ${sub("Связанные дела", related.length, b("attachmeeting", "Привязать дело", "Link2", "textbtn"))}${related.map(meetingTask).join("")}
- ${sub("Вопросы и материалы")}${picked.briefing ? `<p class="textblock">${esc(picked.briefing)}</p>` : ""}${related.map(meetingSources).join("") || (picked.briefing || related.length ? "" : "<small>Привяжите дело, чтобы увидеть его следующий шаг и источники.</small>")}
+ ${sub("Вопросы и материалы")}${picked.preparation ? `<p class="textblock">${esc(picked.preparation)}</p>` : ""}${picked.briefing ? `<p class="textblock">${esc(picked.briefing)}</p>` : ""}${related.map(meetingSources).join("") || (picked.preparation || picked.briefing || related.length ? "" : "<small>Привяжите дело, чтобы увидеть его следующий шаг и источники.</small>")}
  ${materials}
  ${sub("Мои заметки")}<textarea class="notepad" id="notes" data-id="${esc(picked.id)}" aria-label="Мои заметки" placeholder="Запишите решение или вопрос…">${esc(picked.notes)}</textarea>
  ${sub("Итоги встречи")}<textarea class="notepad" id="outcome" aria-label="Итоги встречи">${esc(picked.outcome)}</textarea>
@@ -1778,6 +1783,7 @@ function hub() {
         ${chosen ? routeBtn("hub", "Общий ввод", "ArrowLeft", "smallbtn") : b("new","Новое дело","Plus","smallbtn")}
       </div>
       ${questions.length ? b("resolve-questions", "Ответить на вопросы карточек · " + questions.length, "MessageSquare", "textbtn") : ""}
+      ${writing && notices.length ? b("reminders","Напоминания · "+notices.length,"Clock3","textbtn") : ""}
       <div id="hub-rows">${hubRows()}</div>
       ${!tasks.length ? `<div class="welcome hub-start">
         <h2>Начните с одного дела</h2>
@@ -3260,6 +3266,50 @@ async function confirmReply(t) {
   return;
 }
 
+async function showPrior(t, offset) {
+  if (!t || !allowActions()) return;
+  const context = {mode, journal_key:journalKey, agent_version:agent.settings.version, rev:data.rev};
+  const heading = $("#modal-heading");
+  try {
+    const result = await apiRequest("history/decisions", {context, id:t.id, offset});
+    if (chosen !== t.id || mode !== context.mode || context.rev !== data.rev ||
+        journalKey !== context.journal_key || !allowActions() || heading !== $("#modal-heading") ||
+        (offset && !$("#modal").open)) return;
+    const labels = {status:"Статус", title:"Дело", next_step:"Следующий шаг", due:"Срок",
+      action:"Действие", waiting_for:"Жду", closed_reason:"Завершение", snoozed_until:"Отложено до",
+      my_important:"Важное"};
+    const names = {my_turn:"Мой ход", promised:"Обещал", waiting:"Жду других", done:"Готово",
+      needs_verification:"Проверить", dismissed:"Не моё"};
+    const entries = result.entries.map(e => {
+      const fields = [e.note, e.next_step, e.blocker].filter(v => typeof v === "string" && v);
+      for (const [k,label] of Object.entries(labels)) {
+        const v = e.after?.[k];
+        if (v == null || v === "" || typeof v === "object" || v === e.before?.[k]) continue;
+        const text = typeof v === "boolean" ? (v ? "да" : "нет") :
+          k === "status" && Object.hasOwn(names,v) ? names[v] : v;
+        if (!fields.includes(text)) fields.push(label+" · "+text);
+      }
+      const when = typeof e.at === "string" && Number.isFinite(Date.parse(e.at))
+        ? new Date(e.at).toLocaleString("ru-RU") : "";
+      return '<div class="event"><small>'+esc(when)+'</small><p class="textblock">'+
+        (fields.map(esc).join("<br>") || "Изменение сохранено")+'</p></div>';
+    }).join("");
+    const previous = result.previous || {};
+    const labelsPrior = {...labels, last_checked_at:"Проверено", evidence:"Основание",
+      source_url:"Источник", latest_evidence_url:"Подтверждение"};
+    const facts = Object.entries(labelsPrior).map(([k, label]) => {
+      const field = previous[k], v = Array.isArray(field) ? field.join(", ") : field;
+      return typeof v === "string" && v ? '<p class="textblock"><b>'+label+'</b> · '+esc(v)+'</p>' : "";
+    }).join("");
+    const summary = facts ? "<h3>На момент переноса</h3>"+facts+"<h3>История</h3>" : "";
+    modal("Прежние решения", summary + (entries || hint("Нет сохранённых решений.")),
+      (offset ? b("prior:"+(offset-50), "Новее", "ArrowLeft") : "")+
+      (result.more ? b("prior:"+(offset+50), "Раньше", "ArrowRight") : ""));
+  } catch {
+    toast("Обновите карточку и откройте историю ещё раз.");
+  }
+}
+
 function handle(command, button) {
   if (busy) return;
   const [op, n] = command.split(":"),
@@ -3274,6 +3324,29 @@ function handle(command, button) {
     case "theme":
       pref("dark", document.documentElement.classList.toggle("dark"));
       break;
+    case "prior":
+      return showPrior(t, Number(n));
+    case "reminders": {
+      const labels={overdue:"Срок прошёл",today:"Сегодня",follow:"Спросить статус",blocked:"Нужна проверка",important:"Важное входящее"};
+      const list=notices.filter(item=>task(item.id)).slice(0,20);
+      if (!list.length) return refreshJournal();
+      const context={mode,journal_key:journalKey,agent_version:agent.settings.version,rev:data.rev};
+      modal("Напоминания",list.map(item=>'<div class="event"><small>'+labels[item.stage]+'</small>'+quickLink(task(item.id),"hub")+'</div>').join(""),
+        '<button class="btn primary" id="reminders-read">Просмотрено · '+list.length+'</button>');
+      $("#reminders-read").onclick=async event=>{
+        const btn=event.currentTarget;
+        btn.disabled=true;
+        try {
+          const remaining=await apiRequest("history/reminders",{context,notices:list});
+          if (context.journal_key===journalKey && btn.isConnected) {
+            notices=remaining;
+            dismiss();
+            if(!dirty) render(true);
+          }
+        } catch {toast("Обновите журнал и проверьте напоминания ещё раз.");btn.disabled=false;}
+      };
+      break;
+    }
     case "refresh":
       if (dirty) return toast("Сначала сохраните заметки встречи");
       return refreshJournal();

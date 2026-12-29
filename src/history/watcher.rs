@@ -1,10 +1,12 @@
 //! Local, opt-in polling. No writes to the external service. A positive
 //! observation must survive another independent read and an unchanged card.
+mod schedule;
 use super::*;
 use crate::incoming::{decision, proof};
 use axum::{Router, routing::post};
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
+use schedule::{Progress, Schedule};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -47,6 +49,10 @@ struct Window {
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Watch {
+    #[serde(default)]
+    schedule: Option<Schedule>,
+    #[serde(default)]
+    progress: Progress,
     version: u64,
     enabled: bool,
     close_replies: bool,
@@ -59,6 +65,7 @@ struct Watch {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
+    schedule: Option<Schedule>,
     context: Request,
     version: u64,
     enabled: bool,
@@ -114,7 +121,9 @@ impl Watch {
             "label":incoming::label(),"bound":bound,"version":self.version,
             "enabled":self.enabled,"close_replies":self.close_replies,
             "close_withdrawn":self.close_withdrawn,"paused":self.paused,
-            "last":state.last,"pending":state.pending.len(),"cursor":self.cursor
+            "last":if state.last.is_null(){&self.progress.last}else{&state.last},
+            "schedule":self.schedule,"progress":self.progress,
+            "offset":crate::model::local_time(Utc::now()).offset().to_string(),"pending":state.pending.len(),"cursor":self.cursor
         })))
     }
 }
@@ -173,6 +182,32 @@ async fn configure(State(app): State<App>, Json(req): Json<Update>) -> Result<Js
         {
             return Err(STALE);
         }
+        if let Some(ref schedule) = req.schedule {
+            schedule.validate()?;
+            let now = Utc::now().timestamp();
+            cfg.progress = if old
+                .schedule
+                .as_ref()
+                .is_some_and(|s| s.days == schedule.days)
+                && old.links == links
+                && old.enabled
+            {
+                old.progress.clone()
+            } else {
+                let start = if old.enabled && old.links == links {
+                    old.cursor.min(now)
+                } else {
+                    now
+                };
+                Progress {
+                    from: now - schedule.days * 86400,
+                    to: start,
+                    latest: start,
+                    ..Progress::default()
+                }
+            };
+        }
+        cfg.schedule = req.schedule;
         uid = Some(verified);
         cfg.enabled = true;
         cfg.close_replies = req.close_replies;
@@ -185,6 +220,13 @@ async fn configure(State(app): State<App>, Json(req): Json<Update>) -> Result<Js
         };
     } else if req.close_replies || req.close_withdrawn {
         return Err(invalid(CONFIRM));
+    }
+    if old.schedule != cfg.schedule || !cfg.enabled || old.paused {
+        incoming::clear_checkpoints(&app)?;
+        cfg.progress.next = 0;
+        cfg.progress.live_pending = false;
+        cfg.progress.backlog_pending = false;
+        cfg.progress.slot = 0;
     }
     cfg.save(&app, uid.as_deref())?;
     *runtime.state.lock().unwrap() = Local::default();
@@ -217,7 +259,8 @@ fn decision_cards(app: &App, live: &Data, cfg: &Watch, uid: &str) -> Result<Hash
 }
 
 fn eligible(app: &App, live: &Data, t: &Task, cfg: &Watch, decisions: &HashSet<String>) -> bool {
-    t.source.starts_with(&cfg.links)
+    incoming::post_key(&t.id) == t.id
+        && t.source.starts_with(&cfg.links)
         && !t.events.iter().any(|s| s.starts_with("Автозакрытие ·"))
         && proof::allowed(t)
         && (cfg.close_withdrawn
@@ -235,6 +278,8 @@ async fn scan(
     mut cfg: Watch,
     context: Request,
     window: Option<Window>,
+    backlog: bool,
+    automatic: bool,
 ) -> Result<Json<Value>> {
     let uid = incoming::binding(app)?.ok_or_else(|| upstream(PAUSED))?;
     if incoming::links().as_ref() != Some(&cfg.links) {
@@ -242,7 +287,19 @@ async fn scan(
     }
     let runtime = &app.history.polling;
     let now = Utc::now().timestamp();
-    let (started, (mut batch, mut session)) = if let Some(window) = window {
+    let (started, (mut batch, mut session)) = if cfg.schedule.is_some() {
+        let p = &cfg.progress;
+        let (from, until) = if backlog {
+            ((p.to - 86400).max(p.from), p.to)
+        } else {
+            (p.latest.saturating_sub(120).min(now), now)
+        };
+        let stamp = |v| DateTime::from_timestamp(v, 0).ok_or(STALE);
+        (
+            now,
+            incoming::watcher_batch(app, stamp(from)?, stamp(until)?, &uid, backlog).await?,
+        )
+    } else if let Some(window) = window {
         (
             window.started,
             window.continuation.resume_session(Some(&uid)).await?,
@@ -260,13 +317,29 @@ async fn scan(
             "Источник запросил паузу дольше пяти минут. Повторите попытку позже.",
         ));
     }
-    if batch.continuation.is_none() {
+    if cfg.schedule.is_some() {
+        sorting::scheduled(app, &mut batch).await?;
+        // A checkpoint saves the source's coverage before local sorting.
+        // Carry the failure across chunks and restarts of this window only.
+        let p = &cfg.progress;
+        let previous = if backlog { &p.history } else { &p.current };
+        if previous["done"] == false
+            && previous["started"] == batch.coverage.started
+            && previous["since"] == batch.coverage.since
+            && previous["gaps"]
+                .as_array()
+                .is_some_and(|codes| codes.iter().any(|v| v == "sorting"))
+        {
+            batch.coverage.gaps.insert("sorting".into());
+            batch.partial = true;
+        }
+    } else if batch.continuation.is_none() {
         sorting::chat(app, &mut batch, false).await?;
     }
     let mut verified = Vec::new();
     let mut retry = None;
     let mut checked = 0;
-    if !batch.partial {
+    if !batch.partial && !backlog {
         let candidates = {
             let live = context.current(app).await?;
             let decisions = decision_cards(app, &live, &cfg, &uid)?;
@@ -320,7 +393,7 @@ async fn scan(
     {
         return Err(STALE);
     }
-    if let Some(continuation) = batch.continuation {
+    if let Some(continuation) = batch.continuation.take() {
         {
             let mut state = runtime.state.lock().unwrap();
             state.pending.clear();
@@ -338,7 +411,7 @@ async fn scan(
     }
     reviewed::filter(app, &batch.uid, &mut batch.tasks)?;
     let mut items = Archive {
-        tasks: batch.tasks,
+        tasks: std::mem::take(&mut batch.tasks),
         reviewed_posts: Default::default(),
         owner: String::new(),
         meetings: vec![],
@@ -386,9 +459,18 @@ async fn scan(
         commit_incoming(app, &mut live, next, &uid)?;
     }
     // Cursor always follows a durable commit. Replaying a window is safe.
+    if cfg.schedule.is_some() {
+        incoming::save_checkpoint(app, &batch, backlog)?;
+        cfg.record(&batch.coverage, backlog, now, automatic, batch.partial);
+        if let Some(pause) = retry {
+            cfg.progress.next = Utc::now().timestamp() + pause.as_secs().max(60) as i64;
+        }
+    }
     if !batch.partial {
         // Messages arriving between pages belong to the next poll.
-        cfg.cursor = started;
+        if cfg.schedule.is_none() {
+            cfg.cursor = started;
+        }
         if retry.is_some_and(|pause| pause > Duration::from_secs(300)) {
             cfg.paused = true;
             cfg.version += 1;
@@ -404,6 +486,12 @@ async fn scan(
             state.retry_at = Some(Instant::now() + pause.max(Duration::from_secs(60)));
         }
     }
+    if cfg.schedule.is_some() {
+        state.last["backlog"] = json!(backlog);
+        state.last["automatic"] = json!(automatic);
+        cfg.progress.last = state.last.clone();
+        cfg.save(app, None)?;
+    }
     drop(state);
     cfg.status(app)
 }
@@ -411,6 +499,7 @@ async fn scan(
 async fn run(app: &App, manual: Option<Request>) -> Result<Json<Value>> {
     let _guard = app.history.loading.try_lock().map_err(|_| BUSY)?;
     let changed = app.history.polling.changed.notified();
+    let automatic = manual.is_none();
     let (context, mut cfg) = {
         let live = app.live.lock().await;
         let cfg = Watch::load(app)?;
@@ -430,6 +519,17 @@ async fn run(app: &App, manual: Option<Request>) -> Result<Json<Value>> {
         });
         (context, cfg)
     };
+    let backlog = if automatic {
+        match cfg.work(Utc::now()) {
+            Some(b) => b,
+            None => return cfg.status(app),
+        }
+    } else {
+        false
+    };
+    if cfg.progress.next > Utc::now().timestamp() + 5 {
+        return Err((StatusCode::TOO_MANY_REQUESTS, incoming::RATE));
+    }
     let window = {
         let live = context.current(app).await?;
         if batch::reading_chat(app, &live)
@@ -463,7 +563,7 @@ async fn run(app: &App, manual: Option<Request>) -> Result<Json<Value>> {
     let result = tokio::select! {
         biased;
         _=changed=>Err(STALE),
-        outcome=scan(app,cfg.clone(),context,window)=>outcome,
+        outcome=scan(app,cfg.clone(),context,window,backlog,automatic)=>outcome,
     };
     if let Err((code, reason)) = result {
         let _live = app.live.lock().await;
@@ -475,6 +575,11 @@ async fn run(app: &App, manual: Option<Request>) -> Result<Json<Value>> {
                 state.retry_at = Some(Instant::now() + Duration::from_secs(60));
             }
             state.last = json!({"at":Utc::now().timestamp(),"error":reason});
+            if cfg.schedule.is_some() {
+                cfg.progress.last = state.last.clone();
+                cfg.progress.next = Utc::now().timestamp() + 60;
+                cfg.save(app, None)?;
+            }
             if code == StatusCode::BAD_GATEWAY || reason == incoming::CHANGED {
                 cfg.paused = true;
                 cfg.version += 1;
@@ -498,12 +603,29 @@ pub(crate) fn routes() -> Router<App> {
 
 pub(crate) async fn watch(app: App) {
     loop {
-        tokio::time::sleep(Duration::from_secs(45)).await;
+        let delay = if Watch::load(&app).is_ok_and(|c| c.schedule.is_some()) {
+            5
+        } else {
+            45
+        };
+        tokio::select! {
+            _ = app.history.polling.changed.notified() => continue,
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
         if app.chats.closing() {
             return;
         }
-        if !app.agent.read_only() && Watch::load(&app).is_ok_and(|cfg| cfg.enabled && !cfg.paused) {
+        if !app.agent.read_only()
+            && Watch::load(&app).is_ok_and(|cfg| cfg.work(Utc::now()).is_some())
+        {
             let _ = run(&app, None).await;
         }
     }
+}
+
+pub(super) fn goal(app: &App) -> Result<String> {
+    Ok(Watch::load(app)?
+        .schedule
+        .map(|s| s.goal)
+        .unwrap_or_default())
 }

@@ -250,16 +250,7 @@ impl Row {
             }
             _ => return Err(STALE),
         };
-        let ids: HashSet<_> = live.tasks.iter().map(|t| t.id.as_str()).collect();
-        let links: HashSet<_> = live
-            .tasks
-            .iter()
-            .flat_map(|t| {
-                std::iter::once(t.source.as_str())
-                    .chain(t.details.links.iter().map(|(_, link)| link.as_str()))
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
+        let existing = super::Existing::new(live, true);
         let reviewed = if let Payload::Chat(b) = data {
             reviewed::stored(app, &b.uid)?
         } else {
@@ -268,9 +259,8 @@ impl Row {
         selection.tasks = tasks
             .iter()
             .filter(|t| {
-                !ids.contains(t.id.as_str())
-                    && !links.contains(t.source.as_str())
-                    && !reviewed.contains(&t.id)
+                existing.duplicate(t).is_none()
+                    && !reviewed.contains(incoming::post_key(&t.id))
                     && !matches!(data,Payload::Tracker(b) if b.existing(t,live))
             })
             .collect();
@@ -864,6 +854,7 @@ fn adopt(
         return Err(STALE);
     }
     row.finish(Ok(Payload::Chat(Box::new(incoming::Batch {
+        coverage: Default::default(),
         tasks: snap.items.tasks,
         context: Default::default(),
         direct: Default::default(),

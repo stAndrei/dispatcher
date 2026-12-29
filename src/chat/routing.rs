@@ -78,6 +78,7 @@ pub async fn start(
                     "Выберите каждое существующее дело только один раз.",
                 ));
             }
+            app.chats.check_retry(&current, &route.id, &route.text)?;
             // Only a task from the original snapshot can be an existing target.
             let task = data.tasks[added..]
                 .iter_mut()
@@ -121,7 +122,7 @@ pub async fn start(
             snapshot.clone(),
             Some(text.clone()),
             Some(options),
-            false,
+            Default::default(),
             selection.clone(),
         )
         .await

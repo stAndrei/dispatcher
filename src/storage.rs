@@ -4,7 +4,7 @@ use crate::{
     Data, Task,
     agent::Settings,
     chat::{
-        recovery::{Pending, Request},
+        recovery::{Pending, Request, Scope},
         selection::Preference,
     },
     model::{Meeting, today},
@@ -30,9 +30,69 @@ const SCHEMA: &str = concat!(
 );
 
 pub struct Completion {
-    pub run: i64,
+    pub scope: std::sync::Arc<Scope>,
     pub question: Option<u64>,
     pub team: crate::team::Context,
+}
+
+// Re-read the same target even if other cards have advanced the journal
+// revision. Use the same decoder here and when loading a journal after restart.
+fn decode_task(
+    row: &rusqlite::Row<'_>,
+    messages: &mut rusqlite::Statement<'_>,
+    mode: &str,
+) -> io::Result<Task> {
+    let mut t: Task = serde_json::from_str(&row.get::<_, String>(2).map_err(sql)?)?;
+    t.id = row.get(0).map_err(sql)?;
+    t.project_id = row.get(1).map_err(sql)?;
+    let mut pairs = messages.query(params![mode, t.id]).map_err(sql)?;
+    while let Some(pair) = pairs.next().map_err(sql)? {
+        let i: usize = pair.get(0).map_err(sql)?;
+        if i != t.messages.len() {
+            return Err(io::Error::other("Нарушен порядок сообщений."));
+        }
+        t.messages
+            .push([pair.get(1).map_err(sql)?, pair.get(2).map_err(sql)?]);
+        if let Some(report) = pair.get::<_, Option<String>>(3).map_err(sql)? {
+            t.reports.insert(i, serde_json::from_str(&report)?);
+        }
+    }
+    Ok(t)
+}
+
+const PAIRS: &str = "SELECT position,question,answer,report FROM messages WHERE mode=? AND task_id=? ORDER BY position";
+
+fn current(tx: &Transaction<'_>, scope: &Scope) -> io::Result<bool> {
+    let Pending {
+        mode,
+        owner,
+        rev,
+        request,
+    } = &scope.pending;
+    let mut cards = tx
+        .prepare(
+            "SELECT t.id,t.project_id,t.body FROM pending p
+         JOIN journals j ON j.mode=p.mode AND j.owner=p.owner AND j.rev>=p.rev
+         JOIN run_checkpoints c ON c.run=p.run AND c.phase<>'conflict'
+         JOIN tasks t ON t.mode=p.mode AND t.id=c.task_id
+         WHERE p.run=? AND p.mode=? AND p.owner=? AND p.rev=? AND p.request=? AND t.id=?",
+        )
+        .map_err(sql)?;
+    let mut rows = cards
+        .query(params![
+            request.run,
+            mode,
+            owner,
+            rev,
+            encode(request)?,
+            request.id
+        ])
+        .map_err(sql)?;
+    let Some(row) = rows.next().map_err(sql)? else {
+        return Ok(false);
+    };
+    let mut messages = tx.prepare(PAIRS).map_err(sql)?;
+    Ok(decode_task(row, &mut messages, mode)? == scope.task)
 }
 
 pub struct Store(Mutex<Connection>);
@@ -221,25 +281,10 @@ impl Store {
             let mut cards = tx
                 .prepare("SELECT id,project_id,body FROM tasks WHERE mode=? ORDER BY position")
                 .map_err(sql)?;
-            let mut messages=tx.prepare("SELECT position,question,answer,report FROM messages WHERE mode=? AND task_id=? ORDER BY position").map_err(sql)?;
+            let mut messages = tx.prepare(PAIRS).map_err(sql)?;
             let mut rows = cards.query([mode]).map_err(sql)?;
             while let Some(row) = rows.next().map_err(sql)? {
-                let mut t: Task = serde_json::from_str(&row.get::<_, String>(2).map_err(sql)?)?;
-                t.id = row.get(0).map_err(sql)?;
-                t.project_id = row.get(1).map_err(sql)?;
-                let mut pairs = messages.query(params![mode, t.id]).map_err(sql)?;
-                while let Some(pair) = pairs.next().map_err(sql)? {
-                    let i: usize = pair.get(0).map_err(sql)?;
-                    if i != t.messages.len() {
-                        return Err(io::Error::other("Нарушен порядок сообщений."));
-                    }
-                    t.messages
-                        .push([pair.get(1).map_err(sql)?, pair.get(2).map_err(sql)?]);
-                    if let Some(report) = pair.get::<_, Option<String>>(3).map_err(sql)? {
-                        t.reports.insert(i, serde_json::from_str(&report)?);
-                    }
-                }
-                tasks.push(t);
+                tasks.push(decode_task(row, &mut messages, mode)?);
             }
         }
         let mut meetings = Vec::new();
@@ -269,6 +314,14 @@ impl Store {
                 r.get(0)
             })
         })
+    }
+
+    pub fn permits(&self, scope: &Scope) -> io::Result<bool> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        let permitted = current(&tx, scope)?;
+        tx.commit().map_err(sql)?;
+        Ok(permitted)
     }
 
     pub(crate) fn persist_cards(
@@ -371,16 +424,22 @@ impl Store {
     ) -> io::Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction().map_err(sql)?;
+        if let Some(completion) = &finished
+            && (completion.scope.pending.mode != mode || !current(&tx, &completion.scope)?)
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         Self::persist_cards(&tx, mode, old, data)?;
         for request in requests {
             insert_pending(&tx, mode, &data.owner, data.rev, request)?;
         }
         if let Some(Completion {
-            run,
+            scope,
             question,
             team,
         }) = finished
         {
+            let run = scope.pending.request.run;
             if mode == "live" {
                 crate::queue::answered(&tx, data, run, question).map_err(sql)?;
                 team.commit(&tx, data).map_err(sql)?;
@@ -470,6 +529,15 @@ pub(crate) fn write_cards(
         if previous == Some(t) {
             continue;
         }
+        // A normal reply appends a message and releases its own follow-up
+        // later in this transaction. Any edit of an existing card instead
+        // invalidates prior consent even if the worker dies before noticing.
+        if previous.is_some_and(|old| old.messages.len() == t.messages.len()) {
+            crate::chat::events::changed(tx, mode, &data.owner, &t.id).map_err(sql)?;
+            if mode == "live" {
+                crate::queue::changed(tx, &data.owner, &t.id).map_err(sql)?;
+            }
+        }
         let mut card = t.clone();
         card.messages.clear();
         card.reports.clear();
@@ -513,7 +581,31 @@ pub(crate) fn write_cards(
         if m.id.is_empty() || !ids.insert(&m.id) {
             return Err(io::Error::other("Некорректные идентификаторы встреч."));
         }
-        if old.and_then(|d| d.meetings.get(i)) != Some(m) {
+        let previous = old.and_then(|d| d.meetings.get(i));
+        if previous != Some(m) {
+            // Calendar sync can qualify an imported occurrence in place.
+            // Rename the old primary key in this transaction. Upserting just
+            // the new key leaves both meetings visible after a restart.
+            if let Some(before) = previous
+                && m.id
+                    .strip_prefix("calendar:")
+                    .and_then(|key| key.split_once(':'))
+                    .is_some_and(|(_, raw)| raw == before.id)
+                && !data.meetings.iter().any(|next| next.id == before.id)
+            {
+                tx.execute(
+                    "UPDATE meetings SET id=? WHERE mode=? AND id=?",
+                    params![m.id, mode, before.id],
+                )
+                .map_err(sql)?;
+                if mode == "live" && tx.table_exists(None, "prior_meetings").map_err(sql)? {
+                    tx.execute(
+                        "UPDATE prior_meetings SET target=? WHERE target=?",
+                        params![m.id, before.id],
+                    )
+                    .map_err(sql)?;
+                }
+            }
             meetings
                 .execute(params![mode, m.id, i, encode(m)?])
                 .map_err(sql)?;

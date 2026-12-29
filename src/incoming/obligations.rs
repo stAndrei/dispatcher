@@ -66,15 +66,25 @@ pub(super) struct Context {
     // the next page of this particular channel, including unsafe gaps.
     following: HashMap<String, Neighbours>,
     // A search hit and a later DM page can point at the same root.
-    threads: HashMap<String, Hit>,
+    pub(super) threads: HashMap<String, Hit>,
     handled: HashSet<String>,
 }
 
-struct Hit {
-    direct: bool,
-    id: String,
-    author: String,
-    count: Option<u64>,
+impl Context {
+    pub(super) fn mark_gap(&mut self, channel: &str) {
+        self.following
+            .entry(channel.into())
+            .or_default()
+            .push_back(None);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub(super) struct Hit {
+    pub(super) direct: bool,
+    pub(super) id: String,
+    pub(super) author: String,
+    pub(super) count: Option<u64>,
 }
 
 fn ordinary(row: &Value, users: &[Value]) -> bool {
@@ -88,9 +98,17 @@ fn ordinary(row: &Value, users: &[Value]) -> bool {
             .iter()
             .any(|u| u["id"] == author && u["is_bot"] == true)
 }
+// A bare handle is only an address in the salutation. Never infer
+// identity from a first name, quoted text or a partial match.
+fn salutation<'a>(text: &'a str, mention: &str) -> Option<&'a str> {
+    let (name, rest) = text.trim_start().split_once([',', ':'])?;
+    name.eq_ignore_ascii_case(&mention[1..]).then_some(rest)
+}
 fn addressed(text: &str, mention: &str) -> bool {
-    text.split(|c: char| !(c.is_alphanumeric() || "@._-".contains(c)))
-        .any(|s| s.trim_end_matches('.').eq_ignore_ascii_case(mention))
+    salutation(text, mention).is_some()
+        || text
+            .split(|c: char| !(c.is_alphanumeric() || "@._-".contains(c)))
+            .any(|s| s.trim_end_matches('.').eq_ignore_ascii_case(mention))
 }
 
 fn line(row: &Value, users: &[Value], uid: &str) -> Option<(bool, String)> {
@@ -118,7 +136,7 @@ impl Scan {
             return None;
         }
         let text = field(row, "message");
-        if !direct && !addressed(text, &self.mention) {
+        if !direct && row["author_id"] != self.uid && !addressed(text, &self.mention) {
             return Some(());
         }
         let root = field(row, "root_id");
@@ -145,14 +163,15 @@ impl Scan {
             return Some(());
         }
         let intent = self.intent(row, direct);
-        let first = self.found.len();
-        self.message(row, users, intent)?;
+        self.message(row, users, intent, direct)?;
         if self.context.sort_inbox
             && !direct
-            && let Some((_, task)) = self.found.get(first)
+            && self.posts.contains(id)
             && let Some(message) = line(row, users, &self.uid)
         {
-            self.context.messages.insert(task.id.clone(), vec![message]);
+            self.context
+                .messages
+                .insert(format!("post-{id}"), vec![message]);
         }
         Some(())
     }
@@ -223,11 +242,12 @@ impl Scan {
         if row["message_truncated"] == true || !safe_patch(text) || text.chars().count() > 280 {
             return Intent::Review;
         }
+        let personal = salutation(text, &self.mention);
         super::intent::classify_message(
-            text,
+            personal.unwrap_or(text),
             &self.mention[1..],
             row["author_id"] == self.uid,
-            direct,
+            direct || personal.is_some(),
             self.context.sort_inbox,
         )
     }
@@ -242,7 +262,7 @@ impl Scan {
             || root["id"] != id
             || !field(root, "root_id").is_empty()
             || page.get("thread_id").is_some_and(|v| v != id)
-            || replies.len() > 30
+            || replies.len() > super::CARD_LIMIT
             || !self.context.handled.insert(id.to_owned())
         {
             return None;
@@ -276,7 +296,9 @@ impl Scan {
                 .iter()
                 .any(|k| page[*k] == true)
             && field(page, "prev_cursor").is_empty();
-        self.partial |= !complete;
+        if !complete {
+            self.gap("replies");
+        }
         let users = page["participants"]
             .as_array()
             .map(Vec::as_slice)
@@ -289,6 +311,7 @@ impl Scan {
         let mut outgoing = None;
         let mut previous_speaker = "";
         let mut last_request = None;
+        let mut acceptance = None;
         for row in rows.clone() {
             let author = field(row, "author_id");
             let last = std::mem::replace(&mut previous_speaker, author);
@@ -312,9 +335,9 @@ impl Scan {
                     && let Some(prompt) = prior
                     && accepts(prompt, text)
                 {
-                    if sent >= self.since && !self.context.sort_inbox {
+                    if sent >= self.since && self.in_window(sent) && !self.context.sort_inbox {
                         let n = self.found.len();
-                        self.message(row, users, Intent::Waiting)?;
+                        self.message(row, users, Intent::Waiting, direct)?;
                         if let Some((_, t)) = self.found.get_mut(n) {
                             let subject = super::summary(prompt);
                             t.title = format!("Жду ответ на просьбу «{subject}»")
@@ -341,6 +364,7 @@ impl Scan {
                 {
                     if complete && *kind == Intent::Request {
                         *kind = Intent::Promise;
+                        acceptance = Some((field(request, "id"), row));
                     }
                     *activity = sent;
                     continue;
@@ -383,13 +407,29 @@ impl Scan {
             }
         }
         for (row, kind, activity) in items {
-            if activity >= self.since {
+            if activity >= self.since && self.in_window(activity) {
                 let first = self.found.len();
-                self.message(row, users, kind)?;
-                if self.context.sort_inbox
-                    && complete
-                    && let Some((_, task)) = self.found.get(first)
+                self.message(row, users, kind, direct)?;
+                // Resolve "tomorrow" from the reply date, not the earlier
+                // request. The card still links to the original obligation.
+                if let Some((id, reply)) = acceptance
+                    && row["id"] == id
+                    && kind == Intent::Promise
+                    && let Some((_, task)) = self.found.get_mut(first)
+                    && task.due.is_empty()
                 {
+                    let when =
+                        chrono::DateTime::parse_from_rfc3339(field(reply, "create_at")).ok()?;
+                    let was_starred = task.details.star;
+                    super::plan::suggest(
+                        task,
+                        field(reply, "message"),
+                        when,
+                        crate::model::today(),
+                    );
+                    task.details.star |= was_starred;
+                }
+                if self.context.sort_inbox && complete && self.found.len() > first {
                     // Never shorten a long or partially hidden thread to its
                     // question alone. Leave the card for manual review.
                     let discussion = rows.clone().skip_while(|r| r["id"] != row["id"]);
@@ -398,7 +438,9 @@ impl Scan {
                             .map(|r| line(r, users, &self.uid))
                             .collect::<Option<Vec<_>>>()
                     {
-                        self.context.messages.insert(task.id.clone(), messages);
+                        self.context
+                            .messages
+                            .insert(format!("post-{}", field(row, "id")), messages);
                     }
                 }
             }

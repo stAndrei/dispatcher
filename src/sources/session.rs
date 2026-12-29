@@ -215,6 +215,9 @@ impl Session {
         if !effort.is_empty() {
             params["effort"] = json!(effort);
         }
+        if workspace.is_some() {
+            progress.authorize()?;
+        }
         let reply = self.request("turn/start", params).await?;
         let turn = &reply["turn"];
         let id = field(turn, "id");
@@ -248,6 +251,7 @@ impl Session {
                         continue;
                     }
                     reply = approvals.response(progress) => {
+                        progress.authorize()?;
                         self.send(reply).await?;
                         continue;
                     }

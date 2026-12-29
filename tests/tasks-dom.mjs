@@ -35,3 +35,29 @@ await runDOM([first,second], async ({launch, $, click, active, until, api}) => {
   assert.equal((await api()).data.tasks.length,2);
   console.log("Справка, иллюстрации, прежний номер, «Готово», соседнее дело, отмена и повторный вход в мастер проверены.");
 });
+
+await runDOM([{...first, auto_due:true, due:"2020-01-02", details:{fields:{priorDecisions:"1"}}}],
+  async ({launch, $, click, active, until, api, sqlite}) => {
+    sqlite("CREATE TABLE prior_context(target TEXT PRIMARY KEY, body TEXT)");
+    sqlite("INSERT INTO prior_context VALUES(?,?)",first.id,JSON.stringify({evidence:"Проверил <b>срок</b>"}));
+    sqlite("CREATE TABLE prior_decisions(target TEXT, position INTEGER, body TEXT)");
+    sqlite("INSERT INTO prior_decisions VALUES(?,?,?)",first.id,1,
+      JSON.stringify({note:"Уточнил <script>",after:{status:"promised",due:"2020-01-02"}}));
+    await launch();
+    await active('[data-do=reminders]');
+    click('[data-do=reminders]');
+    await active("#reminders-read");
+    assert.match($("#modal").textContent,/Срок прошёл/);
+    click("#reminders-read");
+    await until(async () => !$("#modal").open && (await api()).reminders.length === 0, "подтверждения");
+    location.hash = "#tasks/first";
+    await active('[data-do="prior:0"]');
+    assert.match($(".card").textContent,/Из переписки · срок/);
+    click('[data-do="prior:0"]');
+    await until(() => $("#modal").open && $("#modal").textContent.includes("Обещал"), "решения");
+    assert.ok($("#modal").textContent.includes("Проверил <b>срок</b>"));
+    assert.match($("#modal").textContent,/Уточнил <script>/);
+    assert.equal($("#modal script"),null);
+    assert.equal((await api()).data.tasks[0].status,0);
+    console.log("Прежние решения и подтверждение напоминания без закрытия дела проверены.");
+  });

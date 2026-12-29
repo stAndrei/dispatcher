@@ -9,7 +9,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::io;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Request {
     pub run: i64,
     pub id: String,
@@ -24,6 +24,25 @@ pub(crate) struct Pending {
     pub owner: String,
     pub rev: u64,
     pub request: Request,
+}
+
+// A permission belongs to one request and one immutable card snapshot.
+// This snapshot never goes into the API, the durable recovery prompt or logs.
+pub(crate) struct Scope {
+    pub pending: Pending,
+    pub task: crate::Task,
+}
+
+impl Scope {
+    pub(super) fn matches(&self, job: &super::Job) -> bool {
+        let expected = &self.pending.request;
+        self.pending.mode == job.mode
+            && expected.run == job.run
+            && expected.id == job.id
+            && expected.index == job.index
+            && expected.text == job.text
+            && expected.chat_selection == job.chat_selection
+    }
 }
 
 #[derive(Default)]

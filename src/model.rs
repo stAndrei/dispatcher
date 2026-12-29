@@ -1,10 +1,19 @@
 use chrono::{Days, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn local_time(at: chrono::DateTime<Utc>) -> chrono::DateTime<FixedOffset> {
+    if let Some(zone) = std::env::var("DISPATCHER_TIMEZONE")
+        .ok()
+        .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+    {
+        at.with_timezone(&zone).fixed_offset()
+    } else {
+        at.with_timezone(&chrono::Local).fixed_offset()
+    }
+}
+
 pub fn today() -> NaiveDate {
-    Utc::now()
-        .with_timezone(&FixedOffset::east_opt(10800).unwrap())
-        .date_naive()
+    local_time(Utc::now()).date_naive()
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -36,6 +45,11 @@ pub struct Task {
     // Only the chat connector and the explicit review action set this.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub chat_review: String,
+    // Absent on older cards. Never infer provenance from the value alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_due: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_star: bool,
     pub project_id: String,
     pub code: String,
     pub details: Details,
@@ -71,6 +85,10 @@ pub struct Meeting {
     pub organizer: String,
     pub notes: String,
     pub outcome: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub preparation: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub summary: String,
     pub briefing: String,
     pub report: String,
     pub hidden: bool,
@@ -98,12 +116,18 @@ impl Task {
             "Обещал",
             "Входящие",
         ][status as usize];
-        let stamp = Utc::now().with_timezone(&FixedOffset::east_opt(10800).unwrap());
+        let stamp = local_time(Utc::now());
         let mut changes = Vec::new();
         if self.status != status {
             changes.push(name.to_owned());
         }
         if let Some(info) = details {
+            if info.clock != self.details.clock {
+                self.auto_due = false;
+            }
+            if info.star != self.details.star {
+                self.auto_star = false;
+            }
             if self.details.owner != info.owner {
                 changes.push(if info.owner.is_empty() {
                     "Исполнитель снят".into()

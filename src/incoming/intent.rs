@@ -100,20 +100,26 @@ fn subject(words: &[&str]) -> bool {
     })
 }
 
-fn commitment(words: &[&str], mine: bool) -> Option<Intent> {
-    const DELIVERY: &str =
-        "пришлю скину вышлю перешлю отправлю передам дам покажу предоставлю сообщу напишу";
-    let i = words.iter().position(|w| {
-        one_of(w,DELIVERY) || one_of(w,
+const DELIVERY: &str =
+    "пришлю скину вышлю перешлю отправлю передам дам покажу предоставлю сообщу напишу";
+
+pub(super) fn promise_word(word: &str) -> bool {
+    one_of(word, DELIVERY) || one_of(word,
         "сделаю проверю посмотрю узнаю подготовлю соберу согласую подпишу создам обновлю исправлю
-        организую назначу поставлю отвечу уточню заведу добавлю выложу оформлю")
-    })?;
+         организую назначу поставлю отвечу уточню заведу добавлю выложу оформлю")
+}
+
+fn commitment(words: &[&str], mine: bool) -> Option<Intent> {
+    let i = words.iter().position(|w| promise_word(w))?;
     let lead = &words[..i];
     if !lead.iter().all(|w| {
         date_word(w) || one_of(w,
         "я сам сама обещаю точно обязательно позже до в к ко на тогда тебе вам еще чуть хорошо ок да ага")
     }) {
         return None;
+    }
+    if mine && words[i] == "сделаю" && without_time(&words[i + 1..]).is_empty() {
+        return Some(Promise);
     }
     if !subject(&words[i + 1..]) || words.contains(&"если") {
         return Some(Review);
@@ -316,61 +322,175 @@ pub(super) fn classify_message(
     let mut addressed = direct || mine;
     let mut answer = Noise;
     for sentence in prose(text).split_inclusive(['\n', '!', '?', ';']) {
-        let words = tokens(sentence);
-        let mut part = greeting(&words, direct);
-        let mut target = None;
-        while let Some((&w, rest)) = part.split_first() {
-            if let Some(name) = w.strip_prefix('@') {
-                if !mine {
-                    target = Some(
-                        target.is_none()
-                            && !one_of(name, "all here channel everyone")
-                            && (name == login || direct && login.is_empty()),
-                    );
-                }
-            } else if matches!(part, ["вопрос" | "просьба", "к", person, ..] if person.starts_with('@'))
-            {
-                part = &part[2..];
-                continue;
-            } else if !one_of(
-                w,
-                "привет здравствуйте приветствую добрый доброе утро день вечер пожалуйста плиз спасибо срочно а и ну ты вы",
-            ) {
-                break;
-            }
-            part = rest;
-        }
-        if let Some(owner) = target {
-            addressed = owner;
-        }
-        if matches!(
-            part,
-            ["fyi" | "cc" | "копия", ..] | ["для", "информации" | "сведения", ..]
-        ) {
-            addressed = false;
-            continue;
-        }
-        if !addressed || part.is_empty() {
-            continue;
-        }
-        let part = match part {
-            ["мне", "нужен" | "нужна" | "нужны", ..] => &part[1..],
-            _ => part,
-        };
-        let part = without_time(part);
-        match clause(part, mine, sentence.ends_with('?')) {
+        match classify_part(sentence, &login, mine, direct, &mut addressed, sort_inbox) {
             Request => return Request,
             i @ (Promise | Waiting) => answer = i,
             Review if answer == Noise => answer = Review,
-            // The agent can recognise an implicit request. Keep the same
-            // addressing and quotation boundaries as the local classifier.
-            Noise if sort_inbox && !mine && answer == Noise && !social(part) && subject(part) => {
-                answer = Review
-            }
             _ => {}
         }
     }
     answer
+}
+
+fn classify_part(
+    sentence: &str,
+    login: &str,
+    mine: bool,
+    direct: bool,
+    addressed: &mut bool,
+    sort_inbox: bool,
+) -> Intent {
+    let words = tokens(sentence);
+    let mut part = greeting(&words, direct);
+    let mut target = None;
+    while let Some((&w, rest)) = part.split_first() {
+        if let Some(name) = w.strip_prefix('@') {
+            if !mine {
+                target = Some(
+                    target.is_none()
+                        && !one_of(name, "all here channel everyone")
+                        && (name == login || direct && login.is_empty()),
+                );
+            }
+        } else if matches!(part, ["вопрос" | "просьба", "к", person, ..] if person.starts_with('@'))
+        {
+            part = &part[2..];
+            continue;
+        } else if !one_of(
+            w,
+            "привет здравствуйте приветствую добрый доброе утро день вечер пожалуйста плиз спасибо срочно а и ну ты вы",
+        ) {
+            break;
+        }
+        part = rest;
+    }
+    if let Some(owner) = target {
+        *addressed = owner;
+    }
+    if matches!(
+        part,
+        ["fyi" | "cc" | "копия", ..] | ["для", "информации" | "сведения", ..]
+    ) {
+        *addressed = false;
+        return Noise;
+    }
+    if !*addressed || part.is_empty() {
+        return Noise;
+    }
+    let part = match part {
+        ["мне", "нужен" | "нужна" | "нужны", ..] => &part[1..],
+        _ => part,
+    };
+    let part = without_time(part);
+    match clause(part, mine, sentence.ends_with('?')) {
+        // Let the agent consider implicit requests within the very same
+        // addressing and quotation boundaries as the local classifier.
+        Noise if sort_inbox && !mine && !social(part) && subject(part) => Review,
+        intent => intent,
+    }
+}
+
+// Only cut at the start of another independent action, never between
+// objects ("пришли смету и договор") or alternatives ("или").
+fn coordinated(sentence: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = sentence;
+    for (i, _) in sentence.match_indices(char::is_whitespace) {
+        let right = sentence[i..].trim_start();
+        let prefix = sentence[..i].trim_end();
+        let (before, connector) = prefix
+            .rsplit_once(char::is_whitespace)
+            .unwrap_or(("", prefix));
+        let left = if matches!(connector, "и" | "а" | "затем" | "также") {
+            before.trim_end_matches(',')
+        } else if prefix.ends_with(',') {
+            prefix.trim_end_matches(',')
+        } else {
+            continue;
+        };
+        let word = right
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(',')
+            .to_lowercase();
+        if !(imperative(&word) || promise_word(&word) || word.starts_with('@')) {
+            continue;
+        }
+        let offset = sentence.len() - rest.len();
+        if left.len() <= offset {
+            continue;
+        }
+        let first = &sentence[offset..left.len()];
+        if !matches!(classify(first, "", false, true), Request | Waiting)
+            && classify(first, "", true, true) != Promise
+        {
+            continue;
+        }
+        parts.push(first);
+        rest = right;
+    }
+    parts.push(rest);
+    parts
+}
+
+// Keep original casing for display. A fragmented quote, conditional or
+// embedded URL is never reinterpreted as a fresh instruction.
+pub(super) fn actions<'a>(
+    text: &'a str,
+    login: &str,
+    mine: bool,
+    direct: bool,
+) -> Vec<(&'a str, Intent)> {
+    let mut result = Vec::new();
+    if text.contains(['«', '»', '“', '”', '„', '"', '`']) {
+        return result;
+    }
+    let mut addressed = direct || mine;
+    let login = login.to_lowercase();
+    let mut start = 0;
+    let mut seen = std::collections::HashSet::new();
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let rest = &text[end..];
+        if !rest.is_empty()
+            && c != '\n'
+            && (!matches!(c, '.' | '!' | '?' | ';') || !rest.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        let sentence = text[start..end].trim();
+        start = end;
+        if sentence.is_empty() || sentence.starts_with('>') {
+            continue;
+        }
+        for piece in coordinated(sentence) {
+            let normalized = prose(piece);
+            let normalized = normalized.trim();
+            let role = classify_part(normalized, &login, mine, direct, &mut addressed, false);
+            if matches!(role, Request | Promise | Waiting)
+                && seen.insert(tokens(normalized).join(" "))
+            {
+                result.push((piece, role));
+            }
+        }
+    }
+    result
+}
+
+// Stable FNV-1a over the normalised action, never over its position.
+// A reordered list in the same post must keep its local decisions.
+pub(super) fn action_key(text: &str, mention: &str) -> u64 {
+    let normalized = prose(text);
+    let mention = mention.to_lowercase();
+    let words = tokens(&normalized);
+    let words = words.strip_prefix(&[mention.as_str()]).unwrap_or(&words);
+    words
+        .join(" ")
+        .bytes()
+        .fold(0xcbf29ce484222325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        })
 }
 
 // Matching is deliberately narrower than classification. A yes/no answer to
@@ -443,6 +563,18 @@ pub(super) fn accepts(request: &str, reply: &str) -> bool {
             return true;
         }
         rest = tail;
+    }
+    // A relative promise can add a date to an undated request. Never
+    // silently replace a date, time or other numeric qualifier in a request.
+    if !ask_words
+        .iter()
+        .any(|w| date_word(w) || w.chars().any(|c| c.is_ascii_digit()))
+    {
+        rest = match rest {
+            ["сегодня" | "завтра" | "послезавтра", tail @ ..]
+            | [tail @ .., "сегодня" | "завтра" | "послезавтра"] => tail,
+            _ => rest,
+        };
     }
     rest = rest.strip_prefix(&["я"]).unwrap_or(rest);
     if rest == ["сделаю"] {
@@ -597,6 +729,10 @@ mod tests {
         let mine = |text| classify(text, "owner", true, true);
         assert_eq!(mine("Завтра до 15:00 я пришлю отчёт"), Promise);
         assert_eq!(mine("Хорошо, я подготовлю смету"), Promise);
+        assert_eq!(mine("Сделаю"), Promise);
+        assert_eq!(mine("Я сделаю завтра"), Promise);
+        assert_eq!(mine("Если получится, сделаю"), Noise);
+        assert_eq!(dm("Сделаю"), Review);
         assert_eq!(mine("Проверь смету"), Noise);
         assert_eq!(mine("Я не обещал, что пришлю смету"), Noise);
         assert_eq!(mine("Я пришлю смету, если успею"), Review);
@@ -639,6 +775,8 @@ mod tests {
         }
         assert!(accepts("@owner, можешь проверить смету?", "Проверю смету"));
         assert!(accepts("Проверь расчёт", "Да, сделаю"));
+        assert!(accepts("Проверь расчёт", "Сделаю завтра"));
+        assert!(accepts("Проверь расчёт", "Завтра проверю расчёт"));
         for request in [
             "Где отчёт?",
             "Ты уже подписал?",
@@ -648,6 +786,51 @@ mod tests {
         ] {
             assert!(!accepts(request, "да"), "{request}");
         }
+    }
+
+    #[test]
+    fn one_post_can_request_multiple_results_with_distinct_recipients() {
+        let parts = actions(
+            "@owner проверь смету и подпиши договор. @other пришли документ. @owner где оплата?",
+            "owner",
+            false,
+            false,
+        );
+        assert_eq!(
+            parts,
+            [
+                ("@owner проверь смету", Request),
+                ("подпиши договор.", Request),
+                ("@owner где оплата?", Request)
+            ]
+        );
+        for text in [
+            "Пришли договор и смету",
+            "Пришли договор или проверь оплату",
+            "FYI. Пришли отчёт",
+            "> Пришли договор. Проверь оплату",
+            "Проверь и подпиши договор",
+            "Пришли смету. Пришли смету!",
+        ] {
+            assert!(actions(text, "owner", false, true).len() <= 1, "{text}");
+        }
+        let parts = actions(
+            "Я пришлю смету завтра, подпишу договор сегодня",
+            "owner",
+            true,
+            true,
+        );
+        assert_eq!(
+            parts,
+            [
+                ("Я пришлю смету завтра", Promise),
+                ("подпишу договор сегодня", Promise)
+            ]
+        );
+        assert_eq!(
+            action_key("@owner Проверь смету!", "@owner"),
+            action_key("проверь смету.", "@owner")
+        );
     }
 
     #[test]
@@ -661,6 +844,7 @@ mod tests {
             ("Пришли смету", "Хорошо, если успею"),
             ("Пришли смету и проверь платеж", "Ок"),
             ("Пришли смету завтра", "Пришлю смету сегодня"),
+            ("Пришли смету сегодня", "Сделаю завтра"),
             ("Проверь смету до 12:00", "Проверю смету до 16:00"),
             ("До пятницы согласуй договор", "Согласую договор в субботу"),
             ("Подпиши договор 12", "Подпишу договор 21"),

@@ -54,6 +54,7 @@ pub(crate) async fn save(
             && star != task.details.star
         {
             task.details.star = star;
+            task.auto_star = false;
             task.record(task.status);
         }
     }
@@ -71,6 +72,7 @@ pub(crate) async fn save(
                     upstream("Не удалось сохранить важные проекты и дела.")
                 }
             })?;
+        app.chats.invalidate_changed("live", &current, &next, None);
         retro::changes(&app.db, &current, &next);
         *current = next;
     }

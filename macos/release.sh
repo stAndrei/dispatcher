@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 key=$(realpath "${SPARKLE_PRIVATE_KEY_FILE:?Укажите путь к файлу ключа Sparkle вне проекта}")
 unset SPARKLE_PRIVATE_KEY_FILE
 [[ -f "$key" && $key != "$PWD/"* ]] || { echo "Храните ключ вне проекта." >&2; exit 1; }
+python3 -I scripts/product.py verify >&2
 macos/bundle.sh >&2
 app="$PWD/target/macos/Dispatcher.app"
 sign="$PWD/target/macos/bin/sign_update"
@@ -71,6 +72,7 @@ deny=$(git config --local --get dispatcher.denyFile || true)
 args=(--worktree --archive "$zip")
 if [[ -n "$deny" ]]; then args+=(--deny-file "$deny"); fi
 python3 -I scripts/privacy.py "${args[@]}" >&2
+python3 -I scripts/product.py verify >&2
 if [[ -d "$out" ]]; then mv "$out" "$stage/previous"; fi
 mv "$stage/assets" "$out"
 echo "$out"
