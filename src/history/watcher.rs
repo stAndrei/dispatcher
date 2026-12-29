@@ -242,10 +242,10 @@ async fn scan(
     }
     let runtime = &app.history.polling;
     let now = Utc::now().timestamp();
-    let (started, mut batch) = if let Some(window) = window {
+    let (started, (mut batch, mut session)) = if let Some(window) = window {
         (
             window.started,
-            window.continuation.resume(Some(&uid)).await?,
+            window.continuation.resume_session(Some(&uid)).await?,
         )
     } else {
         let since = cfg.cursor.saturating_sub(120).clamp(now - 86400, now);
@@ -264,6 +264,8 @@ async fn scan(
         sorting::chat(app, &mut batch, false).await?;
     }
     let mut verified = Vec::new();
+    let mut retry = None;
+    let mut checked = 0;
     if !batch.partial {
         let candidates = {
             let live = context.current(app).await?;
@@ -286,12 +288,20 @@ async fn scan(
                 .collect::<Vec<_>>()
         };
         for (t, check_decision) in candidates {
-            let proof = if check_decision {
-                decision::evidence(app, &t, &batch.direct).await?
+            checked += 1;
+            let result = if check_decision {
+                decision::evidence(app, &mut session, &t, &batch.direct).await
             } else {
-                incoming::evidence(app, &t).await?
+                session.evidence(&t).await
             };
-            if let Some(ev) = proof
+            if matches!(result, Err((StatusCode::TOO_MANY_REQUESTS, incoming::RATE))) {
+                // The inbox was read completely. Save it once, but never
+                // close a card on an interrupted round of verification.
+                verified.clear();
+                retry = Some(session.retry_after());
+                break;
+            }
+            if let Some(ev) = result?
                 && if ev.withdrawn {
                     cfg.close_withdrawn
                 } else {
@@ -302,6 +312,7 @@ async fn scan(
             }
         }
     }
+    session.close().await?;
     let mut live = context.current(app).await?;
     if Watch::load(app)?.version != cfg.version
         || incoming::links().as_ref() != Some(&cfg.links)
@@ -378,11 +389,21 @@ async fn scan(
     if !batch.partial {
         // Messages arriving between pages belong to the next poll.
         cfg.cursor = started;
+        if retry.is_some_and(|pause| pause > Duration::from_secs(300)) {
+            cfg.paused = true;
+            cfg.version += 1;
+        }
         cfg.save(app, None)?;
     }
     state.pending = pending;
-    state.offset += 2;
+    state.offset += checked;
     state.last = json!({"at":now,"added":added,"closed":closed,"partial":batch.partial});
+    if let Some(pause) = retry {
+        state.last["deferred_checks"] = json!(true);
+        if !cfg.paused {
+            state.retry_at = Some(Instant::now() + pause.max(Duration::from_secs(60)));
+        }
+    }
     drop(state);
     cfg.status(app)
 }

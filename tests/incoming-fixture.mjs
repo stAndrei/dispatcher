@@ -126,6 +126,8 @@ function page(name,args) {
   }
 }
 
+// A fresh process must establish identity before it can read any history.
+let identified=false;
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params}=JSON.parse(line);
   if(method==="initialize"){
@@ -137,6 +139,17 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(method,"tools/call");
   const name=params.name;
   appendFileSync(file("requests"),name+"\n");
+  if (mode==="watch" && name!=="whoami") assert.ok(identified,"Unverified MCP session");
+  if (mode==="watch" && existsSync(file("watch-error"))) {
+    const issue=JSON.parse(readFileSync(file("watch-error"),"utf8"));
+    if (name===issue.tool) {
+      if (name==="get_thread") assert.equal(params.arguments.thread_id,"ask");
+      if (name==="get_channel_posts") assert.equal(params.arguments.channel,"one");
+      const message=issue.code===403 ? "Access denied despite quota 429" : "Too many requests";
+      notify({id,error:{code:issue.code,message,data:{retry_after:60}}});
+      continue;
+    }
+  }
   if (mode==="hold-preview" && name==="whoami") {
     while (!existsSync(file("continue-preview"))) await new Promise(resolve=>setTimeout(resolve,20));
   }
@@ -148,6 +161,7 @@ for await (const line of createInterface({input:process.stdin})) {
     notify({id,error:{code:401,message:"private denial"}});
   } else {
     const data=page(name,params.arguments);
+    if(name==="whoami") identified=true;
     const result=name==="find_channels" ? {content:[{type:"text",text:JSON.stringify(data)}]} :
       {structuredContent:data};
     notify({id,result});

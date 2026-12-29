@@ -301,6 +301,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     const time = new Date(last.at * 1000).toLocaleString("ru-RU", {timeZone:"Europe/Moscow"});
     return esc(time) + " МСК · Добавлено " + esc(last.added) + " · Закрыто " + esc(last.closed) +
       (data.pending ? " · Ждут повторной сверки " + esc(data.pending) : "") +
+      (last.deferred_checks ? " · Источник ограничил частоту запросов. Сверка ответов отложена." : "") +
       (last.partial ? " · Источник вернул часть истории. Автозакрытие пропущено." : "");
   }
 

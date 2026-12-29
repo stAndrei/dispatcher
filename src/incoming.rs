@@ -545,7 +545,8 @@ impl Scan {
     }
 }
 
-struct Session {
+pub(crate) struct Session {
+    profile: Profile,
     peer: Peer,
     uid: String,
     account: String,
@@ -554,7 +555,12 @@ impl Session {
     async fn open(p: &Profile, expected: Option<&str>) -> Result<Self> {
         let mut peer = Peer::open(p).await?;
         let (uid, account) = Self::identify(&mut peer, expected).await?;
-        Ok(Self { peer, uid, account })
+        Ok(Self {
+            profile: p.clone(),
+            peer,
+            uid,
+            account,
+        })
     }
 
     async fn identify(peer: &mut Peer, expected: Option<&str>) -> Result<(String, String)> {
@@ -593,11 +599,73 @@ pub(crate) async fn review(app: &App, task: &Task) -> Result<Option<(Value, Opti
     let proof = proof::inspect(task, &c.uid, &c.account, &c.links, &c.raw);
     Ok(Some((c.raw, proof.map(|e| e.citation))))
 }
-pub(crate) async fn evidence(app: &App, task: &Task) -> Result<Option<proof::Evidence>> {
+async fn evidence(app: &App, task: &Task) -> Result<Option<proof::Evidence>> {
     let Some(c) = conversation(app, &task.source).await? else {
         return Ok(None);
     };
     Ok(proof::inspect(task, &c.uid, &c.account, &c.links, &c.raw))
+}
+
+// A poll keeps its own verified connection for follow-up reads. The next
+// poll always opens a new connection and verifies the account again.
+impl Session {
+    pub(crate) fn retry_after(&self) -> Duration {
+        self.peer.retry_after
+    }
+
+    pub(crate) async fn close(self) -> Result<()> {
+        self.peer.close().await;
+        if profile().as_ref() != Some(&self.profile) {
+            return Err(upstream(PROFILE));
+        }
+        Ok(())
+    }
+
+    fn current(&self) -> Result<()> {
+        if profile().as_ref() != Some(&self.profile) {
+            return Err(upstream(PROFILE));
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, name: &str, args: Value) -> Result<Value> {
+        sleep(Duration::from_millis(350)).await;
+        self.current()?;
+        let page = tokio::time::timeout(Duration::from_secs(20), self.peer.read(name, args))
+            .await
+            .map_err(|_| upstream(ACCESS))??;
+        self.current()?;
+        Ok(page)
+    }
+
+    async fn conversation(&mut self, url: &str) -> Result<Option<Conversation>> {
+        let Some(id) = url
+            .strip_prefix(&self.profile.links)
+            .filter(|id| valid_id(id))
+        else {
+            return Ok(None);
+        };
+        let raw = self
+            .read("get_thread", json!({"thread_id":id,"limit":30}))
+            .await?;
+        // Replies may resolve to a parent thread. Never match a different root.
+        if raw["root_post"]["id"] != id {
+            return Ok(None);
+        }
+        Ok(Some(Conversation {
+            raw,
+            uid: self.uid.clone(),
+            account: self.account.clone(),
+            links: self.profile.links.clone(),
+        }))
+    }
+
+    pub(crate) async fn evidence(&mut self, task: &Task) -> Result<Option<proof::Evidence>> {
+        let Some(c) = self.conversation(&task.source).await? else {
+            return Ok(None);
+        };
+        Ok(proof::inspect(task, &c.uid, &c.account, &c.links, &c.raw))
+    }
 }
 pub(crate) async fn check(app: &App) -> Result<(String, String)> {
     let p = profile().ok_or_else(|| upstream(PROFILE))?;
@@ -615,36 +683,23 @@ pub(crate) async fn check(app: &App) -> Result<(String, String)> {
 }
 async fn conversation(app: &App, url: &str) -> Result<Option<Conversation>> {
     let Some(p) = profile() else { return Ok(None) };
-    let Some(id) = url.strip_prefix(&p.links).filter(|id| valid_id(id)) else {
+    if !url.strip_prefix(&p.links).is_some_and(valid_id) {
         return Ok(None);
-    };
+    }
     tokio::time::timeout(Duration::from_secs(20), async {
         let mut session = Session::open(&p, binding(app)?.as_deref()).await?;
-        let raw = session
-            .peer
-            .read("get_thread", json!({"thread_id":id,"limit":30}))
-            .await?;
-        session.peer.close().await;
-        if profile().as_ref() != Some(&p) {
-            return Err(upstream(PROFILE));
-        }
-        if raw["root_post"]["id"] != id {
-            // Replies may resolve to a parent thread. Never match a different root.
-            return Ok(None);
-        }
-        Ok(Some(Conversation {
-            raw,
-            uid: session.uid,
-            account: session.account,
-            links: p.links.clone(),
-        }))
+        let result = session.conversation(url).await?;
+        session.close().await?;
+        Ok(result)
     })
     .await
     .map_err(|_| upstream(ACCESS))?
 }
 
 pub async fn load(days: u8, expected: Option<&str>, sort_inbox: bool) -> Result<Batch> {
-    since_time(period(days)?, expected, sort_inbox).await
+    let (batch, session) = since_time(period(days)?, expected, sort_inbox).await?;
+    session.close().await?;
+    Ok(batch)
 }
 
 fn period(days: u8) -> Result<DateTime<Utc>> {
@@ -666,14 +721,14 @@ pub(crate) async fn since_time(
     since: DateTime<Utc>,
     expected: Option<&str>,
     sort_inbox: bool,
-) -> Result<Batch> {
+) -> Result<(Batch, Session)> {
     let p = profile().ok_or_else(|| upstream(PROFILE))?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let Session { peer, uid, account } = timeout_at(deadline, Session::open(&p, expected))
+    let session = timeout_at(deadline, Session::open(&p, expected))
         .await
         .map_err(|_| upstream(TIMEOUT))??;
-    let scan = new_scan(p, uid, &account, since, sort_inbox)?;
-    collect(scan, peer, account, deadline).await
+    let scan = new_scan(p, session.uid.clone(), &session.account, since, sort_inbox)?;
+    collect(scan, session, deadline).await
 }
 
 fn new_scan(
@@ -849,6 +904,12 @@ impl Continuation {
     }
 
     pub async fn resume(self, expected: Option<&str>) -> Result<Batch> {
+        let (batch, session) = self.resume_session(expected).await?;
+        session.close().await?;
+        Ok(batch)
+    }
+
+    pub(crate) async fn resume_session(self, expected: Option<&str>) -> Result<(Batch, Session)> {
         let scan = self.scan;
         if profile().as_ref() != Some(&scan.profile) {
             return Err(upstream("Профиль изменился. Проверьте источник истории."));
@@ -863,16 +924,16 @@ impl Continuation {
         if scan.mention.strip_prefix('@') != Some(session.account.as_str()) {
             return Err((axum::http::StatusCode::CONFLICT, CHANGED));
         }
-        collect(scan, session.peer, session.account, deadline).await
+        collect(scan, session, deadline).await
     }
 }
 
 async fn collect(
     mut scan: Scan,
-    mut peer: Peer,
-    account: String,
+    mut session: Session,
     deadline: Instant,
-) -> Result<Batch> {
+) -> Result<(Batch, Session)> {
+    let peer = &mut session.peer;
     let mut reason = "pages";
     let mut pause = Duration::ZERO;
     for _ in 0..PAGE_LIMIT {
@@ -908,7 +969,6 @@ async fn collect(
             Err(_) => return Err(upstream(TIMEOUT)),
         }
     }
-    peer.close().await;
     if profile().as_ref() != Some(&scan.profile) {
         return Err(upstream("Профиль изменился. Проверьте источник истории."));
     }
@@ -936,16 +996,17 @@ async fn collect(
                 None,
             )
         };
-    Ok(Batch {
+    let batch = Batch {
         tasks,
         context,
         direct,
-        account,
+        account: session.account.clone(),
         uid,
         partial,
         continuation,
         deferred,
-    })
+    };
+    Ok((batch, session))
 }
 
 #[cfg(test)]

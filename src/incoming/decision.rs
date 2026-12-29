@@ -1,8 +1,7 @@
 //! A model can identify the answer, but cannot supply its author, date or URL.
 use super::{
-    ACCESS, App, Conversation, DateTime, Duration, HashSet, Result, Session, Task, Utc, Value,
-    conversation, field, intent, json, legacy_intent, profile, proof, safe_patch, summary,
-    upstream, valid_id,
+    App, DateTime, HashSet, Result, Session, Task, Utc, Value, field, intent, json, legacy_intent,
+    proof, safe_patch, summary, valid_id,
 };
 
 pub(crate) fn candidate(t: &Task) -> bool {
@@ -42,23 +41,6 @@ fn standalone(post: &Value) -> bool {
 
 // Read the newest page only. A cursor for older posts is harmless if the
 // original request and everything since it are present on this page.
-async fn latest(c: &Conversation, channel: &str) -> Result<Option<Value>> {
-    let Some(p) = profile().filter(|p| p.links == c.links) else {
-        return Ok(None);
-    };
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let mut session = Session::open(&p, Some(&c.uid)).await?;
-        let page = session
-            .peer
-            .read("get_channel_posts", json!({"channel":channel,"limit":30}))
-            .await?;
-        session.peer.close().await;
-        Ok((profile().as_ref() == Some(&p) && session.account == c.account).then_some(page))
-    })
-    .await
-    .map_err(|_| upstream(ACCESS))?
-}
-
 fn direct<'a>(page: &'a Value, root: &Value, t: &Task, uid: &str) -> Option<Vec<&'a Value>> {
     let channel = field(root, "channel_id");
     let id = field(root, "id");
@@ -151,10 +133,11 @@ fn answer(posts: &[&Value], uid: &str) -> Option<usize> {
 
 pub(crate) async fn evidence(
     app: &App,
+    session: &mut Session,
     t: &Task,
     channels: &HashSet<String>,
 ) -> Result<Option<proof::Evidence>> {
-    let Some(c) = conversation(app, &t.source).await? else {
+    let Some(c) = session.conversation(&t.source).await? else {
         return Ok(None);
     };
     let raw = &c.raw;
@@ -198,10 +181,9 @@ pub(crate) async fn evidence(
         && standalone(root)
         && channels.contains(channel)
     {
-        let Some(recent) = latest(&c, channel).await? else {
-            return Ok(None);
-        };
-        page = recent;
+        page = session
+            .read("get_channel_posts", json!({"channel":channel,"limit":30}))
+            .await?;
         direct(&page, root, t, &c.uid)
     } else {
         proof::complete(raw, t, id, &c.uid)

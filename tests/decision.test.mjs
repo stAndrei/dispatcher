@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {mkdir, writeFile} from "node:fs/promises";
 import {join, resolve} from "node:path";
 import {test} from "node:test";
+import {setTimeout as delay} from "node:timers/promises";
 import {journal} from "./request-fixture.mjs";
 
 const links = "https://localhost/pl/";
@@ -30,19 +31,20 @@ async function setup(t, task=card, sort=true, close=true) {
   const {verification}=await ctx.api("history/check",context);
   await ctx.api("history/watch",{context,version:0,enabled:true,confirmed:true,verification,
     close_replies:close,close_withdrawn:false});
-  const poll=async feed=>{
+  const poll=async (feed,status=200)=>{
     await ctx.save("feed",JSON.stringify({posts:[],...feed}));
-    return ctx.api("history/poll",await envelope());
+    return ctx.api("history/poll",await envelope(),status);
   };
   const thread=(answers=[reply],flags={})=>poll({threads:{ask:{
     root_post:{...request,reply_count:answers.length},posts:answers.map(p=>({...p,root_id:"ask"})),...flags,
   }}});
-  const dm=(posts=[reply,request],patch={},type="direct")=>poll({
+  const dm=(posts=[reply,request],patch={},type="direct",mentions=[],status=200)=>poll({
+    posts:mentions,
     channels:[{id:"one",type,last_post_at:at(1)}],
     threads:{ask:{root_post:request,posts:[]}},
     channel:{channel_id:"one",posts,next_cursor:"older",...patch},
-  });
-  return {...ctx,thread,dm};
+  },status);
+  return {...ctx,thread,dm,envelope};
 }
 
 test("Решение из личного диалога без ветки сверяется по двум чтениям, в карточке остаётся только ссылка и время",async t=>{
@@ -65,7 +67,8 @@ test("Решение из личного диалога без ветки све
 });
 
 test("Последняя страница диалога от старых реплик к новым, без идентификатора канала на самих сообщениях",async t=>{
-  const {dm,read,sqlite}=await setup(t);
+  const {dm,read,sqlite,save}=await setup(t);
+  await save("requests","");
   sqlite("INSERT INTO preferences(name,body) VALUES('preparation',?)",JSON.stringify({
     version:1, items:{"post-ask":{stamp:1,at:1,text:"Прежняя рекомендация",coverage:""}}
   }));
@@ -75,7 +78,10 @@ test("Последняя страница диалога от старых ре�
   page.push({id:request.id,create_at:request.create_at,message:request.message,author_id:request.author_id},
     {id:reply.id,create_at:reply.create_at,message:"Давай оставим первый вариант",author_id:reply.author_id});
   assert.equal((await dm(page)).pending,1);
+  const cycle=["whoami","find_channels","search_posts","get_thread","get_channel_posts"];
+  assert.deepEqual((await read("requests")).trim().split("\n"),cycle);
   assert.equal((await dm(page)).last.closed,1);
+  assert.deepEqual((await read("requests")).trim().split("\n"),[...cycle,...cycle]);
   for(const line of (await read("sort-input")).trim().split("\n")){
     assert.deepEqual(JSON.parse(line)[0].messages,[[false,request.message],[true,"Давай оставим первый вариант"]]);
   }
@@ -130,6 +136,62 @@ test("Оба разрешения обязательны. Важное, обещ
     const {thread,read,stop}=await setup(t,{...card,...patch},sort,close);
     assert.equal((await thread()).pending,0);
     assert.doesNotMatch(await read("requests"),/get_thread/);
+    await stop();
+  }
+});
+
+for (const tool of ["get_thread","get_channel_posts"]) {
+  test(`Лимит ${tool} при повторной сверке сохраняет собранные обращения и откладывает закрытие`,async t=>{
+    const {api,dm,save,read,envelope}=await setup(t);
+    const first=await dm();
+    assert.equal(first.pending,1);
+    // The polling cursor has one-second resolution.
+    const wait=(first.cursor+1)*1000-Date.now();
+    if(wait>0) await delay(wait);
+    await save("requests","");
+    await save("watch-error",JSON.stringify({tool,code:429}));
+    await save("sort-answer",JSON.stringify([{index:0,verdict:"action"}]));
+    const mentions=[{id:"fresh",author_id:"sender",create_at:new Date().toISOString(),
+      message:"@reader, проверь остатки в отчёте"}];
+    const result=await dm(undefined,{},"direct",mentions);
+    assert.equal(result.last.deferred_checks,true);
+    assert.equal(result.last.partial,false);
+    assert.equal(result.last.added,1);
+    assert.equal(result.last.closed,0);
+    assert.equal(result.pending,0);
+    assert.equal(result.paused,false);
+    assert.ok(result.cursor>first.cursor);
+    const calls=await read("requests");
+    const expected=["whoami","find_channels","search_posts","get_thread"];
+    if(tool==="get_channel_posts") expected.push(tool);
+    assert.deepEqual(calls.trim().split("\n"),expected);
+    const tasks=(await api()).data.tasks;
+    assert.equal(tasks.find(task=>task.id===card.id).status,7);
+    assert.equal(tasks.find(task=>task.id==="post-fresh").status,7);
+    await api("history/poll",await envelope(),429);
+    assert.equal(await read("requests"),calls);
+    assert.deepEqual((await api()).data.tasks,tasks);
+    assert.equal((await api("history/status",await envelope())).cursor,result.cursor);
+  });
+}
+
+test("Лимит первого whoami не продвигает курсор, отказ при сверке приостанавливает наблюдение",async t=>{
+  for(const [tool,code,status] of [["whoami",429,429],["get_thread",403,502]]){
+    const {api,dm,save,read,envelope,stop}=await setup(t);
+    const before=await api("history/status",await envelope());
+    await save("requests","");
+    await save("watch-error",JSON.stringify({tool,code}));
+    await dm(undefined,{},"direct",[],status);
+    const result=await api("history/status",await envelope());
+    assert.equal(result.paused,code===403);
+    assert.equal(result.pending,0);
+    if(tool==="whoami") assert.equal(result.cursor,before.cursor);
+    const calls=await read("requests");
+    assert.deepEqual(calls.trim().split("\n"),tool==="whoami" ? ["whoami"] :
+      ["whoami","find_channels","search_posts","get_thread"]);
+    await api("history/poll",await envelope(),code===403 ? 400 : 429);
+    assert.equal(await read("requests"),calls);
+    assert.equal((await api()).data.tasks[0].status,7);
     await stop();
   }
 });
