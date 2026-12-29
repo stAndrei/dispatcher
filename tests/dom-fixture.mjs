@@ -70,7 +70,7 @@ export async function runDOM(tasks, scenario) {
       if (name === "index.html") markup = text;
     }
 
-    async function launch({demo = false} = {}) {
+    async function launch({demo = false, readOnly = false} = {}) {
       dom?.window.close();
       dom = new JSDOM(markup, {url:base + "/#hub", pretendToBeVisual:true, virtualConsole});
       const {window} = dom;
@@ -100,7 +100,7 @@ export async function runDOM(tasks, scenario) {
       globalThis.setInterval = window.setInterval.bind(window);
       try { await import("../web/app.js?session=" + ++attempt); }
       finally { globalThis.setInterval = original; }
-      await active("#hub-input");
+      await active(readOnly ? ".hub-read" : "#hub-input");
     }
     async function profile(name, data) {
       const root = join(server.dir, ".config", "dispatcher");

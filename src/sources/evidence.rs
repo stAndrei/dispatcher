@@ -23,6 +23,54 @@ struct Profile {
     prefix: String,
 }
 
+impl Profile {
+    fn valid(&self) -> bool {
+        let Ok(authority) = self.host.parse::<axum::http::uri::Authority>() else {
+            return false;
+        };
+        let host = authority.host();
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+            && (host == self.host || authority.port_u16().is_some())
+            && !self.host.contains('@')
+            && matches!(self.kind.as_str(), "merge" | "issue" | "page" | "ci")
+            && self.command.is_absolute()
+            && self.command.is_file()
+            && self.args.len() <= 16
+            && self
+                .args
+                .iter()
+                .all(|a| !sensitive(a) && !a.chars().any(char::is_control))
+            && self.prefix.len() <= 32
+            && self
+                .prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+}
+
+fn parse_profiles(raw: &[u8]) -> Vec<Profile> {
+    if raw.len() > 32768 {
+        return vec![];
+    }
+    serde_json::from_slice(raw).unwrap_or_default()
+}
+
+pub(crate) fn valid_profile(raw: &[u8]) -> bool {
+    let profiles = parse_profiles(raw);
+    let mut seen = HashSet::new();
+    !profiles.is_empty()
+        && profiles
+            .iter()
+            .all(|p| p.valid() && seen.insert((p.host.to_ascii_lowercase(), &p.kind)))
+}
+
+pub(crate) fn profile_count() -> usize {
+    profiles().iter().filter(|p| p.valid()).count()
+}
+
 fn profiles() -> Vec<Profile> {
     let Some(home) = env::home_dir() else {
         return vec![];
@@ -43,7 +91,7 @@ fn profiles() -> Vec<Profile> {
     }
     fs::read(path)
         .ok()
-        .and_then(|s| serde_json::from_slice(&s).ok())
+        .map(|s| parse_profiles(&s))
         .unwrap_or_default()
 }
 
@@ -91,6 +139,122 @@ fn params(kind: &str, path: &str) -> Option<(&'static str, Value)> {
         }
         _ => None,
     }
+}
+
+// CI endpoints expose much more than a build status. Accept only a canonical
+// project path and numeric job or pipeline ID, never logs or artifacts.
+fn ci_resource(path: &str) -> Option<(&str, &str, u64)> {
+    let (project, tail) = path.strip_prefix('/')?.split_once("/-/")?;
+    let (kind, number) = tail.split_once('/')?;
+    if !project.contains('/')
+        || project.split('/').any(|part| {
+            matches!(part, "" | "." | ".." | "-")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        || !matches!(kind, "jobs" | "pipelines")
+        || number.starts_with('0')
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((project, kind, number.parse().ok()?))
+}
+
+fn ci_operation<'a>(list: &'a Value, prefix: &str, kind: &str) -> Option<&'a Value> {
+    let tools = list["tools"].as_array()?;
+    if !list["error"].is_null()
+        || [
+            "isError",
+            "partial",
+            "truncated",
+            "incomplete",
+            "has_more",
+            "hasMore",
+        ]
+        .iter()
+        .any(|&k| !list[k].is_null() && list[k] != false)
+        || ["nextCursor", "next_cursor"]
+            .iter()
+            .any(|&k| !list[k].is_null() && list[k] != "")
+        || (!list["total"].is_null() && list["total"] != tools.len())
+    {
+        return None;
+    }
+    let mut names = HashSet::new();
+    if tools.iter().any(|t| {
+        let name = field(t, "name");
+        name.trim().is_empty() || !names.insert(name)
+    }) {
+        return None;
+    }
+    let tool = tools.iter().find(|t| {
+        let Some(name) = field(t, "name").strip_prefix(prefix) else {
+            return false;
+        };
+        match kind {
+            "jobs" => matches!(name, "get_job" | "get_project_job" | "get_pipeline_job"),
+            "pipelines" => matches!(name, "get_pipeline" | "get_project_pipeline"),
+            _ => false,
+        }
+    })?;
+    let hints = &tool["annotations"];
+    if hints["readOnlyHint"] == false || hints["destructiveHint"] == true {
+        return None;
+    }
+    Some(tool)
+}
+
+fn ci_status(raw: Value, id: u64) -> Option<Value> {
+    let item = match &raw["result"] {
+        Value::String(text) => serde_json::from_str(text).ok()?,
+        Value::Object(_) => raw["result"].clone(),
+        _ => raw,
+    };
+    let state = field(&item, "status");
+    const STATES: &str = "created waiting_for_resource preparing pending running success failed canceled canceling skipped manual scheduled";
+    if (item["id"] != id && field(&item, "id") != id.to_string())
+        || !STATES.split_whitespace().any(|s| s == state)
+        || !item["error"].is_null()
+        || item["isError"] == true
+    {
+        return None;
+    }
+    let mut result = json!({"status":state});
+    for key in ["created_at", "started_at", "finished_at", "updated_at"] {
+        if let Ok(date) = chrono::DateTime::parse_from_rfc3339(field(&item, key)) {
+            result[key] = json!(date.to_rfc3339());
+        }
+    }
+    Some(result)
+}
+
+async fn read_ci(profile: &Profile, path: &str) -> Result<Value> {
+    let fail = || upstream("Не удалось подтвердить статус CI.");
+    let (project, kind, id) = ci_resource(path).ok_or_else(fail)?;
+    let mut peer = incoming::Peer::connect(&profile.command, &profile.args).await?;
+    let list = peer.tools().await?;
+    let tool = ci_operation(&list, &profile.prefix, kind).ok_or_else(fail)?;
+    let key = if kind == "jobs" {
+        "job_id"
+    } else {
+        "pipeline_id"
+    };
+    let props = &tool["inputSchema"]["properties"];
+    let value = if props[key]["type"] == "string" {
+        json!(id.to_string())
+    } else {
+        json!(id)
+    };
+    let raw = peer
+        .read(
+            field(tool, "name"),
+            json!({"project_id":project, (key):value}),
+        )
+        .await?;
+    peer.close().await;
+    ci_status(raw, id).ok_or_else(fail)
 }
 
 fn excerpt(text: &str) -> Option<String> {
@@ -147,6 +311,17 @@ async fn read(app: &App, t: &Task, name: &str, url: &str, profiles: &[Profile]) 
     let uri = url.parse::<axum::http::Uri>().map_err(|_| fail())?;
     let host = uri.authority().ok_or_else(fail)?.as_str();
     let path = uri.path_and_query().ok_or_else(fail)?.as_str();
+    let matching: Vec<_> = profiles
+        .iter()
+        .filter(|p| p.host.eq_ignore_ascii_case(host))
+        .collect();
+    if path.contains("/-/jobs/") || path.contains("/-/pipelines/") {
+        let profile = matching
+            .into_iter()
+            .find(|p| p.kind == "ci" && p.valid())
+            .ok_or_else(|| upstream("Для проверки CI настройте подключение MCP этого сервера."))?;
+        return read_ci(profile, path).await;
+    }
     if url == t.source {
         if let Some((data, proof)) = incoming::review(app, t).await? {
             let raw = facts(&data).ok_or_else(fail)?;
@@ -155,26 +330,15 @@ async fn read(app: &App, t: &Task, name: &str, url: &str, profiles: &[Profile]) 
     } else if let Some(data) = incoming::thread(app, url).await? {
         return facts(&data).ok_or_else(fail);
     }
-    if let Some(p) = profiles.iter().find(|p| p.host.eq_ignore_ascii_case(host)) {
-        let (method, params) = params(&p.kind, path).ok_or_else(fail)?;
-        if !p.command.is_absolute()
-            || !p.command.is_file()
-            || p.args.len() > 16
-            || p.args
-                .iter()
-                .any(|a| sensitive(a) || a.chars().any(char::is_control))
-        {
+    if !matching.is_empty() {
+        let (p, (method, params)) = matching
+            .into_iter()
+            .find_map(|p| params(&p.kind, path).map(|op| (p, op)))
+            .ok_or_else(fail)?;
+        if !p.valid() {
             return Err(fail());
         }
-        if p.prefix.len() > 32
-            || !p
-                .prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err(fail());
-        }
-        let method = if method == "get_issue" {
+        let method = if matches!(method, "get_issue" | "get_merge_request") {
             format!("{}{method}", p.prefix)
         } else {
             method.into()
@@ -358,4 +522,55 @@ pub(crate) async fn collect(app: &App, d: &Data, t: &Task) -> (String, String) {
         ),
         summary,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_accepts_only_canonical_job_and_pipeline_links() {
+        assert_eq!(
+            ci_resource("/group/sub/app/-/pipelines/22"),
+            Some(("group/sub/app", "pipelines", 22))
+        );
+        for path in [
+            "/app/-/jobs/1",
+            "/group/../app/-/jobs/1",
+            "/group/%2fapp/-/jobs/1",
+            "/group/app/-/jobs/0",
+            "/group/app/-/jobs/+1",
+            "/group/app/-/jobs/7/trace",
+            "/group/app/-/pipelines/33?query=1",
+            "/group/app/-/pipelines/33#fragment",
+        ] {
+            assert!(ci_resource(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn ci_requires_complete_read_only_discovery() {
+        for list in [
+            json!({"tools":[{"name":"get_job"}], "nextCursor":"next"}),
+            json!({"tools":[{"name":"get_job"}], "partial":true}),
+            json!({"tools":[{"name":"get_job"},{"name":"get_job"}]}),
+            json!({"tools":[{"name":"get_job","annotations":{"readOnlyHint":false}}]}),
+            json!({"tools":[{"name":"get_job","annotations":{"destructiveHint":true}}]}),
+            json!({"tools":[{"name":"get_job_trace"}]}),
+        ] {
+            assert!(ci_operation(&list, "", "jobs").is_none());
+        }
+    }
+
+    #[test]
+    fn ci_checks_the_id_and_returns_only_status_and_valid_dates() {
+        let raw = json!({"result":{"id":"7","status":"failed","trace":"hidden",
+            "variables":["hidden"], "started_at":"hidden","finished_at":"2026-01-01T10:00:00+03:00"}});
+        assert!(ci_status(raw.clone(), 8).is_none());
+        assert!(ci_status(json!({"id":7,"status":"untrusted"}), 7).is_none());
+        assert_eq!(
+            ci_status(raw, 7),
+            Some(json!({"status":"failed","finished_at":"2026-01-01T10:00:00+03:00"}))
+        );
+    }
 }

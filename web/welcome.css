@@ -306,3 +306,100 @@
   margin: 0;
   accent-color: var(--key);
 }
+
+/* All five sections remain directly reachable on narrow screens. */
+#modal:has(#welcome-nav:not([hidden])) {
+  width: min(95vw, 670px);
+}
+#welcome-nav:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0,1fr));
+  margin: -5px 0 19px;
+  gap: 4px;
+  background: var(--faint);
+  border-radius: 13px;
+  padding: 4px;
+}
+#welcome-nav button {
+  padding: 10px 1px;
+  border-radius: 10px;
+  font-size: .83rem;
+  font-weight: 550;
+  color: var(--soft);
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+}
+#welcome-nav button:hover { background: var(--bg) }
+#welcome-nav [aria-current] {
+  color: var(--key);
+  background: var(--bg);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 10%);
+}
+#welcome-diagnostics, #welcome-focus, #welcome-diagnostics > div:not(.row,[hidden],:empty) {
+  display: grid;
+  gap: 12px;
+}
+#welcome-diagnostics :is(p,div):empty { display: none }
+#welcome-diagnostics small, .setup-list small, #welcome-focus small {
+  color: var(--soft);
+  display: block;
+  line-height: 1.45;
+}
+#welcome-diagnostics h3 { font-size: 1rem }
+#welcome-stage .setup-help { margin: 0 }
+.setup-help summary { color: var(--key); cursor: pointer; font-weight: 560 }
+.setup-help p, .setup-help ol { margin: 10px 0 }
+.setup-help ol { padding-left: 18px }
+.setup-help > code {
+  display: block;
+  font-size: .9em;
+  background: var(--faint);
+  padding: 12px;
+  border-radius: 8px;
+  user-select: all;
+}
+.setup-list > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 0;
+  border-block-start: 1px solid var(--line);
+}
+.setup-list > div > span { flex: 1 1 180px }
+.setup-options {
+  max-height: min(20vh, 175px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 4px;
+}
+#welcome-options { max-height: min(30vh, 305px) }
+.setup-options label, .setup-options > small {
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.setup-options label:hover { background: var(--faint) }
+.setup-options label:has(:checked) { background: var(--tint); color: var(--key) }
+.setup-options input[type=checkbox] {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--key);
+}
+@media (max-width: 520px) {
+  #modal:has(#welcome) .modalbody { padding-inline: 14px }
+  #welcome-nav:not([hidden]) { grid-template-columns: repeat(3, minmax(0,1fr)) }
+  #welcome-nav button {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 42px;
+    font-size: .8rem;
+  }
+  #welcome-nav .ic { display: none }
+}

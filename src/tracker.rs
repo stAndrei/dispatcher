@@ -61,7 +61,7 @@ fn valid_key(key: &str) -> bool {
         && number.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn origin(raw: &str) -> Option<String> {
+pub(crate) fn origin(raw: &str) -> Option<String> {
     let raw = raw.strip_suffix('/').unwrap_or(raw);
     let authority = raw.strip_prefix("https://")?;
     let (host, port) = match authority.split_once(':') {

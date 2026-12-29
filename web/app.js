@@ -215,6 +215,7 @@ const preferencesFor = t => workPreferences.get(t.id) || { reviewer: true, autop
 const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
 let interrupted = [];
 const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
+let pinnedProjects = [], evidenceProfiles = 0;
 let team, trackerLabel, historyLabel, firstRun, replyCandidates = new Set();
 const historyButton = () => allowActions() ? b("welcome", "Загрузить историю", "History", "smallbtn") : "";
 const resourceFor = id => team?.resources.find(r => r.id === id);
@@ -310,6 +311,8 @@ function hydrate(result) {
     queued = new Map(result.queue.map(item => [item.id, item]));
     queueVersion = result.queue_version;
     team = allowActions() ? result.team : undefined;
+    evidenceProfiles = allowActions() ? result.evidence_profiles || 0 : 0;
+    pinnedProjects = allowActions() ? result.pinned_projects || [] : [];
     trackerLabel = allowActions() ? result.tracker_label : undefined;
     replyCandidates = new Set(result.reply_candidates || []);
     historyLabel = allowActions() ? result.history_label : undefined;
@@ -523,7 +526,7 @@ function topBar() {
  ${b("shortcuts", "<kbd>?</kbd>", "Keyboard", "ib shortcut-button", "Горячие клавиши")}
  ${routeBtn("guide", "Как работать", "BookOpen", "guidebtn quiet")}
  ${b("connection", `<i class="led unknown"></i><span>Codex CLI</span>${I("ChevronDown")}`, "", "connection", "Подключение Codex")}
- ${ib("theme", "SunMoon", "Сменить тему")}${b("mode", mode === "demo" ? "Демо" : "Мои данные", "", "demo mode")}</div></header>`;
+ ${ib("setup", "Radio", "Настроить Диспетчер")}${ib("theme", "SunMoon", "Сменить тему")}${b("mode", mode === "demo" ? "Демо" : "Мои данные", "", "demo mode")}</div></header>`;
 }
 function nav() {
   const row = (k) =>
@@ -606,7 +609,8 @@ function today() {
 }
 function pageQueue() {
   const list = getQueue(page);
-  if (page === "projects") return title("Проекты", "Открытые дела") + groups(list, rowTask);
+  if (page === "projects") return title("Проекты", "Открытые дела",
+    allowActions() ? b("setup:priorities","Выбрать важное","Star","smallbtn") : "") + groups(list, rowTask);
   return (
     title(
       sections[page][0],
@@ -636,10 +640,10 @@ function pageQueue() {
 }
 function groups(list, render) {
   return (
-    Array.from(new Set(list.map((t) => t.project)))
+    Array.from(new Set([...(allowActions() ? pinnedProjects : []), ...list.map((t) => t.project)]))
       .map((project) => {
         const rows = list.filter((t) => t.project === project);
-        return sub(esc(project), rows.length) + rows.map(render).join("");
+        return sub((allowActions() && pinnedProjects.includes(project) ? I("Star")+" " : "") + esc(project), rows.length) + rows.map(render).join("");
       })
       .join("") || placeholder("Проекты появятся после создания дел")
   );
@@ -1564,6 +1568,11 @@ async function withProjects(openDialog) {
 
 function health() {
   return title("Настройки", "Личный журнал") +
+    `<section class="box background"><h2>Настройка Диспетчера</h2>
+      <p>Проверьте агента, подключите источники и календарь, перенесите историю и выберите важные дела.</p>
+      ${mode === "live" ? b("setup","Мастер настройки","Radio","primary")
+        : b("live:setup","Открыть мастер в рабочем журнале","Radio")}
+    </section>` +
     `<section class="box background"><h2>Запуск агента</h2>
       ${workflowBar(chatSelection, {}, false, false)}
       <div class="row wrap settings-model">${pickerButton("model", "Выбрать модель", "")}${pickerButton("effort", "Уровень рассуждения", "")}</div>
@@ -1728,6 +1737,11 @@ function center() {
   return pageQueue();
 }
 function queueIds() {
+  if (page === "projects" && allowActions() && pinnedProjects.length) {
+    const list = getQueue(page);
+    const names = new Set([...pinnedProjects, ...list.map(t => t.project)]);
+    return [...names].flatMap(name => list.filter(t => t.project === name).map(t => t.id));
+  }
   if (page === "tree" || custom.find((v) => v.id === page)?.view === "tree")
     return treeRows(tableData()).map(({ t }) => t.id);
   return (
@@ -2488,29 +2502,51 @@ function routeWork(projects, projectVersion, kickoff) {
   });
 }
 
-function showWelcome() {
-  if (!allowActions() || busy) return;
+function showWelcome(step = "history") {
+  if (mode !== "live" || !agent || busy) return;
+  if (dirty) return toast("Сначала сохраните заметки встречи");
   const journal = journalKey, version = agent.settings.version;
-  welcome({modal, dismiss, toast, apiRequest, journalKey:journal, agentVersion:version, rev:data.rev,
+  async function reload() {
+    const latest = await fetchJournal();
+    if (!allowActions() || journal !== journalKey || latest.journal_key !== journal ||
+        latest.agent?.settings.version !== version || latest.data.rev < data.rev)
+      throw Error("Журнал изменился. Обновите страницу.");
+    if (latest.data.rev !== data.rev) undoItem = null;
+    hydrate(latest);
+    return latest;
+  }
+  const setup = {
+    step, reload, readOnly:readOnly(), tracker:() => importTracker(true),
+    snapshot:() => ({selection:chatSelection, day, tasks, pinned:pinnedProjects, label:historyLabel, trackerLabel, evidenceProfiles}),
+    select:(name, expected) => persistSelection(defaultSelection(name), expected),
+  };
+  welcome({setup, modal, dismiss, toast, apiRequest, journalKey:journal, agentVersion:version, rev:data.rev,
     label:historyLabel, trackerLabel, tracker:importTracker, settings:() => go("health"),
     async finish(to) {
-      if (!allowActions() || journalKey !== journal) return;
-      try {
+      if (mode !== "live" || journalKey !== journal) return;
+      if (setup.readOnly) {
+        if (to === "health") go(to);
+        else if (!dirty) render(true);
+        return;
+      }
+      if (!allowActions()) return;
+      if (firstRun) try {
         await apiRequest("welcome", {journal_key:journal, agent_version:version});
         firstRun = false;
       } catch (error) { toast(error.message); }
-      if (!to || !allowActions() || journalKey !== journal) return;
+      if (!allowActions() || journalKey !== journal || $("#modal").open) return;
       try {
-        const latest = await fetchJournal();
-        if (journalKey !== journal || mode !== "live") return;
-        if (latest.data.rev >= data.rev) hydrate(latest);
-        go(to);
-      } catch { toast("Обновите журнал, чтобы увидеть результат импорта."); }
+        await reload();
+        if ($("#modal").open || dirty) return;
+        if (to?.startsWith("setup:")) return showWelcome(to.slice(6));
+        if (to) go(to);
+        else render(true);
+      } catch (error) { toast(error.message); }
     },
   });
 }
 
-function importTracker() {
+function importTracker(resume = false) {
   if (!allowActions()) return;
   const journal = journalKey;
   trackerDialog({ modal, apiRequest, journalKey, agentVersion:agent.settings.version,
@@ -2519,8 +2555,13 @@ function importTracker() {
       const latest = await fetchJournal();
       if (journal !== journalKey || !allowActions()) return;
       if (latest.data.rev >= data.rev) hydrate(latest);
+      if (resume) {
+        $("#modal").addEventListener("close", () => {
+          if (!$("#modal").open && journalKey === journal) showWelcome("priorities");
+        },{once:true});
+      }
       dismiss();
-      go("inbox");
+      if (!resume) go("inbox");
       toast("Добавлено дел · " + result.created + " · Уже в журнале · " + result.existing);
     },
   });
@@ -3185,7 +3226,12 @@ function handle(command, button) {
           dismiss();
           toast(e.message);
         })
-        .finally(() => (busy = ""));
+        .finally(() => {
+          busy = "";
+          if (op === "live" && n === "setup" && mode === "live") {
+            showWelcome("agent");
+          }
+        });
       break;
     }
     case "dismiss":
@@ -3227,6 +3273,10 @@ function handle(command, button) {
       return withProjects((projects, version) => routeWork(projects, version, n));
     case "manual":
       return showManual();
+    case "setup":
+      if (dirty) return toast("Сначала сохраните заметки встречи");
+      if (mode !== "live") return go("health");
+      return showWelcome(n === "priorities" ? n : "agent");
     case "welcome":
       return showWelcome();
     case "tracker":
@@ -3825,6 +3875,8 @@ async function startJournal() {
 startJournal()
   .then(() => {
     route();
-    if ((firstRun || location.hash === "#import") && !$("#modal").open) showWelcome();
+    if ((firstRun || location.hash === "#import") && !$("#modal").open) {
+      showWelcome(location.hash === "#import" || historyLabel ? "history" : "agent");
+    }
   })
   .catch((err) => ($("#root").textContent = "Ошибка загрузки. " + err.message));

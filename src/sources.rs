@@ -338,7 +338,19 @@ fn tracker() -> Option<Tracker> {
     if !meta.is_file() || meta.len() > 4096 {
         return None;
     }
-    let profile: Tracker = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    parse_tracker(&fs::read(path).ok()?)
+}
+
+pub(crate) fn valid_tracker(raw: &[u8]) -> bool {
+    parse_tracker(raw)
+        .is_some_and(|p| p.origin.is_empty() || crate::tracker::origin(&p.origin).is_some())
+}
+
+fn parse_tracker(raw: &[u8]) -> Option<Tracker> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let profile: Tracker = serde_json::from_slice(raw).ok()?;
     let name = |s: &str| {
         (1..=64).contains(&s.len())
             && s.bytes()

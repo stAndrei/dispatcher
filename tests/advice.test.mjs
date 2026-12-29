@@ -118,3 +118,58 @@ test("После явного отказа MCP другие ссылки тог�
   assert.match(body,/Пропущено после отказа источника/);
   assert.doesNotMatch(body,/private denial|прочитано/);
 });
+
+async function verifyCI(t, scenario, links, kinds=["merge","ci"]) {
+  const {api,ask,poll,read,dir}=await journal(t,{env:{CI_FIXTURE:scenario},
+    data:{owner:"actor",tasks:[{id:"review",title:"Сверка сборки",details:{links}}]}});
+  const config=join(dir,".config","dispatcher");
+  await mkdir(config,{recursive:true});
+  await writeFile(join(config,"evidence.json"),JSON.stringify(kinds.map(kind=>({
+    kind,host:"localhost",prefix:kind==="ci"?"test_":"",
+    command:process.execPath,args:[resolve("tests/evidence-fixture.mjs")],
+  }))),{mode:0o600});
+  const job=await poll(await ask("Проверить"));
+  assert.equal(job.error,null);
+  const body=(await api()).data.tasks[0].messages[0][1];
+  assert.doesNotMatch(body,/hidden log|private denial/);
+  return {body,read};
+}
+
+const ciLinks=[
+  ["Задание","https://localhost/group/app/-/jobs/7"],
+  ["Сборка","https://localhost/group/sub/app/-/pipelines/18"],
+];
+
+test("CI и запрос на слияние на одном сервере используют только разрешённые методы своих профилей", async t=>{
+  const {body,read}=await verifyCI(t,"ok",[
+    ...ciLinks,
+    ["Запрос","https://localhost/group/app/-/merge_requests/3"],
+    ["Журнал","https://localhost/group/app/-/jobs/7/trace"],
+    ["Другой сервер","https://127.0.0.1/group/app/-/jobs/7"],
+  ]);
+  assert.match(body,/Задание — прочитано/);
+  assert.match(body,/Сборка — прочитано/);
+  assert.match(body,/Запрос — прочитано/);
+  assert.match(body,/Журнал — Не удалось подтвердить статус CI/);
+  assert.match(body,/Другой сервер — Для проверки CI настройте/);
+  assert.equal(await read("read-method"),"get_merge_request");
+  assert.equal(await read("ci-calls"),"tools/list\ntest_get_project_job\ntools/list\ntest_get_pipeline\n");
+});
+
+test("Профиль запросов на слияние сам по себе не даёт доступ к CI", async t=>{
+  const {body,read}=await verifyCI(t,"ok",ciLinks,["merge"]);
+  assert.match(body,/Для проверки CI настройте/);
+  await assert.rejects(read("ci-calls"),{code:"ENOENT"});
+});
+
+test("После отказа MCP проверка CI останавливается до следующего источника того же сервера", async t=>{
+  const {body,read}=await verifyCI(t,"denied",ciLinks);
+  assert.match(body,/Пропущено после отказа источника/);
+  assert.equal(await read("ci-calls"),"tools/list\n");
+});
+
+test("Проверка CI не вызывает метод без разрешения на чтение", async t=>{
+  const {body,read}=await verifyCI(t,"unsafe",ciLinks.slice(0,1));
+  assert.match(body,/Не удалось подтвердить статус CI/);
+  assert.equal(await read("ci-calls"),"tools/list\n");
+});

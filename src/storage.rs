@@ -12,7 +12,7 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, io, path::Path, sync::Mutex, time::Duration};
+use std::{collections::BTreeSet, fs, io, path::Path, sync::Mutex, time::Duration};
 
 const SCHEMA: &str = concat!(
     "CREATE TABLE journals(mode TEXT PRIMARY KEY, owner TEXT NOT NULL, rev INTEGER NOT NULL);",
@@ -288,6 +288,39 @@ impl Store {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         write_cards(tx, mode, data, Some(old))
+    }
+
+    pub fn pinned_projects(&self) -> crate::Result<BTreeSet<String>> {
+        let failure = || crate::upstream("Не удалось прочитать важные проекты.");
+        let body: Option<String> = self
+            .with(|db| {
+                db.query_row(
+                    "SELECT body FROM preferences WHERE name='pinned-projects'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .map_err(|_| failure())?;
+        serde_json::from_str(body.as_deref().unwrap_or("[]")).map_err(|_| failure())
+    }
+
+    pub fn save_priorities(
+        &self,
+        old: &Data,
+        data: &Data,
+        projects: &BTreeSet<String>,
+    ) -> io::Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction().map_err(sql)?;
+        Self::persist_cards(&tx, "live", old, data)?;
+        tx.execute(
+            "INSERT INTO preferences(name,body) VALUES('pinned-projects',?)
+            ON CONFLICT(name) DO UPDATE SET body=excluded.body",
+            [encode(projects)?],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)
     }
 
     pub fn incoming_uid(&self) -> io::Result<Option<String>> {

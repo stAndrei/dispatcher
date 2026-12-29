@@ -43,7 +43,9 @@ function instructions(harness) {
     ${codex ? "установите Codex CLI и проверьте PATH или путь DISPATCHER_CODEX" :
       "проверьте установку командой <code>o3 version</code> и доступность O3 в PATH"}.
     Для входа используйте <code>${signIn}</code>.</p>
-    <small>Диспетчер проверит версии локальных программ. Вход, соединение с моделью и доступ к данным проверяются отдельно.</small>`;
+    <small>Проверка CLI покажет версии программ. ${harness === "o3_claude"
+      ? "Для проверки модели Диспетчер отправит один запрос «Reply with exactly OK». Он расходует лимит. Дела и история не передаются. Инструменты отключены."
+      : "Проверка каталога запросит список моделей у CLI. Вход и ответ модели она не проверяет."}</small>`;
 }
 
 function checkRow(name, result) {
@@ -73,36 +75,114 @@ export function diagnosticSummary(report) {
     <p><small>Сборка ${esc(build)} · ${new Date().toLocaleTimeString("ru-RU")}</small></p>`;
 }
 
+// Construct the clipboard text from a narrow allowlist. Never copy raw JSON,
+// command output, errors, account names, WSL distribution names or model IDs.
+export function diagnosticText(report, probe) {
+  const version = v => /^\d{1,8}\.\d{1,8}\.\d{1,8}$/.test(v) ? v : "";
+  const check = (command, result) => ({
+    command, ok:result.ok === true, version:version(result.version),
+    elapsed_ms:Number.isSafeInteger(result.elapsed_ms) ? result.elapsed_ms : null,
+  });
+  const text = {
+    app:version(report.app),
+    build:/^[a-f0-9]{16}$/.test(report.build) ? report.build : "",
+    os:["windows","macos","linux"].includes(report.os) ? report.os : "",
+    wsl:!!report.wsl?.selected,
+    checks:[check(versionCommand[report.harness], report.cli)],
+  };
+  if (report.o3) text.checks.push(check("o3 version", report.o3));
+  if (probe?.harness === report.harness) {
+    const command = probe.kind === "catalog" ? versionCommand[report.harness].replace("--version","debug models") : "model";
+    text.checks.push(check(command, probe));
+  }
+  return JSON.stringify(text,null,2);
+}
+
+export function diagnosticPanel(harness) {
+  return `<div id="diagnostic-help">${instructions(harness)}</div>
+    <div class="row wrap">
+      <button type="button" class="btn" id="diagnostic-check">${I("Radio")}Проверить CLI</button>
+      <button type="button" class="btn" id="diagnostic-model">Проверить ${harness === "o3_claude" ? "модель" : "каталог"}</button>
+    </div>
+    <p id="diagnostic-answer" role="status"></p>
+    <div id="diagnostic-result" role="status"></div>
+    <div id="diagnostic-support" hidden>
+      <button type="button" class="btn smallbtn" id="diagnostic-copy">${I("Copy")}Скопировать отчёт</button>
+      <small id="diagnostic-copied" role="status">Только версии, среда, команды, результат и длительность.</small>
+    </div>`;
+}
+
+export function bindDiagnostics({root, apiRequest, harness, signal}) {
+  const get = id => root.querySelector("#diagnostic-" + id);
+  const check = get("check"), model = get("model"), copy = get("copy");
+  const cli = get("result"), answer = get("answer"), support = get("support"), copied = get("copied");
+  let report, probe;
+  const name = harnessName({harness});
+  const run = async isModel => {
+    if (check.disabled || signal?.aborted) return;
+    check.disabled = model.disabled = copy.disabled = true;
+    const output = isModel ? answer : cli;
+    const wait = harness === "o3_claude" ? "Жду ответа модели · до 45 с…" : "Запрашиваю каталог CLI…";
+    output.textContent = isModel ? wait : "Проверяю " + name + "…";
+    if (isModel) probe = undefined;
+    else {
+      report = undefined;
+      support.hidden = true;
+    }
+    try {
+      const result = await apiRequest(isModel ? "diagnostics/model" : "diagnostics", {harness}, signal);
+      if (signal?.aborted || !output.isConnected) return;
+      if (isModel) {
+        probe = result;
+        if (result.kind === "catalog") {
+          const selection = result.default_model ? "Выбор модели оставлен за CLI." : result.ok
+            ? "Сохранённая модель есть в списке." : "Сохранённой модели нет в списке. Проверьте выбор в настройках модели.";
+          output.textContent = `Моделей в каталоге · ${result.count}. ${selection} Запрос модели не отправлялся.`;
+        } else {
+          const which = result.default_model ? "Модель CLI по умолчанию" : "Сохранённая модель";
+          output.textContent = result.ok
+            ? `${which} вернула OK за ${result.elapsed_ms} мс. Доступ к источникам проверяется отдельно.`
+            : `${which} · нет подтверждения от ${name}. Проверьте CLI, вход и доступ к модели. Если профиль не поддерживает проверку без инструментов, можно продолжить без неё.`;
+        }
+      } else {
+        report = result;
+        output.innerHTML = diagnosticSummary(report);
+        support.hidden = false;
+      }
+      copied.textContent = "Только версии, среда, команды, результат и длительность.";
+    } catch (error) {
+      if (!signal?.aborted) output.textContent = error.message;
+    } finally {
+      check.disabled = model.disabled = copy.disabled = false;
+    }
+  };
+  check.onclick = () => run(false);
+  model.onclick = () => run(true);
+  copy.onclick = async () => {
+    if (!report || copy.disabled || signal?.aborted) return;
+    try {
+      await navigator.clipboard.writeText(diagnosticText(report, probe));
+      copied.textContent = "Отчёт скопирован.";
+    } catch {
+      copied.textContent = "Не удалось скопировать отчёт. Проверьте доступ к буферу обмена.";
+    }
+  };
+}
+
 export function showDiagnostics({modal, apiRequest, harness}) {
   modal("Проверить подключение", `<label>Инструмент
     <select id="diagnostic-harness">${harnessOptions(harness)}</select></label>
-    <div id="diagnostic-help">${instructions(harness)}</div>
-    <div id="diagnostic-result" role="status"></div>`,
-    '<button type="button" class="btn primary" id="diagnostic-check">Проверить</button>');
+    <div id="diagnostic-panel"></div>`);
   const dialog = document.getElementById("modal");
+  const root = dialog.querySelector("#diagnostic-panel");
   const select = dialog.querySelector("#diagnostic-harness");
-  const output = dialog.querySelector("#diagnostic-result");
-  const button = dialog.querySelector("#diagnostic-check");
   const controller = new AbortController();
   dialog.addEventListener("close", () => controller.abort(), {once:true});
   select.onchange = () => {
-    output.textContent = "";
-    dialog.querySelector("#diagnostic-help").innerHTML = instructions(select.value);
+    root.innerHTML = diagnosticPanel(select.value);
+    bindDiagnostics({root,apiRequest,harness:select.value,signal:controller.signal});
   };
-  button.onclick = async () => {
-    const selected = select.value;
-    select.disabled = button.disabled = true;
-    output.textContent = "Проверяю " + harnessName({harness:selected}) + "…";
-    try {
-      const report = await apiRequest("diagnostics", {harness:selected}, controller.signal);
-      if (output.isConnected) output.innerHTML = diagnosticSummary(report);
-    } catch (error) {
-      output.textContent = error.message;
-    } finally {
-      select.disabled = button.disabled = false;
-      button.textContent = "Проверить ещё раз";
-    }
-  };
+  select.onchange();
 }
 
 // Loading a catalog is explicit. Preserve the typed model, including when

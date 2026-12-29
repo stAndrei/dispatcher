@@ -1,3 +1,4 @@
+import { onboarding } from "./onboarding.js";
 import { esc, I } from "./actions.js";
 
 const periods = [0, 7, 14, 30];
@@ -69,9 +70,9 @@ function extraFiles(files) {
 }
 
 export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVersion, rev,
-  label, trackerLabel, finish, tracker, settings}) {
-  modal("Загрузка истории",
-    '<section id="welcome"><div id="welcome-stage"></div><p id="welcome-message" role="status"></p></section>',
+  label, trackerLabel, finish, tracker, settings, setup}) {
+  modal(setup ? "Настройка Диспетчера" : "Загрузка истории",
+    '<section id="welcome"><nav id="welcome-nav" aria-label="Шаги настройки" hidden></nav><div id="welcome-stage"></div><p id="welcome-message" role="status"></p></section>',
     '<div id="welcome-actions"></div>');
   const dialog = document.getElementById("modal");
   const get = key => dialog.querySelector("#welcome" + (key ? "-" + key : ""));
@@ -83,6 +84,15 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   const envelope = {mode:"live", journal_key:journalKey, agent_version:agentVersion, rev};
   const files = {};
   let source = label ? "chat" : "journal", days = 7, file, preview, result;
+  const nav = setup && get("nav");
+  async function reload() {
+    const latest = await setup.reload();
+    if (!active()) return;
+    envelope.rev = rev = latest.data.rev;
+    planRev = rev + 1;
+    label = latest.history_label;
+    trackerLabel = latest.tracker_label;
+  }
   let loading = false, saving = false, target, next;
   let timer, attempts = 0, paused = "";
 
@@ -126,6 +136,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   }
   function show(body, footer) {
     announce();
+    if (nav) nav.hidden = true;
     stage.inert = false;
     stage.innerHTML = body;
     actions.innerHTML = footer;
@@ -133,13 +144,15 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     stage.querySelector("h3").focus({preventScroll:true});
   }
   function waiting(pending, write = false, canPause = false) {
+    if (nav) nav.inert = pending;
     loading = pending;
     stage.inert = pending && !canPause;
     saving = cross.disabled = pending && write;
     root.toggleAttribute("data-saving", saving);
     root.setAttribute("aria-busy", String(pending));
     for (const btn of actions.querySelectorAll("button")) {
-      if (btn.id !== "welcome-skip") btn.disabled = pending;
+      if (btn.id !== "welcome-skip" || write || !pending)
+        btn.disabled = pending || !!btn.hasAttribute?.("data-uncertain");
     }
   }
 
@@ -152,8 +165,8 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       `<button type="button" id="welcome-${name}" aria-pressed="${source === name}">${I(icon)}${title}</button>`;
     const fromChat = source === "chat";
     const connected = !fromChat || label;
-    show(`${progress(0)}
-      <h3 tabindex="-1">С чего начнём?</h3>
+    show(`${setup ? "" : progress(0)}
+      <h3 tabindex="-1">${setup ? "Откуда загрузить историю?" : "С чего начнём?"}</h3>
       <p>Соберите дела в одном журнале. Если у вас есть прежний журнал, начните с файла. Сначала вы увидите, что можно добавить. Агенты не запустятся.</p>
       <div class="welcome-sources" role="group" aria-label="Откуда загрузить историю">
         ${choice("chat", "MessagesSquare", "Из переписки")}
@@ -175,9 +188,12 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
           ${extraFiles(files)}`}
       </div>
       <small>К этому шагу можно вернуться через «Настройки → Загрузить историю».</small>`,
-      button("skip", "Пропустить", "", "quiet") + (connected ? button("preview", "Предпросмотр", "Eye", "primary") :
+      button("skip", "Пропустить", "", "quiet") + (wizard ? button("continue","К календарю","ArrowRight") : "") +
+      (connected ? button("preview", "Предпросмотр", "Eye", "primary") :
         button("settings", "Настройки", "Radio", "primary")));
 
+    wizard?.navigation("history");
+    if (wizard) get("continue").onclick = () => wizard.open("calendar");
     get("skip").onclick = () => leave();
     get("tracker").onclick = () => leave(undefined, tracker);
     for (const name of ["chat", "journal"]) {
@@ -476,8 +492,10 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
         </div>` : ""}
       </section>` : `<p>В «Поручениях» выберите дело, опишите следующий шаг и выберите агента над полем ввода. Для нового дела используйте «Общий ввод».</p>
         <small>Во «Входящих» можно разобрать новые обращения и взять их в работу.</small>`}`,
+      (wizard ? button("continue","Продолжить настройку","ArrowRight") : "") +
       button("hub", "Открыть поручения", "ListTodo", inbox ? "" : "primary") +
       button("inbox", "Открыть входящие", "Inbox", inbox ? "primary" : ""));
+    if (wizard) get("continue").onclick = () => leave("setup:calendar");
     rows.forEach((item, index) => {
       get("plan-" + (offset + index)).onclick = () => editPlan(item, offset);
     });
@@ -564,5 +582,8 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     }
   }
 
-  start();
+  const wizard = setup && onboarding({setup, nav, button, get, show, waiting, announce, active, signal,
+    apiRequest, envelope, leave, history:start, tracker:setup.tracker, reload});
+  if (wizard) wizard.open(setup.step);
+  else start();
 }

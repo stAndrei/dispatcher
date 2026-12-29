@@ -1,7 +1,7 @@
-//! User-initiated CLI metadata only. Never create a thread, send prompts,
-//! request credentials or return raw CLI output, paths or account names.
+//! Local CLI metadata and a separate, explicit, fixed model probe. Never
+//! return raw CLI output, paths, prompts or account names to the browser.
 use crate::{App, Result, chat::selection::Harness, platform, sources::context, upstream};
-use axum::{Json, Router, routing::post};
+use axum::{Json, Router, extract::State, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +18,7 @@ mod update;
 pub(crate) fn routes() -> Router<App> {
     let routes = Router::new()
         .route("/api/diagnostics", post(report))
+        .route("/api/diagnostics/model", post(probe_model))
         .route("/api/models", post(models));
     #[cfg(windows)]
     let routes = routes.route("/api/windows/update", post(update::check));
@@ -42,10 +43,19 @@ fn launcher(harness: Harness) -> Command {
     }
 }
 
-pub(crate) async fn capture(mut cmd: Command) -> std::result::Result<Vec<u8>, String> {
+pub(crate) async fn capture(cmd: Command) -> std::result::Result<Vec<u8>, String> {
+    capture_with_timeout(cmd, 10).await
+}
+
+async fn capture_with_timeout(
+    mut cmd: Command,
+    seconds: u64,
+) -> std::result::Result<Vec<u8>, String> {
     let attempt = async {
         let mut child = cmd
             .current_dir(std::env::temp_dir())
+            .env_remove("DISPATCHER_DATA")
+            .env_remove("DISPATCHER_PORT")
             .env("BROWSER", "false")
             .env("O3_NONINTERACTIVE", "true")
             .env("NO_COLOR", "1")
@@ -82,9 +92,83 @@ pub(crate) async fn capture(mut cmd: Command) -> std::result::Result<Vec<u8>, St
         }
         Ok(bytes)
     };
-    timeout(Duration::from_secs(10), attempt)
+    timeout(Duration::from_secs(seconds), attempt)
         .await
-        .map_err(|_| "Нет ответа за 10 секунд.".to_owned())?
+        .map_err(|_| format!("Нет ответа за {seconds} с."))?
+}
+
+// A launcher that rejects isolation fails the probe. Never retry with
+// weaker flags or a different provider. Only Claude has an explicit empty
+// tool set and strict MCP configuration. In Codex, an empty mcp_servers
+// table may merge with managed settings, so only inspect its model catalog.
+const PROBE_TEXT: &str = "Reply with exactly OK";
+static MODEL_PROBE: Semaphore = Semaphore::const_new(1);
+
+async fn probe_claude(model: &str) -> bool {
+    let mut cmd = launcher(Harness::O3Claude);
+    cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        .args([
+            "--print",
+            "--bare",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--permission-mode",
+            "dontAsk",
+            "--max-turns",
+            "1",
+            "--output-format",
+            "json",
+        ]);
+    if !model.is_empty() {
+        cmd.arg("--model").arg(model);
+    }
+    cmd.arg(PROBE_TEXT);
+    let Ok(bytes) = capture_with_timeout(cmd, 45).await else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| {
+        v["type"] == "result"
+            && v["subtype"] == "success"
+            && v["is_error"] == false
+            && v["num_turns"] == 1
+            && v["permission_denials"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && v["result"].as_str().is_some_and(|s| s.trim() == "OK")
+    })
+}
+
+async fn probe_model(State(app): State<App>, Json(req): Json<Request>) -> Result<Json<Value>> {
+    let _slot = MODEL_PROBE
+        .try_acquire()
+        .map_err(|_| upstream("Дождитесь завершения проверки модели."))?;
+    let selection = app.chat_selection.lock().unwrap().selection.clone();
+    let model = if selection.harness == req.harness {
+        &selection.model
+    } else {
+        ""
+    };
+    let start = Instant::now();
+    let (kind, ok, count) = if req.harness == Harness::O3Claude {
+        if !matches!(model, "" | "opus" | "sonnet" | "haiku") {
+            return Err(crate::invalid("Проверьте имя модели в настройках."));
+        }
+        ("response", probe_claude(model).await, None)
+    } else {
+        let entries = cli_catalog(req.harness).await?;
+        let listed = model.is_empty() || entries.iter().any(|entry| entry["id"] == model);
+        ("catalog", listed, Some(entries.len()))
+    };
+    Ok(Json(json!({
+        "harness": req.harness, "kind": kind, "ok": ok, "count": count,
+        "elapsed_ms": start.elapsed().as_millis(), "default_model": model.is_empty()
+    })))
 }
 
 fn version(raw: &[u8]) -> Option<String> {
@@ -194,12 +278,16 @@ async fn models(Json(req): Json<Request>) -> Result<Json<Value>> {
             .map(|id| json!({"id":id,"efforts":["low","medium","high","max"]}));
         return Ok(Json(json!({"models":aliases,"source":"aliases"})));
     }
+    let models = cli_catalog(req.harness).await?;
+    Ok(Json(json!({"models":models,"source":"cli"})))
+}
+
+async fn cli_catalog(harness: Harness) -> Result<Vec<Value>> {
     let _slot = PROBES
         .try_acquire()
         .map_err(|_| upstream("Дождитесь завершения проверки."))?;
-    let mut cmd = launcher(req.harness);
+    let mut cmd = launcher(harness);
     cmd.args(["debug", "models"]);
     let output = capture(cmd).await.map_err(|_| upstream(UNAVAILABLE))?;
-    let models = catalog(&output).ok_or_else(|| upstream(UNAVAILABLE))?;
-    Ok(Json(json!({"models":models,"source":"cli"})))
+    catalog(&output).ok_or_else(|| upstream(UNAVAILABLE))
 }

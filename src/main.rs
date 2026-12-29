@@ -13,9 +13,11 @@ mod macos;
 mod model;
 mod platform;
 mod preparation;
+mod priorities;
 mod projects;
 mod queue;
 mod retro;
+mod setup;
 mod sources;
 mod storage;
 mod team;
@@ -141,6 +143,8 @@ async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<V
     queue::read(&app, &mode, &data, &mut result.0)?;
     if mode == "live" && !app.agent.read_only() {
         result.0["team"] = team::view(&app, &data.owner)?;
+        result.0["evidence_profiles"] = json!(sources::evidence::profile_count());
+        result.0["pinned_projects"] = json!(app.db.pinned_projects()?);
         result.0["history_label"] = json!(incoming::label());
         result.0["reply_candidates"] = json!(incoming::confirm::available(&app, &data)?);
         let first = data.tasks.is_empty()
@@ -783,6 +787,9 @@ async fn main() -> io::Result<()> {
         println!("{}", env!("DISPATCHER_BUILD"));
         return Ok(());
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("setup")) {
+        return setup::run();
+    }
     serve().await
 }
 
@@ -850,6 +857,7 @@ async fn serve() -> io::Result<()> {
         .route("/guide/first-run.svg",asset!("../docs/guide/first-run.svg","image/svg+xml"))
         .route("/guide/task.svg",asset!("../docs/guide/task.svg","image/svg+xml"))
         .route("/app.js",asset!("app.js","text/javascript"))
+        .route("/onboarding.js",asset!("onboarding.js","text/javascript"))
         .route("/welcome.js",asset!("welcome.js","text/javascript"))
         .route("/welcome.css",asset!("welcome.css","text/css"))
         .route("/team.js",asset!("team.js","text/javascript"))
@@ -875,6 +883,7 @@ async fn serve() -> io::Result<()> {
         .route("/api/projects",get(projects::list).post(projects::save))
         .route("/api/retro",get(retro::view).post(retro::turn))
         .route("/api/history/confirm-reply",post(incoming::confirm::confirm))
+        .route("/api/priorities",post(priorities::save))
         .route("/api/welcome",post(finish_welcome))
         .route("/api/history/preview",post(history::preview).layer(axum::extract::DefaultBodyLimit::max(129 * 1024 * 1024)))
         .route("/api/history/import",post(history::import))

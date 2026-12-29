@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, rm, mkdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { diagnosticSummary, diagnosticButton } from "../web/diagnostics.js";
+import { diagnosticSummary, diagnosticButton, diagnosticPanel, bindDiagnostics, diagnosticText } from "../web/diagnostics.js";
 import { journal } from "./request-fixture.mjs";
 
 async function fixture(t, error = false) {
@@ -15,8 +15,17 @@ async function fixture(t, error = false) {
   const script = `#!/bin/sh
 printf '%s\\n' "$*" >> "$PROBE_LOG"
 [ "$BROWSER" = false ] && [ "$O3_NONINTERACTIVE" = true ] || exit 2
+[ -z "$DISPATCHER_DATA" ] && [ -z "$DISPATCHER_PORT" ] || exit 5
 [ "$PROBE_ERROR" = no ] || { echo private-output; echo private-output >&2; exit 127; }
 case "$*" in
+  'agent claude --print '*)
+    [ "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = 1 ] && [ "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" = 1 ] || exit 6
+    case "$*" in
+      *'--model haiku '*) echo '{"type":"result","subtype":"success","is_error":false,"result":"OK","num_turns":1,"permission_denials":[{}]}' ;;
+      *'--model sonnet '*) echo '{"type":"result","subtype":"success","is_error":false,"result":"private-output","num_turns":1,"permission_denials":[]}' ;;
+      *'--model opus '*) echo '{"type":"result","subtype":"success","is_error":false,"result":"OK","num_turns":2,"permission_denials":[]}' ;;
+      *) echo '{"type":"result","subtype":"success","is_error":false,"result":"OK","extra":"private-output","num_turns":1,"permission_denials":[]}' ;;
+    esac ;;
   version) echo 'o3 3.4.5 private-output' ;;
   --version|'agent codex --version'|'agent claude --version') echo 'agent 1.2.3 private-output' ;;
   'debug models'|'agent codex debug models')
@@ -123,4 +132,112 @@ test("Инструкции подключения раскрываются ло�
   for(const name of ["history.json","calendar.json","tracker.json"]) assert.ok(help.includes(name));
   assert.match(help,/Не добавляйте токены/);
   assert.doesNotMatch(help,/<form|<script|data-do="(?:save|apply)/);
+});
+
+test("Проверка модели строго отделена от чтения журнала и диагностики CLI", async t => {
+  const {api,calls,pending} = await fixture(t);
+  const selection = await api("chat-selection");
+  await api("chat-selection",{...selection,harness:"codex",model:"model-one",effort:""});
+  const before = await api(), saved = await api("chat-selection");
+  for (const field of ["prompt","model","command","args","thread","history"]) {
+    await api("diagnostics/model",{harness:"codex",[field]:"private-output"},422);
+  }
+  await api("diagnostics/model",{harness:"other"},422);
+  assert.equal(await calls(),"");
+  for (const harness of ["codex","o3_codex","o3_claude"]) {
+    const result = await api("diagnostics/model",{harness});
+    const claude = harness === "o3_claude";
+    assert.deepEqual(result,{harness,default_model:harness!=="codex",ok:true,elapsed_ms:result.elapsed_ms,
+      kind:claude?"response":"catalog",count:claude?null:1});
+    assert.ok(Number.isInteger(result.elapsed_ms));
+  }
+  const args = (await calls()).trim().split("\n");
+  assert.equal(args.length,3);
+  assert.deepEqual(args.slice(0,2),["debug models","agent codex debug models"]);
+  assert.match(args[2],/^agent claude --print .* Reply with exactly OK$/);
+  assert.doesNotMatch(args[2],/resume|private-output|Проверить сборку|review|actor/);
+  for (const flag of ["--bare","--strict-mcp-config",'--mcp-config {"mcpServers":{}}',
+    "--no-session-persistence","--tools  --","--permission-mode dontAsk","--max-turns 1"]) {
+    assert.ok(args[2].includes(flag),flag);
+  }
+  assert.deepEqual((await api()).data,before.data);
+  assert.deepEqual(await api("chat-selection"),saved);
+  assert.deepEqual(pending(),[]);
+});
+
+test("Отсутствие в каталоге, попытка доступа и неверный ответ модели видны при проверке", async t => {
+  const {api,calls} = await fixture(t);
+  for (const [harness,model] of [["codex","not-listed"],["o3_codex","not-listed"],
+      ["o3_claude","sonnet"],["o3_claude","haiku"],["o3_claude","opus"]]) {
+    await api("chat-selection",{...await api("chat-selection"),harness,model,effort:""});
+    const result = await api("diagnostics/model",{harness});
+    assert.equal(result.ok,false);
+    assert.doesNotMatch(JSON.stringify(result),/private-output/);
+  }
+  assert.equal((await calls()).trim().split("\n").length,5);
+  const failed = await fixture(t,true);
+  await failed.api("diagnostics/model",{harness:"o3_codex"},502);
+  const result = await failed.api("diagnostics/model",{harness:"o3_claude"});
+  assert.equal(result.ok,false);
+  assert.doesNotMatch(JSON.stringify(result),/private-output/);
+  assert.equal((await failed.calls()).trim().split("\n").length,2);
+});
+
+test("Копирование отчёта не включает имена, учётные записи, произвольные ошибки и внутренние данные",()=>{
+  const report={app:"0.4.1",os:"windows",build:"12abcd3456ef7890",harness:"o3_claude",
+    cli:{version:"1.2.3",ok:true,elapsed_ms:23,stderr:"private-output"},
+    o3:{version:"private-output",ok:false,error:"private-output",elapsed_ms:19},
+    wsl:{selected:"private-output",available:["private-output"]},history:"private-output",
+    calendar:"private-output",tracker:"private-output",journal:"private-output",token:null};
+  const text=diagnosticText(report,{harness:"o3_claude",ok:true,elapsed_ms:134,result:"private-output"});
+  assert.doesNotMatch(text,/private-output|history|calendar|tracker|journal|token|stderr/);
+  const {checks,wsl}=JSON.parse(text);
+  assert.equal(wsl,true);
+  assert.deepEqual(checks.map(c=>[c.command,c.ok,c.elapsed_ms]),[
+    ["o3 agent claude --version",true,23],["o3 version",false,19],["model",true,134]
+  ]);
+});
+
+test("Мастер не запускает модель автоматически и позволяет повторить проверку отдельно",async t=>{
+  const html=diagnosticPanel("o3_claude"), controls={}, calls=[], copies=[];
+  const root={querySelector(selector){
+    assert.ok(html.includes('id="'+selector.slice(1)+'"'));
+    return controls[selector]??={isConnected:true};
+  }};
+  assert.match(html,/расходует лимит/);
+  for (const harness of ["codex","o3_codex"]) {
+    const panel = diagnosticPanel(harness);
+    assert.match(panel,/Проверить каталог/);
+    assert.match(panel,/Вход и ответ модели она не проверяет/);
+    assert.doesNotMatch(panel,/Проверить модель/);
+  }
+  assert.match(html,/o3 agent --menu/);
+  const original=Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  Object.defineProperty(globalThis,"navigator",{configurable:true,value:{clipboard:{writeText:s=>copies.push(s)}}});
+  t.after(()=> original ? Object.defineProperty(globalThis,"navigator",original) : delete globalThis.navigator);
+  const controller=new AbortController();
+  bindDiagnostics({root,apiRequest:async(path,{harness})=>{
+    calls.push(path);
+    return path==="diagnostics" ? {harness,cli:{ok:true,elapsed_ms:1}}
+      : {harness,ok:calls.length>2,elapsed_ms:30,default_model:true};
+  },harness:"o3_claude",signal:controller.signal});
+  assert.deepEqual(calls,[]);
+  const get=id=>controls["#diagnostic-"+id];
+  await get("check").onclick();
+  assert.deepEqual(calls,["diagnostics"]);
+  assert.equal(get("support").hidden,false);
+  await Promise.all([get("model").onclick(),get("model").onclick()]);
+  assert.match(get("answer").textContent,/нет подтверждения/);
+  await get("model").onclick();
+  assert.match(get("answer").textContent,/OK/);
+  assert.equal(copies.length,0);
+  await get("copy").onclick();
+  assert.equal(copies.length,1);
+  assert.equal(JSON.parse(copies[0]).checks[1].ok,true);
+  navigator.clipboard.writeText = async () => { throw Error("denied"); };
+  await get("copy").onclick();
+  assert.match(get("copied").textContent,/Не удалось скопировать/);
+  controller.abort();
+  await get("model").onclick();
+  assert.deepEqual(calls,["diagnostics","diagnostics/model","diagnostics/model"]);
 });

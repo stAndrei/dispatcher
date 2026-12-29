@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import {resolve} from "node:path";
+import {runDOM} from "./dom-fixture.mjs";
+
+await runDOM([
+  {id:"a",title:"Проверить <img>",details:{project:"Счета",star:true}},
+  {id:"b",title:"Встреча",status:7,details:{project:"Отчёты"}},
+  {id:"c",title:"Готово",status:3}
+], async ({$,launch,until,active,click,posts,profile,api,save,read,stop,start})=>{
+  await launch();
+  const step = id => click('#welcome-nav [data-step="'+id+'"]');
+  const message = () => $("#welcome-message")?.textContent || "";
+  const setup = ".top [data-do=setup]";
+  const query = text => {
+    $("#welcome-query").value=text;
+    $("#welcome-query").dispatchEvent(new Event("input",{bubbles:true}));
+  };
+  $("#hub-input").value="Черновик";
+  $("#hub-input").dispatchEvent(new Event("input",{bubbles:true}));
+  click(setup);
+  await active("#welcome-harness");
+  assert.equal($("#welcome-harness").value,"codex");
+  $("#welcome-harness").value="o3_claude";
+  $("#welcome-harness").dispatchEvent(new Event("change",{bubbles:true}));
+  assert.equal(posts.some(p=>p.path==="/api/chat-selection"),false);
+  click("#welcome-use");
+  await until(()=>message().includes("сохранён"),"сохранения агента");
+  assert.equal((await api()).chat_selection.harness,"o3_claude");
+  click("#welcome-continue");
+  await active("#welcome-refresh");
+  assert.match($("#welcome-stage").textContent,/history.json/);
+  assert.match($("#welcome-stage").textContent,/setup/);
+  assert.ok(!posts.some(p=>p.path.includes("diagnostics")));
+  await profile("history",{command:resolve("tests/incoming-fixture.mjs"),args:["serve","messages"],
+    label:"Команда",links:"https://localhost/pl/"});
+  click("#welcome-refresh");
+  await until(()=>message().includes("Профили обновлены"),"профилей");
+  assert.match($("#welcome-stage").textContent,/Команда/);
+  await assert.rejects(read("requests"),{code:"ENOENT"});
+  click("#welcome-check-login");
+  await until(()=>message().includes("reader"),"проверки входа");
+  assert.ok(!posts.some(p=>p.path==="/api/history/preview"));
+  click("#welcome-continue");
+  click("#welcome-chat");
+  assert.ok($("#welcome-days-7"));
+  click("#welcome-continue");
+  await until(()=>$("#welcome-calendar-state").textContent.includes("не найден"),"подсказки для календаря");
+  assert.ok($("#welcome-sync").disabled);
+  await profile("calendar",{command:resolve("tests/calendar-fixture.mjs"),args:["calendar"],account:"actor"});
+  const day=(await api()).today;
+  await save("scenario",JSON.stringify({events:[{start:day+"T11:00:00+03:00",end:day+"T11:30:00+03:00",
+    subject:"Макеты",id:"scheduled",my_response:"organizer",organizer:{name:"Автор"}}]}));
+  click("#welcome-profiles");
+  click("#welcome-meetings");
+  await active("#welcome-sync");
+  assert.equal((await api()).data.meetings.length,0);
+  click("#welcome-sync");
+  assert.equal(window.dispatcherExitState(),"busy");
+  await until(()=>message().includes("Расписание обновлено"),"обновления дня");
+  assert.equal((await api()).data.meetings.length,1);
+  assert.equal(posts.filter(p=>p.path==="/api/calendar").length,1);
+  await assert.rejects(read("outbox"),{code:"ENOENT"});
+  click("#welcome-continue");
+  await active("#welcome-save");
+  assert.equal($("#welcome-options img"),null);
+  assert.ok($("#welcome-options [data-star='0']").checked);
+  assert.equal(document.querySelectorAll("#welcome-options input").length,2);
+  const pin = [...document.querySelectorAll("[data-pin]")].find(el=>el.parentElement.textContent.includes("Отчёты"));
+  pin.click();
+  query("встреч");
+  click("#welcome-options input");
+  query("проверить");
+  click("#welcome-options input");
+  query("");
+  assert.deepEqual((await api()).pinned_projects,[]);
+  click("#welcome-save");
+  await until(()=>location.hash==="#important" && !$("#modal").open,"важных дел");
+  let result = await api();
+  assert.deepEqual(result.pinned_projects,["Отчёты"]);
+  assert.equal(result.data.tasks[1].details.star,true);
+  assert.equal(result.data.tasks[0].details.star,false);
+  assert.equal(result.jobs.length,0);
+  location.hash="#hub";
+  await until(()=>$("#hub-input")?.value==="Черновик","черновика");
+  location.hash="#projects";
+  await active('[data-do="setup:priorities"]');
+  assert.match($("#center .grouphead").textContent,/Отчёты/);
+  click('[data-do="setup:priorities"]');
+  await active("#welcome-save");
+  assert.ok($("#welcome-focus [data-pin]").checked);
+  click("#welcome-save");
+  await until(()=>!$("#modal").open,"повторного закрытия");
+  assert.equal(posts.filter(p=>p.path==="/api/priorities").length,1);
+  await stop();
+  await start();
+  await launch();
+  location.hash="#health";
+  await active('#center [data-do=setup]');
+  click('#center [data-do=setup]');
+  await active("#welcome-harness");
+  assert.equal($("#welcome-harness").value,"o3_claude");
+  step("priorities");
+  await active("#welcome-save");
+  assert.ok($("#welcome-options [data-star='0']").checked);
+  console.log("Мастер на заглушках прошёл проверку агента, входа, загрузки дня, приоритетов и повторного открытия.");
+  click("#welcome-save");
+  await until(()=>!$("#modal").open,"закрытия мастера");
+  const {agent}=await api();
+  await api("agent",{...agent.settings,access:"read"});
+  const writes=posts.length;
+  await launch({readOnly:true});
+  click(".top [data-do=setup]");
+  await active("#diagnostic-check");
+  for (const section of ["sources","history","calendar","priorities"]) {
+    click('#welcome-nav [data-step="'+section+'"]');
+    await active("#welcome-access");
+    assert.match($("#welcome-stage").textContent,/Только чтение/);
+    assert.equal($("#welcome-sync"),null);
+  }
+  click("#welcome-access");
+  await until(()=>location.hash==="#health" && !$("#modal").open,"настроек доступа");
+  assert.equal((await api()).agent.settings.access,"read");
+  assert.equal(posts.length,writes);
+  console.log("Режим чтения сохранён. Мастер показал инструкцию без записей и загрузки данных.");
+});

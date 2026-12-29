@@ -40,6 +40,8 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   await launch({demo:true});
   await active("#modal[open] #welcome-skip");
   assert.equal(JSON.parse(localStorage.getItem("dispatcher-local-journal")), "live");
+  assert.ok($("#welcome-harness"));
+  click('#welcome-nav [data-step="history"]');
   assert.equal($("#welcome-journal").getAttribute("aria-pressed"), "true");
   assert.equal(posts.length, 0);
   click("#welcome-skip");

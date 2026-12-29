@@ -113,8 +113,19 @@ fn profile() -> Result<Option<Profile>> {
             return Err(fail());
         }
     }
-    let p: Profile =
-        serde_json::from_slice(&fs::read(path).map_err(|_| fail())?).map_err(|_| fail())?;
+    parse_profile(&fs::read(path).map_err(|_| fail())?).map(Some)
+}
+
+pub(crate) fn valid_profile(raw: &[u8]) -> bool {
+    parse_profile(raw).is_ok()
+}
+
+fn parse_profile(raw: &[u8]) -> Result<Profile> {
+    let fail = || invalid(PROFILE);
+    if raw.len() > 8192 {
+        return Err(fail());
+    }
+    let p: Profile = serde_json::from_slice(raw).map_err(|_| fail())?;
     if !valid_endpoint(&p.command, &p.args)
         || p.identity
             .as_ref()
@@ -139,7 +150,7 @@ fn profile() -> Result<Option<Profile>> {
             return Err(fail());
         }
     }
-    Ok(Some(p))
+    Ok(p)
 }
 async fn info(State(app): State<App>) -> Result<Json<Value>> {
     if app.agent.read_only() {

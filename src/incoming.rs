@@ -57,7 +57,18 @@ fn profile() -> Option<Profile> {
             return None;
         }
     }
-    let p: Profile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    parse_profile(&fs::read(path).ok()?)
+}
+
+pub(crate) fn valid_profile(raw: &[u8]) -> bool {
+    parse_profile(raw).is_some()
+}
+
+fn parse_profile(raw: &[u8]) -> Option<Profile> {
+    if raw.len() > 8192 {
+        return None;
+    }
+    let p: Profile = serde_json::from_slice(raw).ok()?;
     let url: Uri = p.links.parse().ok()?;
     let host = url.host()?;
     if !p.command.is_absolute()
@@ -265,6 +276,9 @@ impl Peer {
             return Ok(msg["result"].take());
         }
         Err(upstream(ACCESS))
+    }
+    pub(crate) async fn tools(&mut self) -> Result<Value> {
+        self.rpc("tools/list", json!({})).await
     }
     pub(crate) async fn read(&mut self, name: &str, args: Value) -> Result<Value> {
         let mut result = self
