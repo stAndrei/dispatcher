@@ -27,6 +27,8 @@ pub(crate) const CHANGED: &str =
     "Учётная запись переписки изменилась. Войдите под прежней записью или выберите другой журнал.";
 pub(crate) const ACCESS: &str =
     "Источник не ответил или отказал в доступе. Проверьте подключение и вход в MCP.";
+pub(crate) const RATE: &str = "Источник ограничил частоту запросов. Повторите попытку позже.";
+const TIMEOUT: &str = "Истекло время ожидания переписки. Повторите предпросмотр.";
 const FORMAT: &str = "Источник вернул неподдерживаемый формат истории.";
 const FRAME_LIMIT: u64 = 2 * 1024 * 1024;
 const PAGE_LIMIT: usize = 120;
@@ -98,6 +100,69 @@ pub struct Batch {
     pub partial: bool,
     pub account: String,
     pub uid: String,
+    pub continuation: Option<Continuation>,
+    pub deferred: bool,
+}
+
+// Only an explicit error envelope may signal throttling. A message in the
+// returned chat, an authorization failure or another tool never triggers it.
+fn throttled(msg: &Value) -> bool {
+    let error = &msg["error"];
+    let result = &msg["result"];
+    let mut text = field(error, "message").to_lowercase();
+    if result["isError"] == true
+        && let Some(parts) = result["content"].as_array()
+    {
+        for part in parts {
+            text.push(' ');
+            text.push_str(&field(part, "text").to_lowercase());
+        }
+    }
+    let structured = &result["structuredContent"];
+    let codes = [
+        &error["code"],
+        &error["data"]["status"],
+        &error["data"]["code"],
+        &structured["status"],
+        &structured["code"],
+    ]
+    .map(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()));
+    if codes.iter().any(|c| matches!(c, Some(401 | 403)))
+        || [
+            "401",
+            "403",
+            "denied",
+            "permission",
+            "недостаточно прав",
+            "ограничен доступ",
+            "forbidden",
+            "unauthoriz",
+            "unauthentic",
+            "отказ",
+            "нет доступа",
+            "нет прав",
+            "не принял токен",
+            "запрещён",
+            "запрещен",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return false;
+    }
+    codes.contains(&Some(429))
+        || text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|word| word == "429")
+        || [
+            "rate limit",
+            "too many requests",
+            "лимит запросов",
+            "ограничил частоту запросов",
+            "слишком много запросов",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 pub(crate) struct Peer {
@@ -105,6 +170,7 @@ pub(crate) struct Peer {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     id: u32,
+    retry_after: Duration,
 }
 
 impl Peer {
@@ -129,6 +195,7 @@ impl Peer {
             output: BufReader::new(child.stdout.take().ok_or_else(|| upstream(ACCESS))?),
             child,
             id: 0,
+            retry_after: Duration::from_secs(60),
         };
         server
             .rpc(
@@ -151,6 +218,11 @@ impl Peer {
             .map_err(|_| upstream(ACCESS))
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        let history = method == "tools/call"
+            && matches!(
+                field(&params, "name"),
+                "whoami" | "find_channels" | "search_posts" | "get_channel_posts"
+            );
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
             .await?;
@@ -172,12 +244,23 @@ impl Peer {
                 }
                 continue;
             }
-            if msg["id"] != self.id
-                || !msg["error"].is_null()
-                || !msg["result"].is_object()
-                || msg["result"]["isError"] == true
-            {
+            if msg["id"] != self.id {
                 return Err(upstream(ACCESS));
+            }
+            if !msg["error"].is_null() || msg["result"]["isError"] == true {
+                if history && throttled(&msg) {
+                    let wait = [&msg["error"]["data"], &msg["result"]["structuredContent"]]
+                        .into_iter()
+                        .map(|data| &data["retry_after"])
+                        .find_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                        .unwrap_or(60);
+                    self.retry_after = Duration::from_secs(wait.max(1));
+                    return Err((axum::http::StatusCode::TOO_MANY_REQUESTS, RATE));
+                }
+                return Err(upstream(ACCESS));
+            }
+            if !msg["result"].is_object() {
+                return Err(upstream(FORMAT));
             }
             return Ok(msg["result"].take());
         }
@@ -241,9 +324,10 @@ fn summary(text: &str) -> String {
         .collect()
 }
 
-struct Scan<'a> {
-    profile: &'a Profile,
-    uid: &'a str,
+struct Scan {
+    profile: Profile,
+    uid: String,
+    pages_read: usize,
     mention: String,
     since: i64,
     pages: VecDeque<(&'static str, Value)>,
@@ -252,7 +336,7 @@ struct Scan<'a> {
     found: Vec<(i64, Task)>,
     partial: bool,
 }
-impl Scan<'_> {
+impl Scan {
     fn message(&mut self, row: &Value, users: &[Value], mentions: bool) -> Option<()> {
         let created = timestamp(row, "create_at")?;
         if created > Utc::now().timestamp() + 60 {
@@ -525,17 +609,13 @@ pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> 
         .date_naive()
         .pred_opt()
         .ok_or_else(|| upstream(FORMAT))?;
-    let Session {
-        mut peer,
-        uid,
-        account,
-    } = timeout_at(deadline, Session::open(&p, expected))
+    let Session { peer, uid, account } = timeout_at(deadline, Session::open(&p, expected))
         .await
-        .map_err(|_| upstream(ACCESS))??;
-    let uid = uid.as_str();
-    let mut scan = Scan {
-        profile: &p,
+        .map_err(|_| upstream(TIMEOUT))??;
+    let scan = Scan {
+        profile: p,
         uid,
+        pages_read: 0,
         mention: format!("@{account}"),
         since: since.timestamp(),
         pages: VecDeque::from([
@@ -550,11 +630,63 @@ pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> 
         found: Vec::new(),
         partial: false,
     };
+    collect(scan, peer, account, deadline).await
+}
+
+// Pending cursors and identity remain on the server for the preview lifetime.
+// Never let a caller supply a URL, an account or a page cursor.
+pub(crate) struct Continuation {
+    scan: Scan,
+    ready: Instant,
+    reason: &'static str,
+}
+
+impl Continuation {
+    pub fn describe(&self, response: &mut Value) {
+        let remaining = self.ready.saturating_duration_since(Instant::now());
+        response["resume_after"] = json!(remaining.as_secs_f64().ceil() as u64);
+        response["resume_reason"] = json!(self.reason);
+        response["pages_read"] = json!(self.scan.pages_read);
+    }
+
+    pub fn ready(&self) -> bool {
+        Instant::now() >= self.ready
+    }
+
+    pub async fn resume(self, expected: Option<&str>) -> Result<Batch> {
+        let scan = self.scan;
+        if profile().as_ref() != Some(&scan.profile) {
+            return Err(upstream("Профиль изменился. Проверьте источник истории."));
+        }
+        if expected.is_some_and(|uid| uid != scan.uid) {
+            return Err((axum::http::StatusCode::CONFLICT, CHANGED));
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let session = timeout_at(deadline, Session::open(&scan.profile, Some(&scan.uid)))
+            .await
+            .map_err(|_| upstream(TIMEOUT))??;
+        if scan.mention.strip_prefix('@') != Some(session.account.as_str()) {
+            return Err((axum::http::StatusCode::CONFLICT, CHANGED));
+        }
+        collect(scan, session.peer, session.account, deadline).await
+    }
+}
+
+async fn collect(
+    mut scan: Scan,
+    mut peer: Peer,
+    account: String,
+    deadline: Instant,
+) -> Result<Batch> {
+    let mut reason = "pages";
+    let mut pause = Duration::ZERO;
     for _ in 0..PAGE_LIMIT {
         if scan.found.len() >= CARD_LIMIT {
             break;
         }
-        let Some((name, args)) = scan.pages.pop_front() else {
+        // Peek until successfully decoded. Throttling must leave this exact
+        // page first, including the original cursor and all deduplication sets.
+        let Some((name, args)) = scan.pages.front().cloned() else {
             break;
         };
         let reply = timeout_at(deadline, async {
@@ -563,23 +695,77 @@ pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> 
         })
         .await;
         match reply {
-            Ok(page) => scan.page(name, args, page?)?,
-            Err(_) if !scan.found.is_empty() => {
-                scan.partial = true;
+            Ok(Ok(page)) => {
+                scan.pages.pop_front();
+                scan.page(name, args, page)?;
+                scan.pages_read += 1;
+            }
+            Ok(Err((axum::http::StatusCode::TOO_MANY_REQUESTS, RATE))) => {
+                reason = "rate";
+                pause = peer.retry_after;
                 break;
             }
-            Err(_) => return Err(upstream(ACCESS)),
+            Ok(Err(error)) => return Err(error),
+            Err(_) if scan.pages_read > 0 => {
+                reason = "timeout";
+                break;
+            }
+            Err(_) => return Err(upstream(TIMEOUT)),
         }
     }
     peer.close().await;
-    if profile().as_ref() != Some(&p) {
+    if profile().as_ref() != Some(&scan.profile) {
         return Err(upstream("Профиль изменился. Проверьте источник истории."));
     }
     scan.found.sort_by_key(|(created, _)| Reverse(*created));
+    let uid = scan.uid.clone();
+    let partial = scan.partial || !scan.pages.is_empty();
+    let deferred = pause > Duration::from_secs(300);
+    let (tasks, continuation) =
+        if !deferred && !scan.pages.is_empty() && scan.found.len() < CARD_LIMIT {
+            let tasks = scan.found.iter().map(|(_, t)| t.clone()).collect();
+            (
+                tasks,
+                Some(Continuation {
+                    scan,
+                    ready: Instant::now() + pause,
+                    reason,
+                }),
+            )
+        } else {
+            (scan.found.into_iter().map(|(_, t)| t).collect(), None)
+        };
     Ok(Batch {
-        tasks: scan.found.into_iter().map(|(_, t)| t).collect(),
+        tasks,
         account,
-        uid: uid.into(),
-        partial: scan.partial || !scan.pages.is_empty(),
+        uid,
+        partial,
+        continuation,
+        deferred,
     })
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_throttling_from_access_denial() {
+        assert!(throttled(&json!({"error":{"code":-32603,
+            "message":"Сервис ограничил частоту запросов. Повторите позже."}})));
+        assert!(throttled(&json!({"result":{"isError":true,
+            "structuredContent":{"status":"429"}}})));
+        for (code, text) in [
+            (401, "429"),
+            (403, "Too many requests"),
+            (-32603, "Forbidden: rate limit"),
+            (-32603, "Нет доступа. Лимит запросов"),
+            (-32603, "Request 14291 failed"),
+        ] {
+            assert!(!throttled(&json!({"error":{"code":code,"message":text}})));
+        }
+        assert!(!throttled(&json!({"result":{"isError":true,
+            "structuredContent":{"status":"403"},"content":[{"text":"429"}]}})));
+        assert!(!throttled(&json!({"result":{"content":[{"text":"429"}]}})));
+    }
 }

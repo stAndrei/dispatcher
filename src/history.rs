@@ -35,6 +35,7 @@ struct Snapshot {
     rev: u64,
     agent_version: u64,
     incoming_uid: Option<String>,
+    continuation: Option<incoming::Continuation>,
     items: Archive,
     counts: Value,
     updates: Vec<relations::Patch>,
@@ -52,6 +53,19 @@ struct Request {
     meetings: Option<String>,
     days: Option<u8>,
     token: Option<String>,
+}
+
+impl Snapshot {
+    fn valid(&self, req: &Request, current: &Data) -> bool {
+        Some(&self.token) == req.token.as_ref() && self.current(req, current)
+    }
+
+    fn current(&self, req: &Request, current: &Data) -> bool {
+        self.rev == current.rev
+            && self.owner == current.owner
+            && self.agent_version == req.agent_version
+            && Instant::now() < self.expires
+    }
 }
 
 impl Request {
@@ -252,6 +266,38 @@ impl Archive {
     }
 }
 
+// Called with the history loading lock held. Remove the old token before
+// reconnecting. Only a throttled identity check can leave the old selection
+// available for explicit import, without initiating any further requests.
+async fn resume_preview(
+    app: &App,
+    req: &Request,
+    expected: Option<&str>,
+) -> Result<incoming::Batch> {
+    let mut previous = {
+        let current = req.current(app).await?;
+        let mut pending = app.history.pending.lock().unwrap();
+        let snap = pending
+            .as_ref()
+            .filter(|s| s.valid(req, &current))
+            .ok_or(STALE)?;
+        if !snap.continuation.as_ref().ok_or(STALE)?.ready() {
+            return Err((StatusCode::TOO_MANY_REQUESTS, incoming::RATE));
+        }
+        pending.take().ok_or(STALE)?
+    };
+    let cursor = previous.continuation.take().ok_or(STALE)?;
+    let result = cursor.resume(expected).await;
+    if matches!(result, Err((StatusCode::TOO_MANY_REQUESTS, incoming::RATE))) {
+        let current = req.current(app).await?;
+        if !previous.valid(req, &current) || incoming::binding(app)?.as_deref() != expected {
+            return Err(STALE);
+        }
+        *app.history.pending.lock().unwrap() = Some(previous);
+    }
+    result
+}
+
 pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<Json<Value>> {
     let mut req: Request = serde_json::from_value(raw).map_err(|_| invalid(REQUEST))?;
     let _loading = app.history.loading.try_lock().map_err(|_| {
@@ -266,6 +312,8 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
     if req.journal.is_none() && (state.is_some() || meetings.is_some()) {
         return Err(invalid(REQUEST));
     }
+    let mut continuation = None;
+    let mut deferred = false;
     let (mut items, partial, account, incoming_uid, links) =
         match (req.journal.take(), req.days, &req.token) {
             (Some(body), None, None) => {
@@ -278,9 +326,15 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
                 .map_err(|_| invalid(FILE))??;
                 (items, false, None, None, links)
             }
-            (None, Some(days @ (0 | 7 | 14 | 30)), None) => {
+            (None, Some(0 | 7 | 14 | 30), None) | (None, None, Some(_)) => {
                 let expected = incoming::binding(&app)?;
-                let batch = incoming::load(days, expected.as_deref()).await?;
+                let batch = if let Some(days) = req.days {
+                    incoming::load(days, expected.as_deref()).await?
+                } else {
+                    resume_preview(&app, &req, expected.as_deref()).await?
+                };
+                deferred = batch.deferred;
+                continuation = batch.continuation;
                 (
                     Archive {
                         tasks: batch.tasks,
@@ -302,6 +356,9 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
         .map(|links| links.restore(&app, &mut items, &current))
         .transpose()?;
     let skipped = if let Some(uid) = incoming_uid.as_deref() {
+        if incoming::binding(&app)?.is_some_and(|bound| bound != uid) {
+            return Err((StatusCode::CONFLICT, incoming::CHANGED));
+        }
         reviewed::filter(&app, uid, &mut items.tasks)?
     } else {
         0
@@ -340,6 +397,11 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
     if let Some(account) = account {
         response["account"] = json!(account);
     }
+    if let Some(cursor) = &continuation {
+        cursor.describe(&mut response);
+    } else if deferred {
+        response["resume_reason"] = json!("later");
+    }
     let expires = Instant::now() + TTL;
     *app.history.pending.lock().unwrap() = Some(Snapshot {
         token: token.clone(),
@@ -349,6 +411,7 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
         agent_version: req.agent_version,
         items,
         incoming_uid,
+        continuation,
         counts,
         updates,
     });
@@ -360,6 +423,19 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
         }
     });
     Ok(Json(response))
+}
+
+// Best-effort release on Back / Close. A late dismissal must never evict
+// another window's selection or keep background polling on hold for the TTL.
+pub async fn discard(State(app): State<App>, Json(raw): Json<Value>) -> Result<StatusCode> {
+    let req: Request = serde_json::from_value(raw).map_err(|_| invalid(REQUEST))?;
+    let current = req.current(&app).await?;
+    app.history
+        .pending
+        .lock()
+        .unwrap()
+        .take_if(|s| s.valid(&req, &current));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn import(State(app): State<App>, Json(raw): Json<Value>) -> Result<Json<Value>> {
@@ -380,13 +456,7 @@ pub async fn import(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
         .pending
         .lock()
         .unwrap()
-        .take_if(|s| {
-            Some(&s.token) == req.token.as_ref()
-                && s.rev == current.rev
-                && s.owner == current.owner
-                && s.agent_version == req.agent_version
-                && Instant::now() < s.expires
-        })
+        .take_if(|s| s.valid(&req, &current))
         .ok_or(STALE)?;
     if (snapshot.counts.get("parent_links").is_some() || !snapshot.items.reviewed_posts.is_empty())
         && incoming::binding(&app)?.is_some_and(|uid| uid != snapshot.items.owner)

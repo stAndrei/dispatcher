@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { journal } from "./request-fixture.mjs";
 
 const profile = {label:"Чат", command:resolve("tests/incoming-fixture.mjs"),
@@ -366,4 +367,170 @@ test("Отметки другого владельца не скрывают с�
   await confirm(current);
   assert.equal((await api()).data.tasks[0].id,"post-"+id);
   assert.equal(sqlite("SELECT body FROM preferences WHERE name='incoming-uid'")[0].body,JSON.stringify("reader"));
+});
+
+const pausedPreview = async (ctx, seconds, completed, added) => {
+  const result = await ctx.preview(7);
+  assert.equal(result.partial, true);
+  assert.equal(result.resume_reason, "rate");
+  assert.equal(result.resume_after, seconds);
+  assert.equal(result.pages_read, completed);
+  assert.equal(result.added, added);
+  assert.ok(result.token);
+  assert.doesNotMatch(JSON.stringify(result), /mcp-private-cursor|private diagnostic|retry_after/);
+  return result;
+};
+const accountRows = ctx => ctx.sqlite("SELECT body FROM preferences WHERE name='incoming-uid'");
+const pageLog = async ctx => (await ctx.read("page-log")).trim().split("\n").map(row => JSON.parse(row));
+const resume = (ctx, selection, status=200) =>
+  ctx.api("history/preview", {...ctx.envelope,token:selection.token}, status);
+
+test("Ошибка -32603 по-русски оставляет точную страницу на сервере. Ранний повтор не расходует токен", async t=>{
+  const ctx=await setup(t,"pause-rpc");
+  const {api,read,save,envelope,confirm}=ctx;
+  const before=(await api()).data;
+  const partial=await pausedPreview(ctx,1,2,1);
+  await resume(ctx,partial,429);
+  const initial=await pageLog(ctx);
+  assert.deepEqual(initial.map(c=>c.name),["whoami","search_posts","find_channels","search_posts"]);
+  assert.deepEqual(initial.at(-1).args,{...initial[1].args,next:"mcp-private-cursor"});
+  const request={...envelope,token:partial.token};
+  await api("history/preview",{...request,next:"client-page"},400);
+  await api("history/preview",{...request,days:7},400);
+  await api("history/preview",{...request,rev:request.rev+1},409);
+  await resume(ctx,{token:partial.token+"bad"},409);
+  assert.deepEqual((await api()).data,before);
+  assert.deepEqual(accountRows(ctx),[]);
+  await save("scenario","pause-ok");
+  await delay(1100);
+  assert.deepEqual(await pageLog(ctx),initial);
+  const complete=await resume(ctx,partial);
+  const calls=await pageLog(ctx);
+  assert.deepEqual(calls.slice(initial.length).map(c=>c.name),["whoami","search_posts","get_channel_posts"]);
+  assert.deepEqual(calls[initial.length+1],initial.at(-1));
+  assert.notEqual(complete.token,partial.token);
+  assert.equal(complete.partial,false);
+  assert.equal(complete.resume_reason,undefined);
+  assert.equal(complete.resume_after,undefined);
+  assert.equal(complete.added,3);
+  assert.doesNotMatch(JSON.stringify(complete),/mcp-private-cursor|private diagnostic/);
+  assert.deepEqual((await api()).data,before);
+  assert.deepEqual(accountRows(ctx),[]);
+  await api("history/import",request,409);
+  await resume(ctx,partial,409);
+  await resume(ctx,complete,409);
+  await confirm(complete);
+  const after=await api();
+  assert.deepEqual(after.data.tasks.map(t=>t.id),["post-direct","post-both","post-later","review"]);
+  assert.match(after.data.tasks[0].title,/429/);
+  assert.equal(after.data.rev,before.rev+1);
+  assert.equal(JSON.parse(accountRows(ctx)[0].body),"reader");
+  assert.deepEqual(await pageLog(ctx),calls);
+  await assert.rejects(read("trace"),{code:"ENOENT"});
+});
+
+test("Код 429 до первой страницы, статус 429 во вложенной ошибке и isError дают паузу без автоматического повтора",async t=>{
+  const ctx=await setup(t);
+  const {api,save,read}=ctx;
+  const before=(await api()).data;
+  for (const [mode,pages] of [["pause-first",0],["pause-status",1],["pause-tool",1]]) {
+    await save("scenario",mode);
+    await save("requests","");
+    const selection=await pausedPreview(ctx,60,pages,pages);
+    await resume(ctx,selection,429);
+    assert.equal((await read("requests")).trim().split("\n").length,pages+2);
+    assert.deepEqual((await api()).data,before);
+    assert.deepEqual(accountRows(ctx),[]);
+  }
+});
+
+test("Пользователь может сохранить только уже собранную часть во время паузы без запроса к MCP",async t=>{
+  const ctx=await setup(t,"pause-tool");
+  const {api,confirm,read,envelope,stop,start}=ctx;
+  const selection=await pausedPreview(ctx,60,1,1);
+  const calls=await read("requests");
+  assert.deepEqual(accountRows(ctx),[]);
+  assert.equal((await api()).data.rev,envelope.rev);
+  const result=await confirm(selection);
+  assert.equal(result.added,1);
+  const current=await api();
+  assert.equal(current.data.rev,envelope.rev+1);
+  assert.deepEqual(current.data.tasks.map(t=>t.id),["post-both","review"]);
+  assert.deepEqual(current.jobs,[]);
+  const stale={...envelope,rev:current.data.rev,token:selection.token};
+  await api("history/preview",stale,409);
+  await api("history/import",stale,409);
+  await stop();await start();
+  assert.deepEqual((await api()).data,current.data);
+  assert.equal(await read("requests"),calls);
+});
+
+for (const [mode,status,expected] of [
+  ["switched",409,["whoami"]],
+  ["pause-deny",502,["whoami","search_posts"]],
+]) {
+  test("После паузы "+(mode==="switched"?"смена UID с тем же логином":"явный 403 при упоминании 429")+
+    " прекращает чтение и исключает импорт старого результата",async t=>{
+    const ctx=await setup(t,"pause-rpc");
+    const {api,save,read,envelope}=ctx;
+    const before=(await api()).data;
+    const partial=await pausedPreview(ctx,1,2,1);
+    await save("scenario",mode);
+    await save("requests","");
+    await delay(1100);
+    await resume(ctx,partial,status);
+    await resume(ctx,partial,409);
+    await api("history/import",{...envelope,token:partial.token},409);
+    assert.deepEqual((await read("requests")).trim().split("\n"),expected);
+    assert.deepEqual((await api()).data,before);
+    assert.deepEqual(accountRows(ctx),[]);
+  });
+}
+
+test("Повторный 429 при проверке учётной записи не удаляет полученную ранее часть",async t=>{
+  const ctx=await setup(t,"pause-rpc");
+  const {api,read,save,confirm}=ctx;
+  const before=(await api()).data;
+  const partial=await pausedPreview(ctx,1,2,1);
+  await save("scenario","pause-identity");
+  await save("requests","");
+  await delay(1100);
+  await resume(ctx,partial,429);
+  assert.equal(await read("requests"),"whoami\n");
+  assert.deepEqual((await api()).data,before);
+  assert.deepEqual(accountRows(ctx),[]);
+  await confirm(partial);
+  assert.deepEqual((await api()).data.tasks.map(t=>t.id),["post-both","review"]);
+  assert.equal(await read("requests"),"whoami\n");
+});
+
+test("Пауза более пяти минут оставляет ручной импорт без продолжения и без сокращения срока",async t=>{
+  const ctx=await setup(t,"pause-long");
+  const {api,preview,read,confirm}=ctx;
+  const partial=await preview(7);
+  assert.equal(partial.partial,true);
+  assert.equal(partial.added,1);
+  assert.equal(partial.resume_reason,"later");
+  assert.equal(partial.resume_after,undefined);
+  assert.doesNotMatch(JSON.stringify(partial),/mcp-private-cursor|private diagnostic/);
+  await resume(ctx,partial,409);
+  assert.equal((await api()).data.rev,ctx.envelope.rev);
+  assert.deepEqual(accountRows(ctx),[]);
+  await confirm(partial);
+  assert.deepEqual((await api()).data.tasks.map(t=>t.id),["post-both","review"]);
+  assert.equal(await read("requests"),"whoami\nsearch_posts\nfind_channels\n");
+});
+
+test("Отмена освобождает только свой предпросмотр и не читает источник",async t=>{
+  const ctx=await setup(t,"pause-tool");
+  const {api,read,envelope}=ctx;
+  const partial=await pausedPreview(ctx,60,1,1);
+  const calls=await read("requests");
+  await api("history/discard",{...envelope,token:partial.token+"other"},204);
+  await resume(ctx,partial,429);
+  await api("history/discard",{...envelope,token:partial.token},204);
+  await resume(ctx,partial,409);
+  await api("history/import",{...envelope,token:partial.token},409);
+  assert.equal(await read("requests"),calls);
+  assert.equal((await api()).data.rev,envelope.rev);
 });

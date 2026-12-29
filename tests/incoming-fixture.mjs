@@ -15,6 +15,43 @@ const post = (id,message,days=0,author_id="sender") => ({id,message,author_id,cr
 const shared = post("both","@reader, проверь ответ",1);
 const notify = msg => console.log(JSON.stringify({jsonrpc:"2.0",...msg}));
 
+// Record the independent MCP sessions in the temporary journal. Only the
+// fixture knows the cursor and original query of the interrupted page.
+const cursor = "mcp-private-cursor";
+function interruptedPage(name,args) {
+  // Keep the mention within the two-minute polling window as well.
+  const shared = post("both","@reader, проверь ответ",1/1440);
+  appendFileSync(file("page-log"), JSON.stringify({name,args})+"\n");
+  if(name==="whoami" && mode==="pause-identity") {
+    return {error:{code:429,message:"private diagnostic",data:{retry_after:1}}};
+  }
+  if(name==="whoami") return {result:{structuredContent:{user:actor("reader")}}};
+  if(name==="search_posts" && !args.next) {
+    if(mode==="pause-first") return {error:{code:429,message:"private diagnostic"}};
+    return {result:{structuredContent:{posts:[shared],users,next_cursor:cursor}}};
+  }
+  if(name==="find_channels") {
+    if(mode==="pause-tool") return {result:{isError:true,content:[
+      {type:"text",text:"private diagnostic"},{type:"text",text:"Too many requests"},
+    ]}};
+    if(mode==="pause-status") return {error:{code:-32603,message:"private diagnostic",data:{status:429}}};
+    if(mode==="pause-long") return {error:{code:429,message:"private diagnostic",data:{retry_after:301}}};
+    return {result:{structuredContent:{channels:[{id:"one",type:"direct"}]}}};
+  }
+  if(name==="search_posts") {
+    assert.equal(args.next,cursor);
+    if(mode==="pause-rpc") return {error:{code:-32603,
+      message:"Превышен лимит запросов. Повторите позже. private diagnostic",data:{retry_after:1}}};
+    if(mode==="pause-deny") return {error:{code:403,
+      message:"Лимит запросов 429. private diagnostic",data:{retry_after:1}}};
+    assert.equal(mode,"pause-ok");
+    return {result:{structuredContent:{posts:[shared,post("later","@reader, ответь коллеге",2)],users}}};
+  }
+  assert.equal(name,"get_channel_posts");
+  assert.deepEqual(args,{channel:"one",limit:30});
+  return {result:{structuredContent:{posts:[shared,post("direct","Обсудим ошибку 429 и лимит запросов",0)],users}}};
+}
+
 function page(name,args) {
   if (mode==="watch" && name!=="whoami") {
     const mock=JSON.parse(readFileSync(file("feed"),"utf8"));
@@ -70,7 +107,9 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(method,"tools/call");
   const name=params.name;
   appendFileSync(file("requests"),name+"\n");
-  if (mode==="denied" && name==="find_channels") {
+  if (mode.startsWith("pause-")) {
+    notify({id,...interruptedPage(name,params.arguments)});
+  } else if (mode==="denied" && name==="find_channels") {
     notify({id,result:{isError:true,content:[{type:"text",text:"private denial"}]}});
   } else if (mode==="broken" && name==="whoami") {
     notify({id,error:{code:401,message:"private denial"}});

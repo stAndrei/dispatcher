@@ -330,8 +330,10 @@ pub(crate) async fn collect(app: &App, d: &Data, t: &Task) -> (String, String) {
             }
             Ok(Ok(_)) => "не включено из-за объёма",
             Ok(Err((_, message))) => {
-                if matches!(message, incoming::ACCESS | incoming::CHANGED)
-                    && let Some(host) = host
+                if matches!(
+                    message,
+                    incoming::ACCESS | incoming::CHANGED | incoming::RATE
+                ) && let Some(host) = host
                 {
                     denied.insert(host);
                 }

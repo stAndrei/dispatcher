@@ -173,6 +173,30 @@
   margin: 0;
   border-radius: 8px;
 }
+.welcome-resume {
+  display: grid;
+  gap: 8px;
+  background: var(--faint);
+  border-radius: 10px;
+  padding: 12px;
+}
+.welcome-resume p {
+  margin: 0;
+  font-size: .9rem;
+  color: var(--soft);
+}
+#welcome-countdown {
+  font-size: .86rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--key);
+}
+#welcome-countdown:empty {
+  display: none;
+}
+#welcome-resume:disabled {
+  opacity: .55;
+  cursor: default;
+}
 .welcome-counts {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

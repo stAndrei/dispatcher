@@ -27,9 +27,21 @@ pub(super) struct Runtime {
 #[derive(Default)]
 struct Local {
     pending: HashMap<String, (Task, proof::Evidence)>,
+    window: Option<Window>,
+    retry_at: Option<Instant>,
     offset: usize,
     last: Value,
     verification: Option<(String, String, String, Instant)>,
+}
+
+// Only the fully read window is applied. A concurrent edit invalidates
+// cached messages, including any that the user has since removed.
+struct Window {
+    started: i64,
+    rev: u64,
+    owner: String,
+    agent_version: u64,
+    continuation: incoming::Continuation,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -192,35 +204,50 @@ fn eligible(app: &App, live: &Data, t: &Task, cfg: &Watch) -> bool {
             .any(|sub| sub.details.parent.as_deref() == Some(&t.id) && !matches!(sub.status, 3 | 5))
 }
 
-async fn scan(app: &App, mut cfg: Watch, context: Request) -> Result<Json<Value>> {
+async fn scan(
+    app: &App,
+    mut cfg: Watch,
+    context: Request,
+    window: Option<Window>,
+) -> Result<Json<Value>> {
     let uid = incoming::binding(app)?.ok_or_else(|| upstream(PAUSED))?;
     if incoming::links().as_ref() != Some(&cfg.links) {
         return Err(upstream(PAUSED));
     }
     let runtime = &app.history.polling;
     let now = Utc::now().timestamp();
-    let since = cfg.cursor.saturating_sub(120).clamp(now - 86400, now);
-    let mut batch =
-        incoming::since_time(DateTime::from_timestamp(since, 0).ok_or(STALE)?, Some(&uid)).await?;
-    reviewed::filter(app, &batch.uid, &mut batch.tasks)?;
-    batch.tasks.retain(proof::candidate);
-    let candidates = {
-        let live = context.current(app).await?;
-        let local = runtime.state.lock().unwrap();
-        let mut cards = live
-            .tasks
-            .iter()
-            .filter(|t| eligible(app, &live, t, &cfg))
-            .collect::<Vec<_>>();
-        if !cards.is_empty() {
-            let index = local.offset % cards.len();
-            cards.rotate_left(index);
-            cards.sort_by_key(|t| !local.pending.contains_key(&t.id));
-        }
-        cards.into_iter().take(2).cloned().collect::<Vec<_>>()
+    let (started, mut batch) = if let Some(window) = window {
+        (
+            window.started,
+            window.continuation.resume(Some(&uid)).await?,
+        )
+    } else {
+        let since = cfg.cursor.saturating_sub(120).clamp(now - 86400, now);
+        let since = DateTime::from_timestamp(since, 0).ok_or(STALE)?;
+        (now, incoming::since_time(since, Some(&uid)).await?)
     };
+    if batch.deferred {
+        return Err(upstream(
+            "Источник запросил паузу дольше пяти минут. Повторите попытку позже.",
+        ));
+    }
     let mut verified = Vec::new();
     if !batch.partial {
+        let candidates = {
+            let live = context.current(app).await?;
+            let local = runtime.state.lock().unwrap();
+            let mut cards = live
+                .tasks
+                .iter()
+                .filter(|t| eligible(app, &live, t, &cfg))
+                .collect::<Vec<_>>();
+            if !cards.is_empty() {
+                let index = local.offset % cards.len();
+                cards.rotate_left(index);
+                cards.sort_by_key(|t| !local.pending.contains_key(&t.id));
+            }
+            cards.into_iter().take(2).cloned().collect::<Vec<_>>()
+        };
         for t in candidates {
             if let Some(ev) = incoming::evidence(app, &t).await?
                 && if ev.withdrawn {
@@ -240,6 +267,24 @@ async fn scan(app: &App, mut cfg: Watch, context: Request) -> Result<Json<Value>
     {
         return Err(STALE);
     }
+    if let Some(continuation) = batch.continuation {
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.pending.clear();
+            state.last = json!({"at":now,"added":0,"closed":0,"partial":true});
+            continuation.describe(&mut state.last);
+            state.window = Some(Window {
+                started,
+                rev: live.rev,
+                owner: live.owner.clone(),
+                agent_version: context.agent_version,
+                continuation,
+            });
+        }
+        return cfg.status(app);
+    }
+    reviewed::filter(app, &batch.uid, &mut batch.tasks)?;
+    batch.tasks.retain(proof::candidate);
     let mut items = Archive {
         tasks: batch.tasks,
         reviewed_posts: Default::default(),
@@ -283,7 +328,8 @@ async fn scan(app: &App, mut cfg: Watch, context: Request) -> Result<Json<Value>
     }
     // Cursor always follows a durable commit. Replaying a window is safe.
     if !batch.partial {
-        cfg.cursor = now;
+        // Messages arriving between pages belong to the next poll.
+        cfg.cursor = started;
         cfg.save(app, None)?;
     }
     state.pending = pending;
@@ -315,17 +361,49 @@ async fn run(app: &App, manual: Option<Request>) -> Result<Json<Value>> {
         });
         (context, cfg)
     };
-    drop(context.current(app).await?);
+    let window = {
+        let live = context.current(app).await?;
+        if app
+            .history
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.continuation.is_some() && s.current(&context, &live))
+        {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Дождитесь завершения предпросмотра истории.",
+            ));
+        }
+        let mut state = app.history.polling.state.lock().unwrap();
+        if state.retry_at.is_some_and(|at| Instant::now() < at)
+            || state
+                .window
+                .as_ref()
+                .is_some_and(|w| !w.continuation.ready())
+        {
+            return Err((StatusCode::TOO_MANY_REQUESTS, incoming::RATE));
+        }
+        state.retry_at = None;
+        state.window.take().filter(|w| {
+            w.rev == live.rev && w.owner == live.owner && w.agent_version == context.agent_version
+        })
+    };
     let result = tokio::select! {
         biased;
         _=changed=>Err(STALE),
-        outcome=scan(app,cfg.clone(),context)=>outcome,
+        outcome=scan(app,cfg.clone(),context,window)=>outcome,
     };
     if let Err((code, reason)) = result {
         let _live = app.live.lock().await;
         if Watch::load(app)?.version == cfg.version {
             let mut state = app.history.polling.state.lock().unwrap();
             state.pending.clear();
+            state.window = None;
+            if code == StatusCode::TOO_MANY_REQUESTS {
+                state.retry_at = Some(Instant::now() + Duration::from_secs(60));
+            }
             state.last = json!({"at":Utc::now().timestamp(),"error":reason});
             if code == StatusCode::BAD_GATEWAY || reason == incoming::CHANGED {
                 cfg.paused = true;

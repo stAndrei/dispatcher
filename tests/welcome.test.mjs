@@ -252,3 +252,227 @@ test("Инструкция по подключению доступна даже
   assert.match(stage.innerHTML,/history\.json/);
   assert.ok(get("check"));
 });
+
+function page(pages_read, resume_reason = "rate", extra = {}) {
+  return {...response,token:crypto.randomUUID(),pages_read,resume_reason,
+    resume_after:resume_reason === "rate" ? 60 : 0, ...extra};
+}
+
+async function previewMonth(t, ...replies) {
+  t.mock.timers.enable({apis:["Date","setTimeout"]});
+  const requests = [];
+  const ui = setup(t, {apiRequest:async (path, body, signal) => {
+    requests.push({path,body,signal});
+    if (path === "history/import") return response;
+    const item = replies.shift();
+    if (item instanceof Error) throw item;
+    return item;
+  }});
+  ui.get("days-30").onclick();
+  await ui.get("preview").onclick();
+  async function advance(seconds) {
+    t.mock.timers.tick(seconds * 1000);
+    await new Promise(setImmediate);
+  }
+  return {...ui,requests,advance};
+}
+
+test("После ограничения частоты мастер дожидается разрешённого времени и продолжает тот же просмотр", async t => {
+  const first = page(19), last = {...response,token:crypto.randomUUID(),added:38,partial:false};
+  const {get,stage,requests,advance} = await previewMonth(t,first,last);
+  assert.match(stage.innerHTML,/За 30 дней.*Прочитано страниц · 19/);
+  assert.match(get("countdown").textContent,/60 с · 1 из 8/);
+  assert.equal(get("confirm"),null);
+  await advance(59);
+  assert.equal(requests.length,1);
+  assert.match(get("countdown").textContent,/через 1 с/);
+  await advance(1);
+  assert.deepEqual(requests.map(r => r.path), ["history/preview","history/preview"]);
+  assert.deepEqual(requests.map(r => r.body), [{...envelope,days:30},{...envelope,token:first.token}]);
+  assert.match(stage.innerHTML,/<dd>38<\/dd>/);
+  assert.equal(get("pause"),null);
+  await advance(60);
+  assert.equal(requests.length,2);
+  await get("confirm").onclick();
+  assert.equal(requests[2].path,"history/import");
+  assert.deepEqual(requests[2].body,{...envelope,token:last.token});
+});
+
+test("Пауза во время отсчёта открывает отдельное подтверждение только загруженной части", async t => {
+  const first = page(19);
+  const {get,requests,advance} = await previewMonth(t,first);
+  await advance(12);
+  get("pause").onclick();
+  assert.equal(get("pause"),null);
+  assert.ok(get("resume").disabled);
+  assert.match(get("countdown").textContent,/48 с/);
+  await get("resume").onclick();
+  assert.equal(requests.length,1);
+  await get("confirm").onclick();
+  await advance(150);
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].path,"history/import");
+  assert.equal(requests[1].body.token,first.token);
+});
+
+test("Остановка во время чтения ждёт нового результата, старую выборку сохранить нельзя", async t => {
+  const pending = Promise.withResolvers();
+  const updated = page(34);
+  const {get,requests,advance,root} = await previewMonth(t,page(19),pending.promise);
+  await advance(60);
+  assert.equal(root["aria-busy"],"true");
+  get("pause").onclick();
+  assert.equal(get("confirm"),null);
+  pending.resolve(updated);
+  await advance(0);
+  assert.equal(root["aria-busy"],"false");
+  await advance(180);
+  assert.equal(requests.length,2);
+  assert.equal(get("resume").disabled,false);
+  await get("confirm").onclick();
+  assert.equal(requests[2].body.token,updated.token);
+});
+
+for (const reason of ["timeout","pages"]) {
+  test("После " + reason + " нужно ручное продолжение. Прежнее подтверждение теряет силу", async t => {
+    const first = page(15,reason), last = page(34,reason);
+    const {get,requests,advance} = await previewMonth(t,first,last);
+    assert.equal(get("pause"),null);
+    await advance(240);
+    assert.equal(requests.length,1);
+    const stale = get("confirm").onclick;
+    const resume = get("resume").onclick;
+    await Promise.all([resume(),stale(),resume()]);
+    await stale();
+    await resume();
+    assert.equal(requests.length,2);
+    assert.deepEqual(requests[1].body,{...envelope,token:first.token});
+    await get("confirm").onclick();
+    assert.deepEqual(requests[2].body,{...envelope,token:last.token});
+  });
+}
+
+test("Лимит до первой страницы не означает пустую историю. Без прогресса повторы останавливаются", async t => {
+  const empty = {added:0,meetings:0,existing:0,messages:0,examples:[]};
+  const {get,stage,requests,advance} = await previewMonth(t,page(0,"rate",empty),page(0,"rate",empty));
+  assert.doesNotMatch(stage.innerHTML,/Нет новых дел/);
+  assert.match(stage.innerHTML,/Прочитано страниц · 0/);
+  await advance(60);
+  assert.match(stage.innerHTML,/Новых страниц нет/);
+  assert.doesNotMatch(stage.innerHTML,/сохранить только загруженную часть/);
+  assert.equal(get("confirm"),null);
+  assert.equal(get("pause"),null);
+  await advance(120);
+  assert.equal(requests.length,2);
+  assert.equal(get("resume").disabled,false);
+});
+
+for (const reason of ["rate","pages"]) {
+  test("Ответ 429 при продолжении сохраняет прежнюю выборку для ручного подтверждения · " + reason, async t => {
+    const first = page(19,reason);
+    const busy = Object.assign(Error("Занято"),{status:429});
+    const {get,stage,requests,advance} = await previewMonth(t,first,busy);
+    if (reason === "rate") await advance(60);
+    else await get("resume").onclick();
+    assert.equal(get("resume"),null);
+    assert.equal(get("pause"),null);
+    assert.match(stage.innerHTML,/ранее загруженная часть истории/);
+    assert.match(stage.innerHTML,/Прочитано страниц · 19/);
+    await advance(120);
+    assert.equal(requests.length,2);
+    await get("confirm").onclick();
+    assert.equal(requests[2].path,"history/import");
+    assert.deepEqual(requests[2].body,{...envelope,token:first.token});
+  });
+}
+
+test("Долгая пауза источника без срока продолжения разрешает подтвердить только показанные дела", async t => {
+  const first = page(19), last = page(28,"later");
+  delete last.resume_after;
+  const {get,stage,requests,advance} = await previewMonth(t,first,last);
+  await advance(60);
+  assert.match(stage.innerHTML,/больше пяти минут/);
+  assert.match(stage.innerHTML,/Прочитано страниц · 28/);
+  assert.equal(get("resume"),null);
+  assert.equal(get("pause"),null);
+  await advance(360);
+  assert.equal(requests.length,2);
+  await get("confirm").onclick();
+  assert.equal(requests[2].path,"history/import");
+  assert.equal(requests[2].body.token,last.token);
+});
+
+for (const reason of ["rate","later"]) {
+  test("Без загруженных дел нет предложения сохранить неполный результат · " + reason, async t => {
+    const first = page(0,reason,{added:0,meetings:0,existing:0,messages:0,examples:[]});
+    if (reason === "later") delete first.resume_after;
+    const busy = Object.assign(Error("Занято"),{status:429});
+    const {get,stage,requests,advance} = await previewMonth(t,first,busy);
+    await advance(60);
+    assert.match(stage.innerHTML,/Остальная часть истории не проверена/);
+    assert.doesNotMatch(stage.innerHTML,/Нет новых дел|[Дд]обавить|[Сс]охранить/);
+    for (const id of ["pause","resume","confirm"]) assert.equal(get(id),null);
+    await advance(120);
+    assert.equal(requests.length,reason === "later" ? 1 : 2);
+  });
+}
+
+test("Автоматическое чтение ограничено восемью продолжениями, даже когда есть прогресс", async t => {
+  const pages = Array.from({length:9},(_,i)=>page((i+1)*19));
+  const {get,stage,requests,advance} = await previewMonth(t,...pages);
+  for (let i = 1; i <= 8; i++) {
+    assert.equal(get("confirm"),null);
+    await advance(60);
+    assert.equal(requests[i].body.token,pages[i-1].token);
+  }
+  await advance(120);
+  assert.equal(requests.length,9);
+  assert.match(stage.innerHTML,/8 автоматических продолжений/);
+  assert.ok(get("confirm"));
+  assert.equal(get("resume").disabled,false);
+});
+
+for (const action of ["back","close"]) {
+  test("Уход из предпросмотра отменяет отсчёт · " + action, async t => {
+    const selection = page(19);
+    const {get,requests,advance,dismiss} = await previewMonth(t,selection);
+    await advance(59);
+    if (action === "close") dismiss();
+    else get("back").onclick();
+    await advance(61);
+    assert.deepEqual(requests.map(r=>r.path), ["history/preview","history/discard"]);
+    assert.deepEqual(requests[1].body, {...envelope,token:selection.token});
+  });
+}
+
+test("Закрытие прерывает чтение. Поздний результат не начинает новое продолжение", async t => {
+  const pending = Promise.withResolvers();
+  const {get,requests,advance,dismiss} = await previewMonth(t,page(19),pending.promise);
+  await advance(60);
+  dismiss();
+  assert.ok(requests[1].signal.aborted);
+  pending.resolve(page(38));
+  await advance(0);
+  await advance(60);
+  assert.equal(requests.length,2);
+  assert.equal(get("confirm"),null);
+});
+
+test("Отказ или смена учётной записи сбрасывают просмотр без повтора и без потери выбранного периода", async t => {
+  const denial = Object.assign(Error("Отказано в доступе."),{status:403});
+  const {get,stage,message,requests,advance} = await previewMonth(t,page(19),denial,page(19),page(38,"rate",{account:"Другой"}));
+  await advance(60);
+  assert.equal(get("confirm"),null);
+  assert.equal(get("resume"),null);
+  assert.match(message.textContent,/Отказано в доступе/);
+  assert.match(stage.innerHTML,/id="welcome-days-30"[^>]+aria-pressed="true"/);
+  await advance(120);
+  assert.equal(requests.length,2);
+  await get("preview").onclick();
+  await advance(60);
+  assert.match(message.textContent,/Учётная запись изменилась/);
+  assert.equal(get("confirm"),null);
+  await advance(120);
+  assert.equal(requests.length,4);
+  assert.ok(requests.every(r => r.path === "history/preview"));
+});

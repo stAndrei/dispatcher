@@ -878,6 +878,7 @@ async fn serve() -> io::Result<()> {
         .route("/api/welcome",post(finish_welcome))
         .route("/api/history/preview",post(history::preview).layer(axum::extract::DefaultBodyLimit::max(129 * 1024 * 1024)))
         .route("/api/history/import",post(history::import))
+        .route("/api/history/discard",post(history::discard))
         .route("/api/team",post(team::change))
         .route("/api/queue",post(queue::change))
         .route("/api/changes/{id}",get(chat::changes::read))

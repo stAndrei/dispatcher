@@ -1,6 +1,7 @@
 import { esc, I } from "./actions.js";
 
 const periods = [0, 7, 14, 30];
+const maxAutomatic = 8;
 const supplements = ["state", "meetings"];
 const hasChanges = data => data.added || data.meetings || data.parent_links || data.meeting_links || data.reviewed_posts;
 const button = (id, title, icon, style = "") =>
@@ -28,13 +29,12 @@ function counts(data) {
     (data.reviewed_skipped ? `<small>Пропущено ранее разобранных сообщений · ${esc(data.reviewed_skipped)}</small>` : "");
 }
 
-function summary(data) {
+function summary(data, continuation, changed) {
   const examples = data.examples.slice(0, 3);
-  const changed = hasChanges(data);
   return `${progress(1)}
-    <h3 tabindex="-1">${changed ? "Проверьте, что добавить" : "Нет новых дел или встреч"}</h3>
+    <h3 tabindex="-1">${continuation ? "Предпросмотр ещё не завершён" : changed ? "Проверьте, что добавить" : "Нет новых дел или встреч"}</h3>
     ${data.account ? `<p>Учётная запись · <bdi>${esc(data.account)}</bdi></p>` : ""}
-    ${data.partial ? `<p class="welcome-warning">${I("ClockAlert")}Источник вернул только часть истории. В списке могут отсутствовать обращения за выбранный период.</p>` : ""}
+    ${continuation || (data.partial ? `<p class="welcome-warning">${I("ClockAlert")}Источник вернул только часть истории. В списке могут отсутствовать обращения за выбранный период.</p>` : "")}
     ${counts(data)}
     ${data.parent_links || data.meeting_links ? "<small>Связи появятся у новых дел и у ранее перенесённых карточек без местных правок. Существующие связи сохранятся.</small>" : ""}
     ${data.existing ? `<p class="welcome-warning">Сохраним ваши правки. Пропущено пар вопросов и ответов из совпавших дел · ${esc(data.skipped_messages || 0)}.</p>` : ""}
@@ -84,10 +84,22 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   const files = {};
   let source = label ? "chat" : "journal", days = 7, file, preview, result;
   let loading = false, saving = false, target, next;
+  let timer, attempts = 0, paused = "";
+
+  function discardPreview() {
+    clearTimeout(timer);
+    if (preview?.resumable && !loading) {
+      const {token} = preview.data;
+      // Cleanup is scoped to this preview, with expiry as a fallback.
+      void apiRequest("history/discard", {...envelope, token}).catch(() => {});
+    }
+    preview = undefined;
+  }
 
   // Wait for close before opening another dialog on the same element.
   function leave(to, after) {
     if (!active() || saving) return;
+    clearTimeout(timer);
     target = to;
     next = after;
     dismiss();
@@ -96,7 +108,9 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     if (saving && active()) event.preventDefault();
   }, {signal});
   dialog.addEventListener("close", async () => {
+    clearTimeout(timer);
     if (dialog.open || !root.isConnected) return;
+    discardPreview();
     controller.abort();
     try {
       await finish(target || (result ? "hub" : undefined));
@@ -118,8 +132,9 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     dialog.scrollTop = 0;
     stage.querySelector("h3").focus({preventScroll:true});
   }
-  function waiting(pending, write = false) {
-    loading = stage.inert = pending;
+  function waiting(pending, write = false, canPause = false) {
+    loading = pending;
+    stage.inert = pending && !canPause;
     saving = cross.disabled = pending && write;
     root.toggleAttribute("data-saving", saving);
     root.setAttribute("aria-busy", String(pending));
@@ -129,6 +144,9 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   }
 
   function start() {
+    clearTimeout(timer);
+    attempts = 0;
+    paused = "";
     preview = undefined;
     const choice = (name, icon, title) =>
       `<button type="button" id="welcome-${name}" aria-pressed="${source === name}">${I(icon)}${title}</button>`;
@@ -176,7 +194,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       return;
     }
     const inspect = get("preview");
-    inspect.onclick = inspectSource;
+    inspect.onclick = () => inspectSource();
     if (fromChat) {
       for (const n of periods) get("days-" + n).onclick = () => {
         days = n;
@@ -299,29 +317,129 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     });
   }
 
-  async function inspectSource() {
-    if (loading || !active()) return;
-    waiting(true);
-    announce(source === "chat" ? "Загружаю обращения…" : "Читаю журнал…");
+  function continuation({data, automatic, blocked}) {
+    const coverage = `<strong>${days ? "За " + days + " дней" : "Сегодня"}${Number.isSafeInteger(data.pages_read) ?
+      " · Прочитано страниц · " + esc(data.pages_read) : ""}</strong>`;
+    if (blocked) return `<section class="welcome-resume">
+      ${coverage}
+      <p class="welcome-warning">${I("ClockAlert")}${blocked}</p>
+      <small>${data.added ? "Можно добавить только показанные дела." :
+        "Пока нет загруженных дел. Остальная часть истории не проверена."} Повторите предпросмотр позже.</small>
+    </section>`;
+    const reason = {
+      rate:"Сервис ограничил частоту запросов.",
+      timeout:"Источник не успел вернуть всю историю.",
+      pages:"Достигнут предел страниц за один запрос.",
+    }[data.resume_reason];
+    return `<section class="welcome-resume">
+      ${coverage}
+      <p>${reason} ${automatic ? "Диспетчер продолжит чтение автоматически. Записи появятся в журнале только после подтверждения." :
+        (paused ? paused + " " : "") + (data.added ? "Можно продолжить просмотр или сохранить только загруженную часть." :
+          "Пока нет загруженных дел. Остальную историю можно проверить вручную.")}</p>
+      <div class="row wrap between">
+        <span id="welcome-countdown" role="timer"></span>
+        ${automatic ? button("pause", "Остановить", "Pause", "smallbtn") :
+          button("resume", "Продолжить просмотр", "Play", "smallbtn")}
+      </div>
+    </section>`;
+  }
+
+  function showPreview(selection) {
+    const {data, automatic, resumable, readyAt} = selection;
+    const partial = resumable || selection.blocked;
+    const changed = partial ? data.added > 0 : hasChanges(data);
+    // Import is never displayed during automatic reads. Each click belongs
+    // to exactly the snapshot that was visible when its button was drawn.
+    const confirm = changed ? button("confirm", partial ? "Добавить загруженное" : "Добавить в журнал", "Plus", "primary")
+      : button("hub", "Открыть поручения", "ArrowRight", "primary");
+    show(summary(data, partial ? continuation(selection) : "", changed),
+      button("back", "Назад", "ArrowLeft", "quiet") + (automatic ? "" : confirm));
+    get("back").onclick = () => {
+      if (!loading && preview === selection) {
+        discardPreview();
+        start();
+      }
+    };
+    if (!automatic) {
+      if (changed) get("confirm").onclick = () => save(selection);
+      else get("hub").onclick = () => leave("hub");
+    }
+    if (!resumable) return;
+    if (automatic) {
+      const pause = get("pause");
+      pause.onclick = () => {
+        if (!active() || preview !== selection) return;
+        clearTimeout(timer);
+        paused = "Автоматическое чтение остановлено.";
+        if (loading) {
+          // A started continuation consumes the old token. Wait for the new
+          // snapshot before offering the user anything to import.
+          pause.disabled = true;
+          announce("Завершаю текущий запрос. Дальше продолжить можно вручную.");
+          return;
+        }
+        preview = {...selection, automatic:false};
+        showPreview(preview);
+      };
+    } else {
+      get("resume").onclick = () => inspectSource(selection);
+    }
+    const tick = () => {
+      if (!active() || selection !== preview) return;
+      const remaining = Math.max(0, Math.ceil((readyAt - Date.now()) / 1000));
+      if (!automatic) get("resume").disabled = remaining > 0;
+      get("countdown").textContent = remaining ? (automatic ?
+        `Продолжу через ${remaining} с · ${attempts + 1} из ${maxAutomatic}` :
+        `Можно продолжить через ${remaining} с`) : "";
+      if (remaining) timer = setTimeout(tick, 1000);
+      else if (automatic && !paused) void inspectSource(selection);
+    };
+    tick();
+  }
+
+  async function inspectSource(previous) {
+    if (loading || !active() || previous !== preview || (previous && Date.now() < previous.readyAt)) return;
+    clearTimeout(timer);
+    if (previous?.automatic) attempts++;
+    waiting(true, false, previous?.automatic);
+    if (previous) get("countdown").textContent = "Читаю дальше…";
+    announce(previous ? "Продолжаю просмотр…" : source === "chat" ? "Загружаю обращения…" : "Читаю журнал…");
     try {
-      const payload = source === "chat" ? {days} : {journal:await readJournal(file)};
+      const payload = previous ? {token:previous.data.token} : source === "chat" ? {days} : {journal:await readJournal(file)};
       if (source === "journal") for (const key of supplements) {
         if (files[key] && active()) payload[key] = await readJournal(files[key], key + ".json", 16);
       }
-      if (!active()) return;
+      if (!active() || previous !== preview) return;
       const data = await apiRequest("history/preview", {...envelope, ...payload}, signal);
-      if (!active()) return;
-      if (data.rev !== rev || !data.token) throw Error("Журнал изменился. Закройте окно и обновите журнал.");
-      preview = data;
-      const changed = hasChanges(data);
-      show(summary(data), button("back", "Назад", "ArrowLeft", "quiet") + (changed ?
-        button("confirm", "Добавить в журнал", "Plus", "primary") : button("hub", "Открыть поручения", "ArrowRight", "primary")));
-      get("back").onclick = start;
-      if (changed) get("confirm").onclick = save;
-      else get("hub").onclick = () => leave("hub");
+      if (!active() || previous !== preview) return;
+      if (previous && previous.data.account !== data.account) throw Error("Учётная запись изменилась. Проверьте подключение.");
+      if (data.rev !== rev || !data.token || previous?.data.token === data.token)
+        throw Error("Журнал изменился. Закройте окно и обновите журнал.");
+      const resumable = source === "chat" && data.partial && data.account &&
+        Number.isSafeInteger(data.resume_after) && data.resume_after >= 0 &&
+        Number.isSafeInteger(data.pages_read) && data.pages_read >= 0 &&
+        ["rate","pages","timeout"].includes(data.resume_reason);
+      if (resumable && !paused && previous && previous.data.pages_read >= data.pages_read)
+        paused = "Новых страниц нет. Автоматическое чтение остановлено.";
+      if (resumable && !paused && attempts >= maxAutomatic)
+        paused = "Выполнено 8 автоматических продолжений.";
+      const automatic = resumable && data.resume_reason === "rate" && data.resume_after > 0 && !paused;
+      const blocked = source === "chat" && data.partial && data.resume_reason === "later" ?
+        "Источник просит подождать больше пяти минут. Получена только часть истории. Автоматическое чтение остановлено." : "";
+      preview = {data, automatic, resumable, blocked, readyAt:resumable ? Date.now() + data.resume_after * 1000 : 0};
+      showPreview(preview);
     } catch (error) {
-      if (active()) announce(error.status === 413 ? "Лимит для live.json — 32 МиБ, для state.json и meetings.json — по 16 МиБ." :
-        error instanceof TypeError ? "Потеряна связь с Диспетчером. Обновите журнал." : error.message, true);
+      if (!active()) return;
+      // Only a local 429 guarantees that the previous selection still exists.
+      if (previous && error.status === 429) {
+        preview = {data:previous.data, blocked:"Сервис занят или временно ограничил запросы. Показана ранее загруженная часть истории. Автоматических повторов не будет."};
+        showPreview(preview);
+        return;
+      }
+      if (previous) start();
+      const detail = error.status === 413 ? "Лимит для live.json — 32 МиБ, для state.json и meetings.json — по 16 МиБ." :
+        error instanceof TypeError ? "Потеряна связь с Диспетчером. Обновите журнал." : error.message;
+      announce((previous ? "Не удалось продолжить. Загруженная часть не сохранена. " : "") + detail, true);
     } finally {
       if (active()) waiting(false);
     }
@@ -425,11 +543,12 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     };
   }
 
-  async function save() {
-    if (loading || !preview || !active()) return;
+  async function save(selection) {
+    if (loading || !active() || preview !== selection || selection.automatic) return;
+    clearTimeout(timer);
     waiting(true, true);
     announce("Сохраняю в журнал…");
-    const {token} = preview;
+    const {token} = selection.data;
     preview = undefined;
     try {
       result = await apiRequest("history/import", {...envelope, token}, signal);
