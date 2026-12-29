@@ -26,6 +26,18 @@ function interruptedPage(name,args) {
     return {error:{code:429,message:"private diagnostic",data:{retry_after:1}}};
   }
   if(name==="whoami") return {result:{structuredContent:{user:actor("reader")}}};
+  if(mode==="pause-quota") {
+    if(name==="find_channels") return {result:{structuredContent:{channels:[]}}};
+    assert.equal(name,"search_posts");
+    const n = Number(args.next || "0");
+    const marker = file("quota-"+n);
+    if(!existsSync(marker)) {
+      appendFileSync(marker,"wait");
+      return {error:{code:429,message:"quota",data:{retry_after:1}}};
+    }
+    return {result:{structuredContent:{posts:[post("test-"+n,"@reader, ответь",1)],users,
+      next_cursor:n===8 ? "" : String(n+1)}}};
+  }
   if(name==="search_posts" && !args.next) {
     if(mode==="pause-first") return {error:{code:429,message:"private diagnostic"}};
     return {result:{structuredContent:{posts:[shared],users,next_cursor:cursor}}};
@@ -107,6 +119,9 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(method,"tools/call");
   const name=params.name;
   appendFileSync(file("requests"),name+"\n");
+  if (mode==="hold-preview" && name==="whoami") {
+    while (!existsSync(file("continue-preview"))) await new Promise(resolve=>setTimeout(resolve,20));
+  }
   if (mode.startsWith("pause-")) {
     notify({id,...interruptedPage(name,params.arguments)});
   } else if (mode==="denied" && name==="find_channels") {

@@ -75,8 +75,10 @@ pub async fn configure(
     app.db
         .set_preference("agent", &next)
         .map_err(|_| upstream("Не удалось сохранить настройки."))?;
-    *settings = next;
-    Ok(Json(json!({"settings":*settings})))
+    *settings = next.clone();
+    drop(settings);
+    crate::history::batch::settings_changed(&app);
+    Ok(Json(json!({"settings":next})))
 }
 pub async fn state(State(app): State<App>) -> Result<Json<Value>> {
     let rev = app.live.lock().await.rev;

@@ -1,5 +1,5 @@
 //! Local-only profile creation. Never accept a command from HTTP or execute it here.
-use crate::{calendar, chat::changes::safe_patch, incoming, platform, sources};
+use crate::{calendar, chat::changes::safe_patch, incoming, mail, platform, sources};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -42,7 +42,14 @@ fn yes(prompt: &str) -> io::Result<bool> {
 }
 
 fn endpoint() -> io::Result<Value> {
-    let command = ask("Абсолютный путь к доверенной программе MCP без кавычек")?;
+    program(
+        "Абсолютный путь к доверенной программе MCP без кавычек",
+        safe_patch,
+    )
+}
+
+fn program(prompt: &str, valid_argument: fn(&str) -> bool) -> io::Result<Value> {
+    let command = ask(prompt)?;
     let path = Path::new(&command);
     if !path.is_absolute() || !path.is_file() {
         return Err(io::Error::other(
@@ -63,7 +70,7 @@ fn endpoint() -> io::Result<Value> {
             break;
         }
         if args.len() == 16
-            || !safe_patch(&arg)
+            || !valid_argument(&arg)
             || sources::context::sensitive(&format!("{arg}="))
             || arg.contains(['&', '|', ';', '$', '`', '<', '>'])
         {
@@ -86,6 +93,46 @@ fn messages() -> io::Result<Value> {
     p["label"] = json!(label("Чат")?);
     p["links"] = json!(ask("Начало HTTPS-ссылки на сообщение с / в конце")?);
     Ok(p)
+}
+
+fn email() -> io::Result<Value> {
+    let driver = ask(
+        "1 — Сервер MCP с whoami и list_messages\n2 — Локальный почтовый клиент с командами folders и list\nКак подключить почту?",
+    )?;
+    match driver.as_str() {
+        "1" => {
+            let mut p = endpoint()?;
+            p["account"] = json!(ask(
+                "Идентификатор учётной записи user.id из ответа whoami"
+            )?);
+            Ok(p)
+        }
+        "2" => {
+            println!("Убедитесь, что при запуске клиент проверяет нужную учётную запись.");
+            let mut p = program(
+                "Абсолютный путь к почтовому клиенту или интерпретатору без кавычек",
+                mail::valid_argument,
+            )?;
+            println!(
+                "Введите от 1 до 16 названий папок с входящими письмами, по одному на строку. Пустая строка завершит список."
+            );
+            let mut folders = Vec::new();
+            loop {
+                let folder = ask("Папка")?;
+                if folder.is_empty() {
+                    break;
+                }
+                if folders.len() == 16 {
+                    return Err(io::Error::other("Допустимо не более 16 почтовых папок."));
+                }
+                folders.push(folder);
+            }
+            p["driver"] = json!("mailbox");
+            p["folders"] = json!(folders);
+            Ok(p)
+        }
+        _ => Err(io::Error::other("Выберите 1 для MCP или 2 для клиента.")),
+    }
 }
 
 fn meetings() -> io::Result<Value> {
@@ -154,7 +201,7 @@ fn evidence() -> io::Result<Value> {
 }
 
 fn directory(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     if let Err(e) = builder.create(path)
@@ -213,12 +260,12 @@ struct Source {
 
 pub(crate) fn run() -> io::Result<()> {
     let home = env::home_dir().ok_or_else(|| io::Error::other("Нет домашней папки."))?;
-    println!("Подключения MCP · .config/dispatcher в домашней папке");
+    println!("Подключения MCP и почты · .config/dispatcher в домашней папке");
     println!("Войдите в нужный сервис заранее. Не вводите пароли, ключи и токены.");
     println!("Мастер только создаёт файлы. Он не запускает программы и не проверяет вход.");
     loop {
         let source = match ask(
-            "\n1 — Переписка   2 — Календарь   3 — Трекер   4 — Проверка ссылок\nEnter — Закончить\nВыберите источник",
+            "\n1 — Переписка   2 — Календарь   3 — Трекер   4 — Проверка ссылок   5 — Почта\nEnter — Закончить\nВыберите источник",
         )?
         .as_str()
         {
@@ -246,6 +293,12 @@ pub(crate) fn run() -> io::Result<()> {
                 prompt: evidence,
                 valid: sources::evidence::valid_profile,
                 hint: "Проверьте хост, префикс до 32 знаков и отсутствие повторов одного вида ссылки на хосте. Размер файла до 32 КиБ.",
+            },
+            "5" => Source {
+                name: "mail.json",
+                prompt: email,
+                valid: mail::valid_profile,
+                hint: "Проверьте user.id для MCP или названия папок для клиента. Укажите от 1 до 16 разных папок. Размер файла до 8 КиБ.",
             },
             _ => continue,
         };

@@ -1,8 +1,13 @@
 //! The local calendar works without any connector. The optional MCP profile
 //! grants reads to a single account. Only one-use, reviewed invitations write.
 use crate::{
-    App, Data, Error, Result, Task, chat::changes::safe_patch, commit, date, incoming::Peer,
-    invalid, journal_key, model::Meeting, upstream,
+    App, Data, Error, Result, Task,
+    chat::changes::safe_patch,
+    commit, date,
+    incoming::{Peer, RATE},
+    invalid, journal_key,
+    model::Meeting,
+    upstream,
 };
 use axum::{
     Extension, Json, Router,
@@ -14,14 +19,14 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::PathBuf,
     sync::Arc,
 };
 use tokio::{
     sync::{Mutex, MutexGuard},
-    time::{Instant, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 const PROFILE: &str = "Проверьте локальный профиль calendar.json и путь к серверу MCP.";
@@ -65,7 +70,7 @@ pub(crate) fn routes() -> Router<App> {
         .layer(Extension(Arc::new(Mutex::new(Calendar::default()))))
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
     command: PathBuf,
@@ -81,7 +86,7 @@ fn valid_endpoint(command: &std::path::Path, args: &[String]) -> bool {
             .all(|s| !s.chars().any(char::is_control) && safe_patch(s))
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     command: PathBuf,
@@ -164,7 +169,18 @@ async fn info(State(app): State<App>) -> Result<Json<Value>> {
     ))
 }
 impl Profile {
+    fn current(&self) -> Result<()> {
+        if profile()?.as_ref() != Some(self) {
+            return Err(CHANGED);
+        }
+        Ok(())
+    }
+
     async fn connect(&self) -> Result<Peer> {
+        self.open(None).await
+    }
+
+    async fn open(&self, history: Option<&HistoryWait<'_>>) -> Result<Peer> {
         let endpoint = self.identity.as_ref();
         let mut identity = if let Some(e) = endpoint {
             Peer::connect(&e.command, &e.args).await
@@ -172,7 +188,12 @@ impl Profile {
             Peer::connect(&self.command, &self.args).await
         }
         .map_err(|_| upstream(ACCESS))?;
-        let who = read(&mut identity, "whoami", json!({})).await?;
+        let who = if let Some(wait) = history {
+            self.history_read(&mut identity, "whoami", json!({}), wait)
+                .await?
+        } else {
+            read(&mut identity, "whoami", json!({})).await?
+        };
         if who["user"]["id"] != self.account {
             return Err(ACCOUNT);
         }
@@ -180,13 +201,51 @@ impl Profile {
             return Ok(identity);
         }
         identity.close().await;
+        self.current()?;
         Peer::connect(&self.command, &self.args)
             .await
             .map_err(|_| upstream(ACCESS))
     }
+
+    // Only an explicit throttle can be retried. A server may limit more
+    // than one page of the same range. Keep the same peer and arguments.
+    async fn history_read(
+        &self,
+        peer: &mut Peer,
+        tool: &str,
+        args: Value,
+        wait: &HistoryWait<'_>,
+    ) -> Result<Value> {
+        let mut retries = 0;
+        loop {
+            self.current()?;
+            let reply = read(peer, tool, args.clone()).await;
+            if !matches!(reply, Err((StatusCode::TOO_MANY_REQUESTS, RATE)))
+                || retries >= 8
+                || peer.retry_after.as_secs() > 90
+                || peer.retry_after >= wait.deadline.saturating_duration_since(Instant::now())
+            {
+                return reply;
+            }
+            retries += 1;
+            let ready = Instant::now() + peer.retry_after;
+            (wait.report)(Some(ready));
+            tokio::time::sleep_until(ready).await;
+            (wait.report)(None);
+        }
+    }
 }
+
+struct HistoryWait<'a> {
+    deadline: Instant,
+    report: &'a (dyn Fn(Option<Instant>) + Sync),
+}
+
 async fn read(peer: &mut Peer, tool: &str, args: Value) -> Result<Value> {
-    peer.read(tool, args).await.map_err(|_| upstream(ACCESS))
+    peer.read(tool, args).await.map_err(|reason| match reason {
+        (StatusCode::TOO_MANY_REQUESTS, RATE) => reason,
+        _ => upstream(ACCESS),
+    })
 }
 #[derive(Default)]
 struct Calendar {
@@ -255,18 +314,280 @@ impl Scope {
         {
             return Err(CHANGED);
         }
-        if (!matches!(journal.owner.as_str(), "" | "local") && journal.owner != p.account)
+        p.authorize(app, &journal)?;
+        Ok(journal)
+    }
+}
+
+impl Profile {
+    fn authorize(&self, app: &App, journal: &Data) -> Result<()> {
+        if (!matches!(journal.owner.as_str(), "" | "local") && journal.owner != self.account)
             || app
                 .db
                 .incoming_uid()
                 .map_err(|_| CHANGED)?
-                .is_some_and(|id| id != p.account)
+                .is_some_and(|id| id != self.account)
         {
             return Err(ACCOUNT);
         }
-        Ok(journal)
+        Ok(())
     }
 }
+
+pub(crate) fn configured() -> bool {
+    matches!(profile(), Ok(Some(_)))
+}
+
+// Capture exactly the profile authorized for this journal. Calls made after
+// releasing the journal lock cannot silently switch calendars.
+pub(crate) struct Authorized(Profile);
+
+pub(crate) fn authorize(app: &App, current: &Data) -> Result<Authorized> {
+    if app.agent.read_only() || app.chats.closing() {
+        return Err((StatusCode::FORBIDDEN, DAY));
+    }
+    let p = profile()?.ok_or_else(|| invalid(PROFILE))?;
+    p.authorize(app, current)?;
+    Ok(Authorized(p))
+}
+
+pub(crate) struct Batch {
+    pub meetings: Vec<Meeting>,
+    pub partial: bool,
+    profile: Profile,
+}
+
+impl Batch {
+    pub fn valid(&self) -> bool {
+        profile().is_ok_and(|p| p.as_ref() == Some(&self.profile))
+    }
+
+    pub fn account(&self) -> &str {
+        &self.profile.account
+    }
+
+    pub fn existing(&self, meeting: &Meeting, current: &Data) -> bool {
+        let raw = meeting
+            .id
+            .strip_prefix("calendar:")
+            .and_then(|id| id.split_once(':'))
+            .filter(|(account, raw)| *account == self.account() && legacy_id(raw))
+            .map(|(_, raw)| raw);
+        current.meetings.iter().any(|old| {
+            old.id == meeting.id
+                || raw == Some(old.id.as_str())
+                    && old.title == meeting.title
+                    && time(&old.start) == time(&meeting.start)
+        })
+    }
+}
+
+fn history_range(today: chrono::NaiveDate, days: u8) -> Result<(Time, Time)> {
+    if !matches!(days, 0 | 7 | 14 | 30) {
+        return Err(invalid("Выберите сегодня, 7, 14 или 30 дней."));
+    }
+    let end = today
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(offset())
+        .unwrap()
+        + Duration::days(1);
+    Ok((end - Duration::days(days.max(1).into()), end))
+}
+
+impl Authorized {
+    pub async fn check(&self) -> Result<()> {
+        self.0.current()?;
+        // The identity endpoint may be separate. Verify a read on the calendar
+        // itself, without returning any meeting data to the connection panel.
+        timeout(std::time::Duration::from_secs(15), async {
+            let mut peer = self.0.connect().await?;
+            let start = now();
+            let data = read(
+                &mut peer,
+                "list_events",
+                json!({
+                    "start":start.to_rfc3339(), "end":(start+Duration::minutes(1)).to_rfc3339()
+                }),
+            )
+            .await?;
+            peer.close().await;
+            check_page(&data, &self.0.account)?;
+            if !data["events"].is_array() {
+                return Err(upstream(FORMAT));
+            }
+            self.0.current()
+        })
+        .await
+        .map_err(|_| upstream(ACCESS))?
+    }
+
+    pub async fn history(self, days: u8) -> Result<Batch> {
+        let scan = self
+            .scan(days, |_| std::future::ready(Ok(())), None)
+            .await?;
+        let mut meetings: Vec<_> = scan
+            .rows
+            .into_values()
+            .flatten()
+            .filter(|m| !m.hidden)
+            .collect();
+        meetings.sort_by(|a, b| b.start.cmp(&a.start));
+        Ok(Batch {
+            meetings,
+            partial: scan.partial,
+            profile: self.0,
+        })
+    }
+
+    pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
+        self,
+        days: u8,
+        save: impl FnMut(Batch) -> F,
+        waiting: impl Fn(Option<Instant>) + Sync + Send,
+    ) -> Result<bool> {
+        Ok(self.scan(days, save, Some(&waiting)).await?.partial)
+    }
+
+    async fn scan<F: Future<Output = Result<()>> + Send>(
+        &self,
+        days: u8,
+        mut save: impl FnMut(Batch) -> F,
+        report: Option<&(dyn Fn(Option<Instant>) + Sync)>,
+    ) -> Result<History> {
+        let range = history_range(crate::model::today(), days)?;
+        let budget = if report.is_some() { 15 * 60 } else { 90 };
+        let deadline = Instant::now() + std::time::Duration::from_secs(budget);
+        let wait = HistoryWait {
+            deadline,
+            report: report.unwrap_or(&|_| {}),
+        };
+        timeout_at(deadline, async {
+            // Identity may be shared with the concurrent chat reader.
+            sleep(std::time::Duration::from_millis(350)).await;
+            self.0.current()?;
+            let mut peer = self.0.open(Some(&wait)).await?;
+            let mut scan = History::default();
+            let mut windows = VecDeque::from([range]);
+            for _ in 0..64 {
+                let Some((start, end)) = windows.pop_front() else {
+                    break;
+                };
+                let data = self
+                    .0
+                    .history_read(
+                        &mut peer,
+                        "list_events",
+                        json!({"start":start.to_rfc3339(),"end":end.to_rfc3339()}),
+                        &wait,
+                    )
+                    .await?;
+                self.0.current()?;
+                check_page(&data, &self.0.account)?;
+                let events = data["events"].as_array();
+                let count = events.map_or(0, Vec::len) as u64;
+                let more = data["truncated"] == true
+                    || data["has_more"] == true
+                    || data["next_cursor"].as_str().is_some_and(|s| !s.is_empty())
+                    || data["total"].as_u64().is_some_and(|total| total > count)
+                    || data["limit"]
+                        .as_u64()
+                        .is_some_and(|limit| limit > 0 && count >= limit);
+                // list_events takes a time range. Do not invent a cursor
+                // argument or pass an untrusted continuation URL to the peer.
+                if more && end - start > Duration::minutes(1) {
+                    let middle = start + Duration::seconds((end - start).num_seconds() / 2);
+                    windows.extend([(middle, end), (start, middle)]);
+                } else if more || complete(&data).is_err() {
+                    scan.partial = true;
+                }
+                let Some(events) = events else {
+                    if more && data["events"].is_null() {
+                        continue;
+                    }
+                    return Err(upstream(FORMAT));
+                };
+                let meetings = scan.add(events, &self.0.account, start, end);
+                if !meetings.is_empty() {
+                    save(Batch {
+                        meetings,
+                        partial: more || scan.partial,
+                        profile: self.0.clone(),
+                    })
+                    .await?;
+                }
+                if scan.rows.len() >= 3000 {
+                    break;
+                }
+            }
+            scan.partial |= !windows.is_empty();
+            peer.close().await;
+            self.0.current()?;
+            Ok(scan)
+        })
+        .await
+        .map_err(|_| upstream(ACCESS))?
+    }
+}
+
+fn check_page(data: &Value, account: &str) -> Result<()> {
+    if data["isError"] == true || data["success"] == false || !data["error"].is_null() {
+        return Err(upstream(ACCESS));
+    }
+    if data.get("account").is_some_and(|uid| uid != account) {
+        return Err(ACCOUNT);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct History {
+    // Keep ambiguous IDs excluded, even if they reappear on a later page.
+    rows: BTreeMap<String, Option<Meeting>>,
+    partial: bool,
+}
+
+impl History {
+    fn add(&mut self, events: &[Value], account: &str, start: Time, end: Time) -> Vec<Meeting> {
+        let mut added = Vec::new();
+        for row in events {
+            let raw = field(row, "id");
+            if self.rows.len() == 3000 && !self.rows.contains_key(raw) {
+                self.partial = true;
+                continue;
+            }
+            let Ok(m) = event(row, account) else {
+                self.partial = true;
+                if event_id(raw, account).is_ok() {
+                    self.rows.insert(raw.to_owned(), None);
+                }
+                continue;
+            };
+            if !time(&m.start).is_ok_and(|t| t < end) || !time(&m.end).is_ok_and(|t| t > start) {
+                self.partial = true;
+                continue;
+            }
+            if let Some(old) = self.rows.get_mut(raw) {
+                if old.as_ref() != Some(&m) {
+                    self.partial = true;
+                    *old = None;
+                }
+            } else {
+                if !m.hidden {
+                    added.push(raw);
+                }
+                self.rows.insert(raw.to_owned(), Some(m));
+            }
+        }
+        let mut meetings = added
+            .into_iter()
+            .filter_map(|raw| self.rows[raw].clone())
+            .collect::<Vec<_>>();
+        meetings.sort_by(|a, b| b.start.cmp(&a.start));
+        meetings
+    }
+}
+
 fn offset() -> FixedOffset {
     FixedOffset::east_opt(10800).unwrap()
 }
@@ -363,6 +684,8 @@ fn event(row: &Value, account: &str) -> Result<Meeting> {
         ..Default::default()
     })
 }
+// Day sync and invitation verification still require a complete, consistent
+// result. Neither path applies the incremental history merge.
 async fn events(
     peer: &mut Peer,
     p: &Profile,
@@ -384,6 +707,7 @@ async fn events(
             json!({"start":start.to_rfc3339(),"end":end.to_rfc3339()}),
         )
         .await?;
+        check_page(&data, &p.account)?;
         if data["truncated"] == true && end - start > Duration::minutes(1) {
             let middle = start + Duration::seconds((end - start).num_seconds() / 2);
             windows.extend([(start, middle), (middle, end)]);
@@ -398,12 +722,13 @@ async fn events(
             if time(&m.start)? >= to || time(&m.end)? <= from {
                 return Err(upstream(FORMAT));
             }
-            if let Some(previous) = rows.insert(field(row, "id").to_owned(), m.clone())
-                && previous != m
-            {
+            let raw = field(row, "id");
+            if rows.len() == 3000 && !rows.contains_key(raw) {
                 return Err(upstream(FORMAT));
             }
-            if rows.len() > 3000 {
+            if let Some(previous) = rows.insert(raw.to_owned(), m.clone())
+                && previous != m
+            {
                 return Err(upstream(FORMAT));
             }
         }

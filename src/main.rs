@@ -10,6 +10,7 @@ mod history;
 mod incoming;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mail;
 mod model;
 mod platform;
 mod preparation;
@@ -146,6 +147,7 @@ async fn read(State(app): State<App>, Path(mode): Path<String>) -> Result<Json<V
         result.0["evidence_profiles"] = json!(sources::evidence::profile_count());
         result.0["pinned_projects"] = json!(app.db.pinned_projects()?);
         result.0["history_label"] = json!(incoming::label());
+        history::batch::describe(&app, &data, &mut result.0);
         result.0["reply_candidates"] = json!(incoming::confirm::available(&app, &data)?);
         let first = data.tasks.is_empty()
             && data.meetings.is_empty()
@@ -858,6 +860,7 @@ async fn serve() -> io::Result<()> {
         .route("/guide/task.svg",asset!("../docs/guide/task.svg","image/svg+xml"))
         .route("/app.js",asset!("app.js","text/javascript"))
         .route("/onboarding.js",asset!("onboarding.js","text/javascript"))
+        .route("/batch.js",asset!("batch.js","text/javascript"))
         .route("/welcome.js",asset!("welcome.js","text/javascript"))
         .route("/welcome.css",asset!("welcome.css","text/css"))
         .route("/team.js",asset!("team.js","text/javascript"))
@@ -886,6 +889,7 @@ async fn serve() -> io::Result<()> {
         .route("/api/priorities",post(priorities::save))
         .route("/api/welcome",post(finish_welcome))
         .route("/api/history/preview",post(history::preview).layer(axum::extract::DefaultBodyLimit::max(129 * 1024 * 1024)))
+        .route("/api/history/batch",get(history::batch::summary).post(history::batch::command))
         .route("/api/history/import",post(history::import))
         .route("/api/history/discard",post(history::discard))
         .route("/api/team",post(team::change))

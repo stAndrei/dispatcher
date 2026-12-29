@@ -15,9 +15,14 @@ use std::{
 use tokio::time::Instant;
 
 const TTL: Duration = Duration::from_secs(600);
+const CHAT_TTL: Duration = Duration::from_secs(1800);
 const STALE: Error = (
     StatusCode::CONFLICT,
-    "Данные изменились или время просмотра истекло. Загрузите историю заново.",
+    "Журнал изменился. Повторите предпросмотр перед добавлением.",
+);
+const EXPIRED: Error = (
+    StatusCode::CONFLICT,
+    "Предпросмотр закрыт или истёк. Загрузите историю за выбранный период ещё раз.",
 );
 const FILE: &str = "Проверьте файл рабочего журнала live.json и формат записей.";
 const REQUEST: &str = "Выберите один источник истории и сначала просмотрите результат.";
@@ -27,6 +32,7 @@ pub struct Cache {
     loading: tokio::sync::Mutex<()>,
     pending: Mutex<Option<Snapshot>>,
     polling: watcher::Runtime,
+    batch: batch::Runtime,
 }
 struct Snapshot {
     token: String,
@@ -35,10 +41,18 @@ struct Snapshot {
     rev: u64,
     agent_version: u64,
     incoming_uid: Option<String>,
+    chat: Option<ChatPreview>,
     continuation: Option<incoming::Continuation>,
     items: Archive,
     counts: Value,
     updates: Vec<relations::Patch>,
+}
+
+struct ChatPreview {
+    account: String,
+    profile: Option<u64>,
+    partial: bool,
+    deferred: bool,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +84,16 @@ impl Snapshot {
 
 impl Request {
     async fn current<'a>(&self, app: &'a App) -> Result<tokio::sync::MutexGuard<'a, Data>> {
+        self.context(app, false).await
+    }
+
+    // Only a read of chat history may outlive an unrelated journal edit.
+    // Compare its candidates with the latest data under the same lock.
+    async fn context<'a>(
+        &self,
+        app: &'a App,
+        reading_chat: bool,
+    ) -> Result<tokio::sync::MutexGuard<'a, Data>> {
         let mut current = app.live.lock().await;
         if self.mode != "live" || app.agent.read_only() {
             return Err((
@@ -81,8 +105,13 @@ impl Request {
         if app.chats.closing()
             || self.journal_key != journal_key(app)
             || self.agent_version != app.agent.settings().version
-            || self.rev != current.rev
         {
+            return Err((
+                StatusCode::CONFLICT,
+                "Изменились настройки или журнал. Закройте мастер и откройте его снова.",
+            ));
+        }
+        if self.rev != current.rev && !(reading_chat && self.rev < current.rev) {
             return Err(STALE);
         }
         Ok(current)
@@ -275,12 +304,18 @@ async fn resume_preview(
     expected: Option<&str>,
 ) -> Result<incoming::Batch> {
     let mut previous = {
-        let current = req.current(app).await?;
+        let current = req.context(app, true).await?;
         let mut pending = app.history.pending.lock().unwrap();
         let snap = pending
             .as_ref()
-            .filter(|s| s.valid(req, &current))
-            .ok_or(STALE)?;
+            .filter(|s| Some(&s.token) == req.token.as_ref() && s.expires > Instant::now())
+            .ok_or(EXPIRED)?;
+        if snap.rev != req.rev
+            || snap.owner != current.owner
+            || snap.agent_version != req.agent_version
+        {
+            return Err(STALE);
+        }
         if !snap.continuation.as_ref().ok_or(STALE)?.ready() {
             return Err((StatusCode::TOO_MANY_REQUESTS, incoming::RATE));
         }
@@ -299,6 +334,14 @@ async fn resume_preview(
 }
 
 pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<Json<Value>> {
+    tokio::select! {
+        biased;
+        _ = app.history.batch.changed.notified() => Err(STALE),
+        result = prepare(&app, raw) => result,
+    }
+}
+
+async fn prepare(app: &App, raw: Value) -> Result<Json<Value>> {
     let mut req: Request = serde_json::from_value(raw).map_err(|_| invalid(REQUEST))?;
     let _loading = app.history.loading.try_lock().map_err(|_| {
         (
@@ -306,13 +349,15 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
             "Дождитесь предыдущей загрузки истории.",
         )
     })?;
-    drop(req.current(&app).await?);
+    let reading_chat = req.journal.is_none() && (req.days.is_some() || req.token.is_some());
+    let owner = req.context(app, reading_chat).await?.owner.clone();
     let state = req.state.take();
     let meetings = req.meetings.take();
     if req.journal.is_none() && (state.is_some() || meetings.is_some()) {
         return Err(invalid(REQUEST));
     }
     let mut continuation = None;
+    let mut profile = None;
     let mut deferred = false;
     let (mut items, partial, account, incoming_uid, links) =
         match (req.journal.take(), req.days, &req.token) {
@@ -327,11 +372,18 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
                 (items, false, None, None, links)
             }
             (None, Some(0 | 7 | 14 | 30), None) | (None, None, Some(_)) => {
-                let expected = incoming::binding(&app)?;
+                if batch::reading_chat(app, &*app.live.lock().await) {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Переписка уже загружается. Откройте «Импорт».",
+                    ));
+                }
+                profile = batch::chat_profile();
+                let expected = incoming::binding(app)?;
                 let batch = if let Some(days) = req.days {
                     incoming::load(days, expected.as_deref()).await?
                 } else {
-                    resume_preview(&app, &req, expected.as_deref()).await?
+                    resume_preview(app, &req, expected.as_deref()).await?
                 };
                 deferred = batch.deferred;
                 continuation = batch.continuation;
@@ -351,19 +403,22 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
             _ => return Err(invalid(REQUEST)),
         };
     // No live lock while parsing a large journal or waiting for a connector.
-    let current = req.current(&app).await?;
+    let current = req.context(app, reading_chat).await?;
+    if owner != current.owner || (reading_chat && profile != batch::chat_profile()) {
+        return Err(STALE);
+    }
     let changes = links
-        .map(|links| links.restore(&app, &mut items, &current))
+        .map(|links| links.restore(app, &mut items, &current))
         .transpose()?;
     let skipped = if let Some(uid) = incoming_uid.as_deref() {
-        if incoming::binding(&app)?.is_some_and(|bound| bound != uid) {
+        if incoming::binding(app)?.is_some_and(|bound| bound != uid) {
             return Err((StatusCode::CONFLICT, incoming::CHANGED));
         }
-        reviewed::filter(&app, uid, &mut items.tasks)?
+        reviewed::filter(app, uid, &mut items.tasks)?
     } else {
         0
     };
-    let added = reviewed::stage(&app, &mut items)?;
+    let added = reviewed::stage(app, &mut items)?;
     let mut counts = items.compare(&current, account.is_some());
     if skipped > 0 {
         counts["reviewed_skipped"] = json!(skipped);
@@ -394,7 +449,7 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
             .map(|t| json!({"title":t.title.chars().take(140).collect::<String>()}))
             .collect::<Vec<_>>()
     );
-    if let Some(account) = account {
+    if let Some(account) = &account {
         response["account"] = json!(account);
     }
     if let Some(cursor) = &continuation {
@@ -402,15 +457,21 @@ pub async fn preview(State(app): State<App>, Json(raw): Json<Value>) -> Result<J
     } else if deferred {
         response["resume_reason"] = json!("later");
     }
-    let expires = Instant::now() + TTL;
+    let expires = Instant::now() + if reading_chat { CHAT_TTL } else { TTL };
     *app.history.pending.lock().unwrap() = Some(Snapshot {
         token: token.clone(),
         expires,
         owner: current.owner.clone(),
-        rev: req.rev,
+        rev: current.rev,
         agent_version: req.agent_version,
         items,
         incoming_uid,
+        chat: account.map(|account| ChatPreview {
+            account,
+            profile,
+            partial,
+            deferred,
+        }),
         continuation,
         counts,
         updates,
@@ -449,7 +510,12 @@ pub async fn import(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
         return Err(invalid(REQUEST));
     }
     // Never bind a new account while another session is authorizing a preview.
-    let _loading = app.history.loading.try_lock().map_err(|_| STALE)?;
+    let _loading = app.history.loading.try_lock().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "Другая операция с историей ещё идёт. Сверьте журнал перед повтором.",
+        )
+    })?;
     let mut current = req.current(&app).await?;
     let snapshot = app
         .history
@@ -457,7 +523,14 @@ pub async fn import(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
         .lock()
         .unwrap()
         .take_if(|s| s.valid(&req, &current))
-        .ok_or(STALE)?;
+        .ok_or(EXPIRED)?;
+    if snapshot
+        .chat
+        .as_ref()
+        .is_some_and(|chat| chat.profile != batch::chat_profile())
+    {
+        return Err(STALE);
+    }
     if (snapshot.counts.get("parent_links").is_some() || !snapshot.items.reviewed_posts.is_empty())
         && incoming::binding(&app)?.is_some_and(|uid| uid != snapshot.items.owner)
     {
@@ -533,6 +606,7 @@ fn commit_incoming(app: &App, current: &mut Data, mut next: Data, uid: &str) -> 
     *current = next;
     Ok(())
 }
+pub(crate) mod batch;
 mod relations;
 mod reviewed;
 mod watcher;

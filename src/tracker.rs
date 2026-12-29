@@ -7,10 +7,12 @@ use crate::{
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::Semaphore;
 
 const LIMIT: usize = 10;
+const HISTORY_LIMIT: usize = 200;
+const PAGE_BUDGET: usize = 20;
 const MINE: &str = "assignee = currentUser() AND resolution = Unresolved";
 const CHANGED: &str = "Данные изменились. Обновите журнал и заново проверьте выбор.";
 const INVALID: &str = "Не удалось проверить ответ трекера. Проверьте подключение MCP.";
@@ -99,6 +101,10 @@ pub(crate) fn origin(raw: &str) -> Option<String> {
     Some(url)
 }
 
+fn mine() -> String {
+    format!("{MINE} ORDER BY updated DESC, key ASC")
+}
+
 impl Query {
     fn check(&self, app: &App) -> Result<()> {
         let settings = app.agent.settings();
@@ -122,7 +128,7 @@ impl Query {
 
     fn jql(&self) -> String {
         if self.key.is_empty() {
-            format!("{MINE} ORDER BY updated DESC, key ASC")
+            mine()
         } else {
             format!("key = {}", self.key)
         }
@@ -264,6 +270,182 @@ impl Issue {
         task.record(7);
         task
     }
+}
+
+// The background reader has no editable URL field. Accept a site from the
+// trusted profile, or a single consistent origin verified by parse() on
+// every page (including the verification at confirmation).
+fn history_profile() -> Result<(String, Option<String>)> {
+    let version = sources::tracker_version().ok_or_else(|| invalid(INVALID))?;
+    let raw = sources::tracker_origin().ok_or_else(|| invalid(INVALID))?;
+    let site = if raw.trim().is_empty() {
+        None
+    } else {
+        Some(origin(raw.trim()).ok_or_else(|| invalid(ORIGIN))?)
+    };
+    if sources::tracker_version().as_ref() != Some(&version) {
+        return Err((StatusCode::CONFLICT, CHANGED));
+    }
+    Ok((version, site))
+}
+
+pub(crate) fn configured() -> bool {
+    sources::tracker_origin()
+        .is_some_and(|raw| raw.trim().is_empty() || origin(raw.trim()).is_some())
+}
+
+pub(crate) async fn check() -> Result<()> {
+    let (version, site) = history_profile()?;
+    let page = fetch(&mine(), 0, Some(&version)).await?;
+    if site.is_none() && page.total > 0 && page.origin.is_none() {
+        return Err(invalid(ORIGIN));
+    }
+    Ok(())
+}
+
+pub(crate) struct Batch {
+    pub tasks: Vec<Task>,
+    pub partial: bool,
+    issues: HashMap<String, Issue>,
+    version: String,
+    base: String,
+    inferred: bool,
+}
+
+impl Batch {
+    pub fn valid(&self) -> bool {
+        sources::tracker_version().as_ref() == Some(&self.version)
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.base
+    }
+
+    pub fn existing(&self, task: &Task, current: &Data) -> bool {
+        self.issues
+            .get(&task.id)
+            .is_some_and(|issue| issue.existing(current))
+    }
+
+    pub async fn verify(&self, keys: &[String]) -> Result<()> {
+        let changed = (StatusCode::CONFLICT, CHANGED);
+        if !self.valid() {
+            return Err(changed);
+        }
+        if !(1..=LIMIT).contains(&keys.len()) {
+            return Err(invalid("Выберите от 1 до 10 разных задач."));
+        }
+        // Use keys from the server's immutable selection, never caller text.
+        let mut wanted = HashMap::new();
+        let mut query = Vec::new();
+        for id in keys {
+            let issue = self.issues.get(id).ok_or(changed)?;
+            if wanted.insert(&issue.key, issue).is_some() {
+                return Err(changed);
+            }
+            query.push(issue.key.as_str());
+        }
+        let jql = format!("{MINE} AND key IN ({})", query.join(", "));
+        while !wanted.is_empty() {
+            let page = fetch(&jql, keys.len() - wanted.len(), Some(&self.version)).await?;
+            if page.total != keys.len()
+                || (self.inferred && page.origin.as_ref() != Some(&self.base))
+            {
+                return Err(changed);
+            }
+            for issue in page.items {
+                if wanted.remove(&issue.key) != Some(&issue) {
+                    return Err(changed);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Match the existing "my unresolved" filter. Older tasks remain actionable,
+// so the period chosen for conversations must not exclude them. Await each
+// consumer before fetching the next page. A later failure cannot undo a save.
+async fn read_history<F: Future<Output = Result<()>> + Send>(
+    include_empty: bool,
+    mut publish: impl FnMut(Batch) -> F,
+) -> Result<bool> {
+    let (version, configured_site) = history_profile()?;
+    let inferred = configured_site.is_none();
+    let mut base = configured_site.unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut partial = false;
+    let mut offset = 0;
+    let mut expected = None;
+    let jql = mine();
+    for index in 1..=PAGE_BUDGET {
+        let page = fetch(&jql, offset, Some(&version)).await?;
+        partial |= expected.is_some_and(|n| n != page.total);
+        expected = Some(page.total);
+        if inferred && !page.items.is_empty() {
+            let site = page.origin.ok_or_else(|| invalid(ORIGIN))?;
+            if !base.is_empty() && base != site {
+                return Err(invalid(ORIGIN));
+            }
+            base = site;
+        }
+        offset += page.items.len();
+        let mut tasks = Vec::new();
+        let mut issues = HashMap::new();
+        for issue in page.items {
+            if seen.len() == HISTORY_LIMIT {
+                partial = true;
+                break;
+            }
+            if !seen.insert(issue.key.clone()) {
+                partial = true;
+                continue;
+            }
+            let task = issue.card(&base);
+            issues.insert(task.id.clone(), issue);
+            tasks.push(task);
+        }
+        let capped = index == PAGE_BUDGET || seen.len() == HISTORY_LIMIT;
+        partial |= capped && offset < page.total;
+        if include_empty || !tasks.is_empty() {
+            publish(Batch {
+                tasks,
+                issues,
+                partial,
+                version: version.clone(),
+                inferred,
+                base: base.clone(),
+            })
+            .await?;
+        }
+        if offset >= page.total || capped {
+            return Ok(partial);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
+    _days: u8,
+    save: impl FnMut(Batch) -> F,
+) -> Result<bool> {
+    read_history(false, save).await
+}
+
+pub(crate) async fn history(_days: u8) -> Result<Batch> {
+    let mut preview: Option<Batch> = None;
+    read_history(true, |page| {
+        if let Some(all) = &mut preview {
+            all.tasks.extend(page.tasks);
+            all.issues.extend(page.issues);
+            all.partial = page.partial;
+        } else {
+            preview = Some(page);
+        }
+        std::future::ready(Ok(()))
+    })
+    .await?;
+    preview.ok_or_else(|| upstream(INVALID))
 }
 
 pub async fn list(State(app): State<App>, Json(query): Json<Query>) -> Result<Json<Value>> {

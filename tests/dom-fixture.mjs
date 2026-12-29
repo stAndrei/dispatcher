@@ -12,9 +12,11 @@ const nativeFetch = globalThis.fetch;
 const NativeAbort = globalThis.AbortController;
 const $ = selector => document.querySelector(selector);
 
+// Each simulated window needs a fresh app module, even across journals.
+let attempt = 0;
 export async function runDOM(tasks, scenario) {
   const cleanup = [], errors = [], posts = [];
-  let dom, attempt = 0;
+  let dom;
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", error => errors.push(error));
 

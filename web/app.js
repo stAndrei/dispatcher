@@ -216,10 +216,10 @@ const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
 let interrupted = [];
 const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
 let pinnedProjects = [], evidenceProfiles = 0;
+let historyJob, historySources, readingSummary = false;
 let team, trackerLabel, historyLabel, firstRun, replyCandidates = new Set();
 const historyButton = () => allowActions() ? b("welcome", "Загрузить историю", "History", "smallbtn") : "";
 const resourceFor = id => team?.resources.find(r => r.id === id);
-const trackerButton = () => allowActions() ? b("tracker", trackerLabel ? "Из " + esc(trackerLabel) : "Из трекера", "Inbox", "smallbtn") : "";
 let hubFilter = "open", journalEvents = [], checkpoints = {}, queued = new Map(), queueVersion;
 const previousAnswers = new Map();
 
@@ -316,6 +316,8 @@ function hydrate(result) {
     trackerLabel = allowActions() ? result.tracker_label : undefined;
     replyCandidates = new Set(result.reply_candidates || []);
     historyLabel = allowActions() ? result.history_label : undefined;
+    historySources = allowActions() ? result.history_sources : undefined;
+    if (!historyJob?.pending) historyJob = allowActions() ? result.history_job : undefined;
     firstRun = allowActions() && result.needs_welcome;
   }
   if (result.interrupted) interrupted = result.interrupted;
@@ -389,10 +391,10 @@ async function apiRequest(path, body, signal) {
   if (!r.ok) throw Object.assign(Error((await r.text()).slice(0, 250)), { status: r.status });
   return r.status === 204 ? undefined : r.json();
 }
-async function fetchJournal(action) {
+async function fetchJournal(action, revision = data?.rev) {
   const journalMode = mode;
   const result = await apiRequest(journalMode, action && {
-    ...action, rev: data.rev, access: agent?.settings.access, provider: agent?.settings.provider,
+    ...action, rev: revision, access: agent?.settings.access, provider: agent?.settings.provider,
     selection_version: ["ask", "verify", "options", "route"].includes(action.action) ? chatSelection.version : undefined,
   });
   if (!action) result.drafts = await loadDrafts(result.journal_key, journalMode, result.data, result.agent);
@@ -405,6 +407,10 @@ function setAgent(next) {
     choices.clear();
     agentErrors.clear();
     resetHub();
+  }
+  if (previous && previous.version !== next.settings.version) {
+    historyJob = undefined;
+    historySources = historySources?.map(({connected, message, paused, ...profile}) => profile);
   }
   agent = next;
   if (previous && previous.access !== next.settings.access) workPreferences.clear();
@@ -440,7 +446,31 @@ async function updateAgent(patch) {
   }
 }
 async function request(action) {
-  const result = await fetchJournal(action);
+  const before = data, journal = journalKey, settings = agent?.settings;
+  let result;
+  try {
+    result = await fetchJournal(action);
+  } catch (error) {
+    // Background import commits one page at a time. On a rejected local edit
+    // only, compare the original item with a fresh snapshot without replacing
+    // the open form. A second conflict leaves the user's text in place.
+    const list = action?.action === "notes" ? "meetings" : action?.action === "edit" ? "tasks" : null;
+    if (error.status !== 409 || !list || !action.id || !journal || !allowActions() ||
+        !Number.isSafeInteger(settings?.version) || !Number.isSafeInteger(before?.rev)) throw error;
+    const item = snapshot => Array.isArray(snapshot?.[list]) &&
+      snapshot[list].find(row => row?.id === action.id);
+    const original = item(before);
+    if (!original) throw error;
+    const latest = await apiRequest("live");
+    const fresh = latest?.agent?.settings;
+    if (data !== before || journalKey !== journal || !allowActions() ||
+        agent.settings.version !== settings.version || latest?.journal_key !== journal ||
+        fresh?.version !== settings.version || fresh.access !== settings.access ||
+        fresh.provider !== settings.provider || latest.data?.owner !== before.owner ||
+        !Number.isSafeInteger(latest.data?.rev) || latest.data.rev <= before.rev ||
+        JSON.stringify(item(latest.data)) !== JSON.stringify(original)) throw error;
+    result = await fetchJournal(action, latest.data.rev);
+  }
   // A later Codex response can reach the browser before this update.
   if (!data || busy === "switch" || result.data.rev >= data.rev) hydrate(result);
   return result.message;
@@ -520,9 +550,42 @@ function go(to) {
   }
   else location.hash = to;
 }
+// Refresh only the small activity indicator. A long-running read must not
+// re-render the current card, move focus or overwrite a draft.
+function importBadge() {
+  if (!allowActions() || !historyJob) return "";
+  const {running, done, total} = historyJob;
+  const text = running ? (total ? done + "/" + total : "…") : "Результаты";
+  return b("welcome", 'Импорт <span>' + esc(text) + '</span>', running ? "Clock3" : "CircleCheck",
+    "smallbtn import-progress", running ? "Открыть загрузку истории" : "Проверить загруженную историю");
+}
+function setHistoryJob(job) {
+  historyJob = job?.sources ? {id:job.id, running:job.running, total:job.sources.length,
+    done:job.sources.filter(row => !["loading","waiting"].includes(row.state)).length} : job;
+  const badge = $("#import-progress");
+  if (!badge) return;
+  const content = importBadge();
+  if (badge.dataset.content !== content) {
+    badge.innerHTML = content;
+    badge.dataset.content = content;
+  }
+}
+async function refreshImport() {
+  if (readingSummary || !allowActions() || historyJob?.pending || $("#modal[open] #welcome")) return;
+  const before = historyJob;
+  readingSummary = true;
+  try {
+    const result = await apiRequest("history/batch", undefined, AbortSignal.timeout(6000));
+    if (historyJob !== before || !allowActions() || result.journal_key !== journalKey ||
+        result.agent_version !== agent.settings.version || $("#modal[open] #welcome")) return;
+    historySources = result.history_sources;
+    setHistoryJob(result.history_job);
+  } catch { /* Retain the last visible result while the local server reconnects. */ }
+  finally { readingSummary = false; }
+}
 function topBar() {
   return `<header class="top">${ib("menu", "Menu", "Меню", "hamb")}<nav class="mainnav">${a(mode === "live" ? "hub" : "today", "Диспетчер", "PanelsTopLeft", page !== "calendar" ? "active" : "")}${a("calendar", "Календарь", "CalendarDays", page === "calendar" ? "active" : "")}</nav>
- <div class="topsearch">${b("search", `<span>Найти дело или человека</span><kbd>${searchKeys}</kbd>`, "Search", "searchbtn", "Поиск")}</div><div class="right row">
+ <div id="import-progress" aria-live="polite">${importBadge()}</div><div class="topsearch">${b("search", `<span>Найти дело или человека</span><kbd>${searchKeys}</kbd>`, "Search", "searchbtn", "Поиск")}</div><div class="right row">
  ${b("shortcuts", "<kbd>?</kbd>", "Keyboard", "ib shortcut-button", "Горячие клавиши")}
  ${routeBtn("guide", "Как работать", "BookOpen", "guidebtn quiet")}
  ${b("connection", `<i class="led unknown"></i><span>Codex CLI</span>${I("ChevronDown")}`, "", "connection", "Подключение Codex")}
@@ -1331,7 +1394,7 @@ function inbox() {
   const tabs = `<nav class="seg" aria-label="Обращения">${a("inbox", "Новые · " + pending.length, "", inboxHistory ? "" : "active")}${a("inbox/history", "Разобранные", "", inboxHistory ? "active" : "")}</nav>`;
   const t = items.find((t) => t.id === part) || items[0];
   const description = t ? (t.excerpt || t.step).trim() : "";
-  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="row wrap between padrow">${tabs}${historyButton()}${trackerButton()}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
+  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="row wrap between padrow">${tabs}${historyButton()}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
  <section class="reader">${
    t
      ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
@@ -1652,7 +1715,7 @@ function resetHub() {
   hubFilter = "open";
   interrupted = [];
   queued.clear();
-  queueVersion = team = trackerLabel = historyLabel = firstRun = undefined;
+  queueVersion = team = trackerLabel = historyLabel = historyJob = historySources = firstRun = undefined;
   checkpoints = {};
   journalEvents = [];
   previousAnswers.clear();
@@ -1692,7 +1755,7 @@ function hub() {
   return `<div class="hub-shell${chosen ? " viewing" : ""}">
     <section class="hub-list">
       <div class="row between wrap hub-heading"><h1>Поручения</h1>
-        ${trackerButton()}
+        ${tasks.length ? historyButton() : ""}
         ${chosen ? routeBtn("hub", "Общий ввод", "ArrowLeft", "smallbtn") : b("new","Новое дело","Plus","smallbtn")}
       </div>
       ${questions.length ? b("resolve-questions", "Ответить на вопросы карточек · " + questions.length, "MessageSquare", "textbtn") : ""}
@@ -2505,6 +2568,7 @@ function routeWork(projects, projectVersion, kickoff) {
 function showWelcome(step = "history") {
   if (mode !== "live" || !agent || busy) return;
   if (dirty) return toast("Сначала сохраните заметки встречи");
+  if (historyJob?.pending) return toast("Завершаю текущий запрос переписки. Результаты появятся здесь.");
   const journal = journalKey, version = agent.settings.version;
   async function reload() {
     const latest = await fetchJournal();
@@ -2516,12 +2580,16 @@ function showWelcome(step = "history") {
     return latest;
   }
   const setup = {
-    step, reload, readOnly:readOnly(), tracker:() => importTracker(true),
+    step, reload, readOnly:readOnly(),
     snapshot:() => ({selection:chatSelection, day, tasks, pinned:pinnedProjects, label:historyLabel, trackerLabel, evidenceProfiles}),
     select:(name, expected) => persistSelection(defaultSelection(name), expected),
   };
   welcome({setup, modal, dismiss, toast, apiRequest, journalKey:journal, agentVersion:version, rev:data.rev,
     label:historyLabel, trackerLabel, tracker:importTracker, settings:() => go("health"),
+    sources:historySources, batchId:historyJob?.id,
+    onBatch(job) {
+      if (allowActions() && journalKey === journal && version === agent.settings.version) setHistoryJob(job);
+    },
     async finish(to) {
       if (mode !== "live" || journalKey !== journal) return;
       if (setup.readOnly) {
@@ -2533,6 +2601,7 @@ function showWelcome(step = "history") {
       if (firstRun) try {
         await apiRequest("welcome", {journal_key:journal, agent_version:version});
         firstRun = false;
+        void refreshImport();
       } catch (error) { toast(error.message); }
       if (!allowActions() || journalKey !== journal || $("#modal").open) return;
       try {
@@ -2546,7 +2615,7 @@ function showWelcome(step = "history") {
   });
 }
 
-function importTracker(resume = false) {
+function importTracker() {
   if (!allowActions()) return;
   const journal = journalKey;
   trackerDialog({ modal, apiRequest, journalKey, agentVersion:agent.settings.version,
@@ -2555,13 +2624,8 @@ function importTracker(resume = false) {
       const latest = await fetchJournal();
       if (journal !== journalKey || !allowActions()) return;
       if (latest.data.rev >= data.rev) hydrate(latest);
-      if (resume) {
-        $("#modal").addEventListener("close", () => {
-          if (!$("#modal").open && journalKey === journal) showWelcome("priorities");
-        },{once:true});
-      }
       dismiss();
-      if (!resume) go("inbox");
+      go("inbox");
       toast("Добавлено дел · " + result.created + " · Уже в журнале · " + result.existing);
     },
   });
@@ -3844,6 +3908,7 @@ document.addEventListener("visibilitychange", () => {
   else {
     watchReply();
     refreshScheduled();
+    if (data) void refreshImport();
   }
 });
 window.addEventListener("storage", event => {
@@ -3851,6 +3916,7 @@ window.addEventListener("storage", event => {
 });
 document.addEventListener("close", watchReply, true);
 setInterval(elapsedTime, 1000);
+setInterval(() => { if (historyJob && !document.hidden) void refreshImport(); }, 2000);
 setInterval(() => {
   if (!document.hidden && agentJobs.size) updateHubRows();
   refreshScheduled();

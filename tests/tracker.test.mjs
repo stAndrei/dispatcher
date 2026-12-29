@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { trackerRows } from "../web/tracker.js";
+import { trackerDialog, trackerRows } from "../web/tracker.js";
 import { journal } from "./request-fixture.mjs";
 
 const server = "https://localhost";
@@ -172,6 +173,94 @@ test("Названия и статусы в списке экранирован�
   assert.match(html,/value="4" disabled/);
   assert.match(html,/В журнале/);
 });
+
+// Use the same optional jsdom environment as the other interface scenarios.
+if (process.env.DISPATCHER_TEST_DOM === "1") {
+  const { JSDOM } = createRequire(import.meta.url)("jsdom");
+  async function picker(t, apiRequest) {
+    const style = await readFile("web/tracker.css","utf8");
+    const {window} = new JSDOM(`<style>${style}</style><dialog id="modal" open></dialog>`);
+    const oldController = globalThis.AbortController;
+    globalThis.AbortController = window.AbortController;
+    globalThis.document = window.document;
+    t.after(() => {
+      window.close();
+      globalThis.AbortController = oldController;
+      delete globalThis.document;
+    });
+    const field = id => document.getElementById("tracker-" + id);
+    const dialog = document.querySelector("dialog");
+    const modal = (title, body, footer) => {
+      dialog.innerHTML = '<button data-do="dismiss">×</button>' + body + '<div class="modalfoot">' + footer + '</div>';
+      dialog.querySelector("button").focus();
+    };
+    const imported = [];
+    trackerDialog({modal, apiRequest, journalKey:"local", agentVersion:1, imported:r=>imported.push(r)});
+    const input = (id, value) => {
+      field(id).value = value;
+      field(id).dispatchEvent(new window.Event("input", {bubbles:true}));
+    };
+    return {field, input, window, imported};
+  }
+  const issue = n => ({key:"TASK-" + n,title:"Задача " + n,status:"Открыта",existing:false});
+  const page = {items:[issue(1)],total:1,origin:server,rev:0,profile_version:"1"};
+
+  test("Фокус на ключе. Enter только ищет, добавление появляется после поиска и требует выбора", async t => {
+    const calls = [];
+    const {field, window, input, imported} = await picker(t, async (path, body) => {
+      calls.push({path,body});
+      return path === "tracker/list" ? page : {created:1};
+    });
+    const key = field("key"), save = field("save");
+    assert.equal(document.activeElement, key);
+    assert.ok(save.hidden && save.disabled && field("load").disabled && field("help").hidden);
+    assert.equal(window.getComputedStyle(document.querySelector(".modalfoot")).display, "none");
+    assert.equal(window.getComputedStyle(key).minHeight, "42px");
+    assert.equal(window.getComputedStyle(key).minHeight, window.getComputedStyle(field("load")).minHeight);
+    field("info").click();
+    assert.equal(field("info").getAttribute("aria-expanded"), "true");
+    assert.match(field("help").textContent,/o3 agent codex/);
+    assert.equal(calls.length,0);
+    input("key","task-1");
+    key.dispatchEvent(new window.KeyboardEvent("keydown",{key:"Enter"}));
+    await sleep(0);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].body.key,"TASK-1");
+    assert.ok(!save.hidden && save.disabled && !field("link").open);
+    const box = field("list").querySelector("input");
+    assert.equal(document.activeElement,box);
+    box.click();
+    assert.equal(save.disabled,false);
+    await Promise.all([save.onclick(),save.onclick()]);
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].path,"tracker/import");
+    assert.equal(calls[1].body.origin, server);
+    assert.deepEqual(imported,[{created:1}]);
+  });
+
+  test("Ручной выбор сохраняется при обрыве следующей страницы. Адрес виден при отсутствии и ошибке", async t => {
+    const replies = [{...page,origin:"",total:2}, Error("Сеть"), Object.assign(Error("Адрес"),{status:400})];
+    const {field,input} = await picker(t,async () => {
+      const next = replies.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    await field("mine").onclick();
+    assert.equal(field("link").open,true);
+    const box = field("list").querySelector("input");
+    box.click();
+    assert.ok(field("save").disabled);
+    input("origin","localhost/path");
+    field("link").open = false;
+    await field("more").onclick();
+    assert.ok(box.checked && box.isConnected && !field("save").disabled);
+    await field("save").onclick();
+    assert.equal(field("link").open,true);
+    assert.equal(document.activeElement,field("origin"));
+    input("key","TASK-3");
+    assert.ok(field("save").hidden && field("save").disabled);
+  });
+}
 
 test("Замена профиля после просмотра не отправляет выбранные ключи другому серверу", async t => {
   const {dir,api,list,save,read} = await setup(t);

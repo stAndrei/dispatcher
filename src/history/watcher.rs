@@ -363,13 +363,14 @@ async fn run(app: &App, manual: Option<Request>) -> Result<Json<Value>> {
     };
     let window = {
         let live = context.current(app).await?;
-        if app
-            .history
-            .pending
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| s.continuation.is_some() && s.current(&context, &live))
+        if batch::reading_chat(app, &live)
+            || app
+                .history
+                .pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.continuation.is_some() && s.current(&context, &live))
         {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,

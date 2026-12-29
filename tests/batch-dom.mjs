@@ -1,0 +1,122 @@
+// Run with jsdom and the same isolated journal as the first-run scenarios.
+import assert from "node:assert/strict";
+import {resolve} from "node:path";
+import {runDOM} from "./dom-fixture.mjs";
+
+await runDOM([],async ({$,profile,launch,active,click,posts,api,until,save,read}) => {
+  await profile("history",{command:resolve("tests/incoming-fixture.mjs"),
+    args:["serve","messages"],label:"Чат",links:"https://localhost/pl/"});
+  await profile("mail",{command:resolve("tests/mail-fixture.mjs"),
+    args:["serve","mailbox"],driver:"mailbox",folders:["Входящие"]});
+  await launch();
+  const button = "#import-progress [data-do=welcome]";
+  const step = id => click('#welcome-nav [data-step="'+id+'"]');
+  const badge = () => $(button)?.textContent || "";
+  const message = () => $("#welcome-message")?.textContent || "";
+  const checked = () => document.querySelectorAll('.batch-source[data-status="ok"]').length;
+  const calls = action => posts.filter(p=>p.path==="/api/history/batch" && p.body.action===action);
+  await active("#welcome-batch-check");
+  assert.equal(document.querySelectorAll(".batch-source").length,4);
+  assert.equal(posts.length,0);
+  step("sources");
+  click("#welcome-batch-check");
+  await until(()=>message().includes("2 из 4"),"результатов проверки");
+  assert.equal(checked(),2);
+  assert.equal(await read("mail-requests"),"folders\n");
+  step("history");
+  assert.equal(checked(),2);
+  click("#welcome-days-14");
+  click("#welcome-batch-preview");
+  await save("scenario","hold-preview");
+  click("#welcome-batch-start");
+  await active("#welcome-batch-minimize");
+  click("#welcome-batch-minimize");
+  await until(async()=>!$("#modal").open && badge().includes("/2") && !(await api()).needs_welcome,"сворачивания");
+  assert.equal(calls("start").length,1);
+  assert.deepEqual(calls("start")[0].body.sources,["chat","mail"]);
+  assert.equal(calls("start")[0].body.days,14);
+  await api("live",{action:"edit",rev:0,title:"Параллельное дело",step:"",due:"",tag:"",status:1});
+  await save("continue-preview","");
+  await until(()=>badge().includes("Результаты"),"окончания фонового чтения");
+  assert.equal((await api()).data.tasks.length,1);
+  // The server still owns this preview after a full page reload.
+  await launch();
+  await active(button);
+  click(button);
+  await active("#welcome-batch-import");
+  assert.ok($("#welcome-batch-summary").textContent.includes("Подготовить смету"));
+  assert.equal($("#welcome-batch-import").textContent,"Добавить в журнал · 5");
+  click("#welcome-batch-save-mail");
+  click("#welcome-batch-minimize");
+  await until(()=>!$("#modal").open && !!$(button),"возврата в журнал");
+  click(button);
+  await active("#welcome-batch-import");
+  assert.ok(!$("#welcome-batch-save-mail").checked);
+  assert.equal($("#welcome-batch-import").textContent,"Добавить в журнал · 3");
+  click("#welcome-batch-import");
+  assert.equal(window.dispatcherExitState(),"busy");
+  await until(()=>location.hash==="#inbox" && !$(button) && !$("#modal").open,"добавления выбранного");
+  const state = await api();
+  assert.equal(state.data.tasks.length,4);
+  assert.equal(state.data.tasks.at(-1).title,"Параллельное дело");
+  assert.equal(state.history_job,undefined);
+  assert.equal(calls("start").length,1);
+  assert.equal(calls("import").length,1);
+  assert.deepEqual(state.jobs,[]);
+  console.log("Подключения, фоновая загрузка, возврат, ручное дело и выбор источников сохранены.");
+
+  click(".leftpane [data-do=welcome]");
+  await save("scenario","pause-rpc");
+  click("#welcome-alternatives summary");
+  click("#welcome-preview");
+  await active("#welcome-pause");
+  await save("scenario","pause-ok");
+  click("#welcome-minimize");
+  await until(()=>calls("adopt").length===1 && badge().includes("Результаты"),"продолжения одиночного чтения");
+  click(button);
+  await active("#welcome-batch-discard");
+  assert.equal(calls("start").length,1);
+  click("#welcome-batch-discard");
+  await active("#welcome-batch-start");
+  assert.equal((await api()).history_job,undefined);
+  assert.deepEqual((await api()).data,state.data);
+  console.log("Одиночный просмотр продолжился в фоне после паузы. Отмена оставила журнал без изменений.");
+});
+
+await runDOM([],async ({$,profile,launch,active,click,posts,api,until,save,stop,start}) => {
+  await profile("history",{command:resolve("tests/incoming-fixture.mjs"),
+    args:["serve","messages"],label:"Чат",links:"https://localhost/pl/"});
+  await profile("mail",{command:resolve("tests/mail-fixture.mjs"),
+    args:["serve","mailbox"],driver:"mailbox",folders:["Входящие"]});
+  await save("scenario","hold-preview");
+  await launch();
+  await active("#welcome-batch-check");
+  click('#welcome-nav [data-step="history"]');
+  await active("#welcome-batch-start");
+  assert.equal($("#welcome-batch-preview").checked,false);
+  assert.equal($("#welcome-alternatives").open,false);
+  assert.equal($("#welcome-batch-start").textContent,"Загрузить все");
+  assert.equal($('[data-do=tracker]'),null);
+  click("#welcome-batch-start");
+  await active("#welcome-batch-minimize");
+  assert.equal($("#welcome-batch-discard"), null);
+  assert.equal($("#welcome-batch-import"), null);
+  click("#welcome-batch-minimize");
+  await until(async () => (await api()).data.tasks.length===2,"первых двух писем");
+  const partial=await api();
+  assert.equal(partial.history_job.running,true);
+  assert.equal(partial.jobs.length,0);
+  await active("#import-progress [data-do=welcome]");
+  click("#import-progress [data-do=welcome]");
+  await active("#welcome-batch-stop");
+  click("#welcome-batch-stop");
+  await active("#welcome-batch-inbox");
+  assert.equal($("#welcome-batch-import"),null);
+  click("#welcome-batch-inbox");
+  await until(()=>!$("#modal").open && location.hash==="#inbox","входящих после остановки");
+  assert.equal(posts.filter(p=>p.body.action==="collect").length,1);
+  assert.equal(posts.filter(p=>p.body.action==="import").length,0);
+  await stop(); await start();
+  assert.deepEqual((await api()).data,partial.data);
+  console.log("Без предпросмотра письма уже во входящих, пока чат ещё загружается. Остановка и перезапуск сохраняют дела.");
+});

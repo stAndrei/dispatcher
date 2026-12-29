@@ -41,6 +41,7 @@ await runDOM([
   await until(()=>message().includes("reader"),"проверки входа");
   assert.ok(!posts.some(p=>p.path==="/api/history/preview"));
   click("#welcome-continue");
+  click("#welcome-alternatives summary");
   click("#welcome-chat");
   assert.ok($("#welcome-days-7"));
   click("#welcome-continue");

@@ -65,6 +65,35 @@ test("Проверка запускает только команды верси
   assert.deepEqual((await api()).data,before.data);
 });
 
+test("Диагностика видит четыре локальных профиля и не запускает источники", async t => {
+  const {dir, api, calls} = await fixture(t);
+  const root = join(dir, ".config", "dispatcher");
+  await mkdir(root, {recursive:true});
+  const command = join(dir, "probe");
+  await writeFile(command, '#!/bin/sh\necho source >> "$PROBE_LOG"\n', {mode:0o700});
+  const profiles = {
+    history:{command,label:"Чат",links:"https://localhost/pl/"},
+    mail:{command,account:"private-reader"},
+    tracker:{server:"issues",tool:"issues_search",label:"Задачи",origin:"https://localhost"},
+    calendar:{command,account:"private-reader"},
+  };
+  const inspect = () => api("diagnostics",{harness:"codex"});
+  const before = await inspect();
+  for (const [key, value] of Object.entries(profiles)) {
+    assert.equal(before[key],false);
+    await writeFile(join(root,key + ".json"),JSON.stringify(value),{mode:0o600});
+  }
+  const report = await inspect();
+  for (const key of Object.keys(profiles)) assert.equal(report[key],true,key);
+  assert.doesNotMatch(JSON.stringify(report),/private-reader|localhost|issues_search|probe-/);
+  const summary = diagnosticSummary(report);
+  for (const title of ["Переписка","Почта","Трекер","Календарь"]) assert.ok(summary.includes(title));
+  assert.equal(summary.match(/Есть профиль/g).length,4);
+  assert.match(summary,/Вход в источники не проверялся/);
+  assert.doesNotMatch(summary,/Подключено|Доступ есть/);
+  assert.equal(await calls(),"--version\n--version\n");
+});
+
 test("Каталог двух CLI фильтрует скрытые записи, дубликаты и посторонние ответы", async t => {
   const {api,calls} = await fixture(t);
   for (const harness of ["codex","o3_codex"]) {
@@ -129,7 +158,10 @@ test("Обновление Windows открывает только выбран�
 
 test("Инструкции подключения раскрываются локально и не выдают прав на запуск",()=>{
   const help=diagnosticButton();
-  for(const name of ["history.json","calendar.json","tracker.json"]) assert.ok(help.includes(name));
+  for(const name of ["history.json","mail.json","calendar.json","tracker.json"]) assert.ok(help.includes(name));
+  assert.match(help,/list_messages/);
+  assert.match(help,/mailbox/);
+  assert.match(help,/Проверить подключения/);
   assert.match(help,/Не добавляйте токены/);
   assert.doesNotMatch(help,/<form|<script|data-do="(?:save|apply)/);
 });

@@ -7,7 +7,7 @@ const steps = [
   ["calendar","Календарь","CalendarDays"], ["priorities","Важное","Star"],
 ];
 const setupCommand = () => /^Win/i.test(navigator.platform) ? '.\\Dispatcher.exe setup'
-  : /^Mac/i.test(navigator.platform) ? '/Applications/Dispatcher.app/Contents/MacOS/dispatcher setup'
+  : /^Mac/i.test(navigator.platform) ? '~/Applications/Dispatcher.app/Contents/MacOS/dispatcher setup'
   : 'dispatcher setup';
 
 export function candidates(tasks, pinned, projects) {
@@ -25,7 +25,7 @@ export function candidates(tasks, pinned, projects) {
 }
 
 export function onboarding({setup, nav, button, get, show, waiting, announce, active, signal,
-  apiRequest, envelope, leave, history, tracker, reload}) {
+  apiRequest, envelope, leave, batch, history, reload}) {
   let step, panel, changed = false;
   const next = text => button("continue",text,"ArrowRight","primary");
   const skip = () => button("skip","Пропустить","","quiet");
@@ -128,42 +128,38 @@ export function onboarding({setup, nav, button, get, show, waiting, announce, ac
 
   function sourceHelp() {
     return `<details class="setup-help"><summary>Как создать профили MCP</summary>
-      <p>Войдите в нужные сервисы. В терминале запустите мастер из установленной версии. В Windows перейдите в папку с Dispatcher.exe.</p>
+      <p>Войдите в нужные сервисы. В терминале запустите мастер из установленной версии. На Mac для общей папки «Программы» уберите начальный знак ~. В Windows перейдите в папку с Dispatcher.exe.</p>
       <code>${esc(setupCommand())}</code>
-      <p>Для выпуска 0.4.2 и при запуске из исходников выполните <code>cargo run --locked -- setup</code> в папке проекта.</p>
+      <p>При запуске из исходников выполните <code>cargo run --locked -- setup</code> в папке проекта.</p>
       <ol><li>Для переписки укажите путь к программе MCP, аргументы, название и начало ссылки на сообщение.</li>
       <li>Для календаря нужны путь, аргументы и идентификатор <code>user.id</code> из <code>whoami</code>.</li>
       <li>Для трекера укажите имя сервера в O3 · Codex и метод поиска с окончанием <code>_search</code>.</li>
+      <li>Для почты выберите пункт 5. Укажите сервер MCP и user.id или локальный почтовый клиент и нужные папки.</li>
       <li>Для сверки ссылок выберите вид источника, укажите хост, путь и аргументы сервера MCP. Профиль <code>evidence.json</code> используется при проверке дел.</li></ol>
       <p>Подтвердите создание нужных файлов и нажмите «Обновить профили». Существующие профили можно изменить в домашней папке <code>.config/dispatcher</code>. Пароли и токены сюда не вводите.</p>
     </details>`;
   }
   function sources() {
-    const {label, trackerLabel, evidenceProfiles} = setup.snapshot();
-    const missing = file => "Проверьте " + file + ".json";
-    page(heading("Что подключить?") +
-      `<p>Профили читаются с этого компьютера. Проверяйте нужные подключения по одному. Без MCP можно загрузить файл и вести календарь вручную.</p>
+    const {evidenceProfiles} = setup.snapshot();
+    page((batch?.panel(true) || heading("Что подключить?")) +
+      `<div class="row wrap">
+        ${button("check-login","Проверить вход в чат","Radio","smallbtn")}
+        ${button("meetings","К расписанию","CalendarDays","smallbtn")}
+      </div>
+      <small>Для работы с файлом и ручного ведения календаря подключать сервисы не требуется.</small>
+      ${sourceHelp()}
       <div class="setup-list">
-        <div><span><b>Переписка</b><small>${label ? esc(label)+" · профиль найден" : missing("history")}</small></span>
-          ${button("check-login","Проверить вход","Radio","smallbtn")}</div>
-        <div><span><b>Трекер задач</b><small>${trackerLabel ? esc(trackerLabel)+" · профиль найден" : missing("tracker")}</small></span>
-          ${button("issues","Выбрать задачи","Ticket","smallbtn")}</div>
-        <div><span><b>Календарь</b><small id="welcome-calendar-state">Читаю профиль…</small></span>
-          ${button("meetings","К расписанию","CalendarDays","smallbtn")}</div>
-        <div><span><b>Проверка ссылок</b><small>${evidenceProfiles ? "Подключений в профиле · "+evidenceProfiles : missing("evidence")}</small></span>
+        <div><span><b>Проверка ссылок</b><small>${evidenceProfiles ? "Подключений в профиле · "+evidenceProfiles : "Проверьте evidence.json"}</small></span>
           <small>В карточке нажмите «Проверить»</small></div>
-      </div>${sourceHelp()}`,
+      </div>`,
       button("refresh","Обновить профили","RefreshCw")+next("К истории"), "history");
-    const state = get("calendar-state");
-    apiRequest("calendar",undefined,signal).then(info => {
-      state.textContent = info.configured ? "Профиль найден" : missing("calendar");
-      if (state.isConnected && !label && !trackerLabel && !info.configured) get("stage").querySelector("details").open = true;
-    }).catch(error => { state.textContent = error.message; });
+    batch?.bind(true);
+    if (!get("stage").querySelector('.batch-source:not([data-status="missing"])'))
+      get("stage").querySelector(".setup-help").open = true;
     get("check-login").onclick = () => run("Проверяю вход без загрузки сообщений…", async () => {
       const info = await apiRequest("history/check",envelope,signal);
-      return "Вход подтверждён · " + info.account + ". Во вкладке «История» выберите «Из переписки».";
+      return "Вход подтверждён · " + info.account + ". На шаге «История» отметьте переписку и выберите период.";
     });
-    get("issues").onclick = () => leave(undefined,tracker);
     get("meetings").onclick = () => open("calendar");
     get("refresh").onclick = () => run("Читаю локальные профили…", async () => {
       await reload();

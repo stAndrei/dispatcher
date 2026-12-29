@@ -1,32 +1,95 @@
-.tracker-search {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  align-items: flex-end;
-}
-.tracker-search label, #tracker-link {
+#tracker-picker {
   display: grid;
-  gap: 6px;
-  flex: 1 1 180px;
-  min-width: 0;
-  font-size: .9rem;
-  font-weight: 550;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  overflow-wrap: anywhere;
+  font-size: .92rem;
 }
-#tracker-link {
-  margin: 14px 0 0;
-}
-#tracker-link[hidden], #tracker-list:empty, #tracker-message:empty {
+#tracker-picker [hidden],
+#tracker-list:empty,
+#tracker-message:empty,
+#modal:has(#tracker-save[hidden]) .modalfoot {
   display: none;
 }
-#tracker-link small, .tracker-row small {
-  font-weight: 400;
+#tracker-picker label[for] {
+  font-weight: 550;
+}
+.tracker-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: stretch;
+}
+#tracker-key, #tracker-load, #tracker-origin {
+  min-height: 42px;
+  padding-block: 8px;
+  line-height: 1.4;
+}
+#tracker-load {
+  padding-inline: 18px;
+}
+#tracker-picker .btn:disabled,
+#tracker-save:disabled {
+  background: var(--faint);
+  color: var(--dim);
+  border: 1px solid var(--line);
+  opacity: 1;
+  cursor: default;
+}
+.tracker-tools, #tracker-picker summary, #tracker-help {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--soft);
+  font-size: .86rem;
+}
+.tracker-tools {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.tracker-tools .btn {
+  padding: 6px;
+}
+#tracker-mine {
+  color: var(--key);
+  margin-inline-start: -6px;
+}
+#tracker-info {
+  margin-inline-end: -6px;
+}
+#tracker-picker summary {
+  cursor: pointer;
+  list-style: none;
+  min-height: 32px;
+}
+#tracker-picker summary::-webkit-details-marker {
+  display: none;
+}
+#tracker-picker summary:hover {
+  color: var(--key);
+}
+#tracker-picker summary .ic {
+  height: 15px;
+  width: 15px;
+}
+#tracker-picker details[open] summary .ic,
+#tracker-info[aria-expanded=true] .ic {
+  transform: rotate(180deg);
+}
+#tracker-help {
+  display: block;
+}
+#tracker-message {
+  font-size: .875rem;
+}
+#tracker-message:not(.failure) {
   color: var(--soft);
 }
 #tracker-list {
   max-height: min(35vh, 350px);
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   overscroll-behavior: contain;
 }
 #tracker-list .tracker-row {
@@ -34,16 +97,23 @@
   padding: 10px 12px;
   align-items: flex-start;
   cursor: pointer;
-  overflow-wrap: anywhere;
 }
 .tracker-row + .tracker-row {
   border-top: 1px solid var(--line);
 }
+.tracker-row input {
+  margin: 2px 0 0;
+  flex: 0 0 17px;
+  height: 17px;
+}
 .tracker-row small {
-  display: block;
+  margin-bottom: 2px;
 }
 .tracker-row b {
   color: var(--key);
+}
+.tracker-row:hover {
+  background: var(--faint);
 }
 .tracker-row:has(:checked) {
   background: var(--tint);
@@ -53,15 +123,37 @@
   background: var(--faint);
   cursor: default;
 }
+#tracker-link {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+#tracker-site {
+  margin-inline-start: auto;
+  min-width: 0;
+  max-width: 55%;
+  color: var(--key);
+}
+#tracker-link[open] summary {
+  margin-bottom: 6px;
+}
 .tracker-host {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  margin: 6px 0;
   color: var(--soft);
 }
-#tracker-more {
-  margin-top: 6px;
+#tracker-origin {
+  color: var(--ink);
 }
-#tracker-more[hidden] {
-  display: none;
+@media (max-width: 410px) {
+  #tracker-load {
+    padding-inline: 12px;
+  }
+  #tracker-load .ic {
+    display: none;
+  }
+  #tracker-save {
+    flex: 1 1 auto;
+  }
 }

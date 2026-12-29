@@ -222,7 +222,8 @@ async fn report(Json(req): Json<Request>) -> Result<Json<Value>> {
     Ok(Json(
         json!({"app":env!("CARGO_PKG_VERSION"),"build":env!("DISPATCHER_BUILD"),
         "os":std::env::consts::OS,"harness":req.harness,"cli":cli,"o3":o3,"wsl":wsl,
-        "history":crate::incoming::label().is_some(),"tracker":crate::sources::tracker_label().is_some()}),
+        "history":crate::incoming::label().is_some(),"mail":crate::mail::configured(),
+        "tracker":crate::tracker::configured(),"calendar":crate::calendar::configured()}),
     ))
 }
 

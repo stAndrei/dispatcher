@@ -11,7 +11,7 @@ fn key(uid: &str) -> String {
     format!("reviewed-posts:{uid}")
 }
 
-fn stored(app: &App, uid: &str) -> Result<Posts> {
+pub(super) fn stored(app: &App, uid: &str) -> Result<Posts> {
     let body: Option<String> = app
         .db
         .with(|db| {

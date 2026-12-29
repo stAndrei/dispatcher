@@ -12,6 +12,9 @@ private/
 settings/
 tracker.json
 history.json
+mail.json
+calendar.json
+evidence.json
 live.json
 logs/
 *.log

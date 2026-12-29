@@ -7,6 +7,7 @@ import { journal } from "./request-fixture.mjs";
 
 const chat = resolve("tests/incoming-fixture.mjs");
 const calendar = resolve("tests/calendar-fixture.mjs");
+const mail = resolve("tests/mail-fixture.mjs");
 const tracker = ["3", "issues", "issues_search", "", "https://localhost"];
 const folder = home => join(home, ".config", "dispatcher");
 
@@ -53,6 +54,57 @@ test("Локальная настройка создаёт три профиля
   await api("calendar", {scope, operation:{action:"sync", day:before.today, automatic:false}});
   const calls = (await read("requests")).trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(calls.map(c => [c.service,c.name]), [["identity","whoami"],["calendar","list_events"]]);
+});
+
+for (const [mode, answers, config, check] of [
+  ["mcp", ["1", mail, "serve", "mail", "", "reader"],
+    {command:mail, args:["serve","mail"], account:"reader"}, "whoami"],
+  ["mailbox", ["2", process.execPath, mail, "serve", "mailbox", "", "Входящие", "Архив", ""],
+    {driver:"mailbox", command:process.execPath, args:[mail,"serve","mailbox"], folders:["Входящие","Архив"]}, "folders"],
+]) {
+  test("Почта через " + mode + ". Мастер создаёт профиль без запуска клиента, проверка не читает письма", async t => {
+    const {dir, api, read} = await journal(t);
+    const initial = await api();
+    const source = data => data.history_sources.find(item => item.key === "mail");
+    assert.equal(source(initial).configured, false);
+    const stdout = setup(dir, ["5", ...answers, "да", ""]);
+    assert.match(stdout, /5 — Почта/);
+    assert.ok(!stdout.includes(mail));
+    const path = join(folder(dir), "mail.json");
+    assert.deepEqual(JSON.parse(await readFile(path,"utf8")), config);
+    if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.match(setup(dir, ["5", ""]), /уже существует/);
+    assert.deepEqual(JSON.parse(await readFile(path,"utf8")), config);
+    const {journal_key, agent, data} = initial;
+    const status = source(await api());
+    assert.equal(status.configured, true);
+    assert.equal(status.mode, mode);
+    await assert.rejects(read("mail-requests"), {code:"ENOENT"});
+    const checked = await api("history/batch", {mode:"live", journal_key, agent_version:agent.settings.version,
+      rev:data.rev, action:"check", sources:["mail"]});
+    assert.equal(checked.sources.find(item => item.key === "mail").connected, true);
+    assert.equal(await read("mail-requests"), check + "\n");
+    assert.deepEqual((await api()).data, data);
+  });
+}
+
+test("Мастер почты отклоняет неверный тип, учётную запись, аргументы и список папок", async t => {
+  const {dir, read} = await journal(t);
+  const client = ["5", "2", mail, ""];
+  setup(dir, [...client, "Входящие", "", "", ""]);
+  for (const answers of [
+    ["5", "3"],
+    ["5", "1", mail, "", "wrong account"],
+    ["5", "2", mail, "--password", "private_marker"],
+    ["5", "2", mail, "arg; command"],
+    ["5", "2", mail, ...Array(3).fill("a".repeat(3000)), "", "Входящие", ""],
+    [...client, ""],
+    [...client, "Inbox", "Inbox", ""],
+    [...client, 'Inbox" 2000-01-01', ""],
+    [...client, ...Array.from({length:17}, (_,i) => "Inbox " + i), ""],
+  ]) setup(dir, [...answers, "да", ""], false);
+  await assert.rejects(stat(folder(dir)), {code:"ENOENT"});
+  await assert.rejects(read("mail-requests"), {code:"ENOENT"});
 });
 
 test("Нет записи без подтверждения, при обрыве, передаче секретов и ошибках в профиле", async t => {

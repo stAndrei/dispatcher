@@ -34,7 +34,7 @@ const FRAME_LIMIT: u64 = 2 * 1024 * 1024;
 const PAGE_LIMIT: usize = 120;
 const CARD_LIMIT: usize = 3000;
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     command: PathBuf,
@@ -181,7 +181,7 @@ pub(crate) struct Peer {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     id: u32,
-    retry_after: Duration,
+    pub(crate) retry_after: Duration,
 }
 
 impl Peer {
@@ -232,7 +232,7 @@ impl Peer {
         let history = method == "tools/call"
             && matches!(
                 field(&params, "name"),
-                "whoami" | "find_channels" | "search_posts" | "get_channel_posts"
+                "whoami" | "find_channels" | "search_posts" | "get_channel_posts" | "list_events"
             );
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
@@ -512,6 +512,11 @@ struct Session {
 impl Session {
     async fn open(p: &Profile, expected: Option<&str>) -> Result<Self> {
         let mut peer = Peer::open(p).await?;
+        let (uid, account) = Self::identify(&mut peer, expected).await?;
+        Ok(Self { peer, uid, account })
+    }
+
+    async fn identify(peer: &mut Peer, expected: Option<&str>) -> Result<(String, String)> {
         let me = peer.read("whoami", json!({})).await?;
         let uid = field(&me["user"], "id");
         let account = field(&me["user"], "username");
@@ -522,11 +527,7 @@ impl Session {
             return Err((axum::http::StatusCode::CONFLICT, CHANGED));
         }
 
-        Ok(Self {
-            peer,
-            uid: uid.into(),
-            account: account.into(),
-        })
+        Ok((uid.into(), account.into()))
     }
 }
 pub(crate) fn binding(app: &App) -> Result<Option<String>> {
@@ -602,6 +603,10 @@ async fn conversation(app: &App, url: &str) -> Result<Option<Conversation>> {
 }
 
 pub async fn load(days: u8, expected: Option<&str>) -> Result<Batch> {
+    since_time(period(days)?, expected).await
+}
+
+fn period(days: u8) -> Result<DateTime<Utc>> {
     if !matches!(days, 0 | 7 | 14 | 30) {
         return Err(invalid("Выберите сегодня, 7, 14 или 30 дней."));
     }
@@ -614,18 +619,23 @@ pub async fn load(days: u8, expected: Option<&str>) -> Result<Batch> {
     } else {
         Utc::now() - chrono::Duration::days(days.into())
     };
-    since_time(since, expected).await
+    Ok(since)
 }
 pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> Result<Batch> {
     let p = profile().ok_or_else(|| upstream(PROFILE))?;
     let deadline = Instant::now() + Duration::from_secs(120);
+    let Session { peer, uid, account } = timeout_at(deadline, Session::open(&p, expected))
+        .await
+        .map_err(|_| upstream(TIMEOUT))??;
+    let scan = new_scan(p, uid, &account, since)?;
+    collect(scan, peer, account, deadline).await
+}
+
+fn new_scan(p: Profile, uid: String, account: &str, since: DateTime<Utc>) -> Result<Scan> {
     let after = since
         .date_naive()
         .pred_opt()
         .ok_or_else(|| upstream(FORMAT))?;
-    let Session { peer, uid, account } = timeout_at(deadline, Session::open(&p, expected))
-        .await
-        .map_err(|_| upstream(TIMEOUT))??;
     let scan = Scan {
         profile: p,
         uid,
@@ -644,7 +654,109 @@ pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> 
         found: Vec::new(),
         partial: false,
     };
-    collect(scan, peer, account, deadline).await
+    Ok(scan)
+}
+
+// A direct import is durable page by page. A rate limit can also occur
+// before the first page, during identity verification. Keep the cursor
+// on the server and repeat only the throttled read, never an access denial.
+pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
+    days: u8,
+    expected: Option<&str>,
+    mut save: impl FnMut(Batch) -> F,
+    mut waiting: impl FnMut(Option<Instant>),
+) -> Result<bool> {
+    let since = period(days)?;
+    let p = profile().ok_or_else(|| upstream(PROFILE))?;
+    let mut peer = Peer::open(&p).await?;
+    let mut retries = 0;
+    let mut scan: Option<Scan> = None;
+    let mut verified = false;
+    loop {
+        if profile().as_ref() != Some(&p) {
+            return Err(upstream(PROFILE));
+        }
+        // Throttled sessions never supply an unverified identity.
+        let read = if !verified {
+            let uid = scan.as_ref().map(|s| s.uid.as_str()).or(expected);
+            match Session::identify(&mut peer, uid).await {
+                Ok((uid, account)) => {
+                    if let Some(s) = &scan {
+                        if account != s.mention[1..] {
+                            return Err((axum::http::StatusCode::CONFLICT, CHANGED));
+                        }
+                    } else {
+                        scan = Some(new_scan(p.clone(), uid, &account, since)?);
+                    }
+                    verified = true;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        } else if let Some(s) = &mut scan {
+            let Some((tool, args)) = s.pages.front().cloned() else {
+                break;
+            };
+            if s.pages_read >= PAGE_LIMIT * 8 || s.found.len() >= CARD_LIMIT {
+                s.partial = true;
+                break;
+            }
+            sleep(Duration::from_millis(350)).await;
+            match peer.read(tool, args.clone()).await {
+                Ok(page) => {
+                    s.pages.pop_front();
+                    let first = s.found.len();
+                    s.page(tool, args, page)?;
+                    s.pages_read += 1;
+                    // Limit consecutive stalls, not the number of pages that
+                    // can make progress under a sustained quota.
+                    retries = 0;
+                    if s.found.len() > first {
+                        if profile().as_ref() != Some(&p) {
+                            return Err(upstream(PROFILE));
+                        }
+                        save(Batch {
+                            tasks: s.found[first..]
+                                .iter()
+                                .map(|(_, task)| task.clone())
+                                .collect(),
+                            account: s.mention[1..].into(),
+                            uid: s.uid.clone(),
+                            partial: s.partial,
+                            deferred: false,
+                            continuation: None,
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            return Err(upstream(ACCESS));
+        };
+        match read {
+            Ok(()) => {}
+            Err((axum::http::StatusCode::TOO_MANY_REQUESTS, RATE))
+                if retries < 8 && peer.retry_after <= Duration::from_secs(300) =>
+            {
+                retries += 1;
+                let until = Instant::now() + peer.retry_after;
+                waiting(Some(until));
+                peer.close().await;
+                tokio::time::sleep_until(until).await;
+                if profile().as_ref() != Some(&p) {
+                    return Err(upstream(PROFILE));
+                }
+                peer = Peer::open(&p).await?;
+                waiting(None);
+                verified = false;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    peer.close().await;
+    Ok(scan.is_some_and(|s| s.partial))
 }
 
 // Pending cursors and identity remain on the server for the preview lifetime.
@@ -656,6 +768,10 @@ pub(crate) struct Continuation {
 }
 
 impl Continuation {
+    pub(crate) fn progress(&self) -> (usize, &'static str) {
+        (self.scan.pages_read, self.reason)
+    }
+
     pub fn describe(&self, response: &mut Value) {
         let remaining = self.ready.saturating_duration_since(Instant::now());
         response["resume_after"] = json!(remaining.as_secs_f64().ceil() as u64);
@@ -663,6 +779,9 @@ impl Continuation {
         response["pages_read"] = json!(self.scan.pages_read);
     }
 
+    pub(crate) fn ready_at(&self) -> Instant {
+        self.ready
+    }
     pub fn ready(&self) -> bool {
         Instant::now() >= self.ready
     }

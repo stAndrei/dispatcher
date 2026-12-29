@@ -23,6 +23,7 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   }
   async function previewFile() {
     await active("#welcome-journal");
+    if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
     click("#welcome-journal");
     assert.ok($("#welcome-preview").disabled);
     choose("file", archive);
@@ -55,11 +56,13 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   console.log("Мастер открылся даже после демо. Пропуск сохранён в SQLite после перезапуска.");
 
   click(".hub-start [data-do=welcome]");
+  if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-chat");
   click("#welcome-settings");
   await active("#git-projects");
   assert.equal(location.hash, "#health");
   click("[data-do=welcome]");
+  if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-tracker");
   await active("#modal[open] #tracker-key");
   click("#modal [data-do=dismiss]");
@@ -111,6 +114,7 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   await active("#welcome-days-7");
   assert.equal($("#welcome-days-7").getAttribute("aria-pressed"), "true");
   assert.match($("#welcome-stage").textContent, /Чат/);
+  if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-connection");
   await active("#welcome-check");
   assert.match($("#welcome-stage").textContent, /Сбор отключён/);
@@ -119,6 +123,7 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   click("#welcome-days-30");
   await save("scenario", "pause-rpc");
   const before = (await api()).data;
+  if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-preview");
   await active("#welcome-pause");
   assert.equal($("#welcome-confirm"), null);
@@ -137,6 +142,7 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   click("#welcome-back");
   assert.equal($("#welcome-days-30").getAttribute("aria-pressed"), "true");
   await save("scenario", "");
+  if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-preview");
   await active("#welcome-confirm");
   assert.equal((await api()).data.tasks.length, 2);
@@ -159,6 +165,7 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
     id:"urgent",message:"@reader Срочно проверь отчёт завтра к 12:00",author_id:"sender",create_at:new Date().toISOString(),
   }]}));
   click(".leftpane [data-do=welcome]");
+  if (!$("#welcome-alternatives").open) click("#welcome-alternatives summary");
   click("#welcome-preview");
   await active("#welcome-confirm");
   click("#welcome-confirm");

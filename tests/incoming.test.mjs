@@ -534,3 +534,74 @@ test("Отмена освобождает только свой предпрос
   assert.equal(await read("requests"),calls);
   assert.equal((await api()).data.rev,envelope.rev);
 });
+
+test("Правки до и во время чтения чата обновляют предпросмотр. Запись всё ещё требует точной версии", async t=>{
+  const {api,preview,read,save,confirm,envelope} = await setup(t,"hold-preview");
+  const move = (rev,status)=>api("live",{action:"move",id:"review",rev,status});
+  await move(envelope.rev,2);
+  const pending = preview(14);
+  const deadline = Date.now()+5000;
+  while (Date.now()<deadline && !await read("requests").catch(()=>"")) await delay(20);
+  assert.equal(await read("requests"),"whoami\n");
+  await move(envelope.rev+1,1);
+  await save("continue-preview","");
+  const selected = await pending;
+  assert.equal(selected.rev,envelope.rev+2);
+  assert.equal(selected.added,3);
+  assert.equal((await api()).data.tasks.length,1);
+  await api("history/import",{...envelope,token:selected.token},409);
+  await confirm(selected);
+  assert.equal((await api()).data.tasks.find(t=>t.id==="review").status,1);
+  assert.equal((await api()).data.tasks.length,4);
+});
+
+test("Сразу в SQLite. Ограничение при входе, сохранение первой страницы до паузы и отказ следующей страницы",async t=>{
+  const {api,save,envelope,read,stop,start}=await setup(t,"pause-identity");
+  const call = (action,args)=>api("history/batch",{...envelope,action,...args});
+  const checked = await call("check",{sources:["chat"]});
+  const paused = checked.sources.find(item=>item.key==="chat");
+  assert.equal(paused.paused,true);
+  assert.equal(paused.connected,undefined);
+  const job = await call("collect",{days:14,sources:["chat"]});
+  const waitFor = async condition => {
+    const until = Date.now()+10000;
+    while(Date.now()<until) {
+      const status=await call("status",{id:job.id});
+      if(condition(status.sources[0])) return status.sources[0];
+      await delay(30);
+    }
+    assert.fail("Не дождались статуса чата");
+  };
+  assert.ok(job.direct);
+  await waitFor(row=>row.state==="waiting" && row.added===0);
+  assert.equal((await api()).data.rev,envelope.rev);
+  await save("scenario","pause-rpc");
+  await waitFor(row=>row.state==="waiting" && row.added===1);
+  const live=await api();
+  assert.equal(live.data.tasks[0].id,"post-both");
+  assert.equal(live.data.tasks[0].status,7);
+  await save("scenario","pause-deny");
+  const failed=await waitFor(row=>row.state==="partial");
+  assert.equal(failed.added,1);
+  assert.ok(failed.message);
+  assert.equal((await read("requests")).trim().split("\n").slice(-2).join(","),"whoami,search_posts");
+  await stop(); await start();
+  assert.deepEqual((await api()).data,live.data);
+});
+
+test("Лимит ограничивает паузы без прогресса. Девять страниц чата с паузой на каждой сохранены",async t=>{
+  const {api,envelope}=await setup(t,"pause-quota");
+  const call = (action,args)=>api("history/batch",{...envelope,action,...args});
+  let job = await call("collect",{days:14,sources:["chat"]});
+  const end = Date.now()+40000;
+  while(job.running && Date.now()<end) {
+    await delay(150);
+    job = await call("status",{id:job.id});
+  }
+  assert.equal(job.sources[0].state,"ready");
+  assert.equal(job.sources[0].added,9);
+  const tasks=(await api()).data.tasks;
+  assert.deepEqual(tasks.map(task=>task.id).sort(),[
+    ...Array.from({length:9},(_,i)=>"post-test-"+i),"review"
+  ]);
+});

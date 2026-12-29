@@ -1,4 +1,5 @@
 import { b, esc, I } from "./actions.js";
+import { sourceHints } from "./batch.js";
 import { harnessName, harnessOptions } from "./workflow.js";
 
 const versionCommand = {
@@ -6,32 +7,6 @@ const versionCommand = {
   o3_codex: "o3 agent codex --version",
   o3_claude: "o3 agent claude --version",
 };
-
-function sourceHints() {
-  const profiles = [
-    ["Переписка", "history.json",
-      {label:"Чат",command:"/opt/bin/messages-mcp",args:["serve","messages"],links:"https://localhost/pl/"},
-      "Выполните вход в программе MCP. Замените command на её абсолютный путь, args на параметры запуска, links на начало HTTPS-ссылки с завершающим слешем. Затем выберите «Загрузить историю → Из переписки»."],
-    ["Календарь", "calendar.json",
-      {command:"/opt/bin/calendar-mcp",args:["serve"],account:"example",auto:false},
-      "Укажите путь к MCP календаря, аргументы и идентификатор пользователя из ответа whoami. Для ручной загрузки оставьте auto выключенным. Проверяйте встречи в разделе «Календарь»."],
-    ["Трекер задач", "tracker.json",
-      {server:"issues",tool:"issues_search",label:"Задачи",origin:""},
-      "Подключите сервер MCP с поиском по JQL в O3 · Codex. Укажите его имя и метод поиска с окончанием _search. Для origin используйте HTTPS-адрес без пути или оставьте поле пустым. Выберите трекер в «Загрузить историю»."],
-  ];
-  return `<details data-panel="source-guide"><summary>Как подключить источники</summary>
-    <p>В домашней папке создайте каталог <code>.config/dispatcher</code>. Выберите источник ниже.
-      Сохраните его настройки в отдельном файле UTF-8 в этом каталоге. Используйте доверенные программы.
-      Вход выполняйте отдельно в терминале. Не добавляйте токены и пароли в файл.</p>
-    ${profiles.map(([title,file,example,help])=>`<details name="source-help">
-      <summary>${esc(title)} · ${esc(file)}</summary><p>${esc(help)}</p>
-      <small>Пример файла с условными значениями</small>
-      <pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(example,null,2))}</pre>
-      </details>`).join("")}
-    <p>На Mac ограничьте доступ к файлу своим пользователем. Обновите журнал после сохранения.
-      Для переноса из старого <code>live.json</code> подключать источники не требуется.</p>
-    </details>`;
-}
 
 export const diagnosticButton = () => b("diagnostics", "Проверить подключение", "Radio") +
   (/^Win/i.test(globalThis.navigator?.platform) ? " " + b("windows-update", "Проверить обновления", "History") : "") + sourceHints();
@@ -56,7 +31,8 @@ function checkRow(name, result) {
 }
 
 export function diagnosticSummary(report) {
-  const {cli, o3, os, app, build, wsl, history, tracker} = report;
+  const {cli, o3, os, app, build, wsl, history, mail, tracker, calendar} = report;
+  const sources = [["Переписка", history], ["Почта", mail], ["Трекер", tracker], ["Календарь", calendar]];
   const rows = [[versionCommand[report.harness], cli]];
   if (o3) rows.push(["o3 version", o3]);
   const distro = wsl?.selected;
@@ -64,8 +40,9 @@ export function diagnosticSummary(report) {
   return `<h3>${esc(environment)} · ${esc(app)}</h3>
     ${rows.sort((a, b) => Number(a[1].ok) - Number(b[1].ok)).map(row => checkRow(...row)).join("")}
     <p>Локальные настройки источников</p>
-    <small>Переписка · ${history ? "настроена" : "не настроена"}.
-      Трекер · ${tracker ? "настроен" : "не настроен"}. Вход в источники не проверялся.</small>
+    ${sources.map(([name, valid]) => `<div class="row wrap between">
+      <b>${name}</b><span>${valid ? "Есть профиль" : "Нужна настройка"}</span></div>`).join("")}
+    <small>Вход в источники не проверялся. Чтобы проверить доступ, выберите «Мастер настройки → Источники → Проверить подключения».</small>
     ${wsl ? `<details><summary>Windows и WSL</summary>
       <p>Доступные дистрибутивы · ${wsl.available.map(esc).join(", ") || "список недоступен"}.</p>
       <p>Для запуска агентов в WSL задайте в PowerShell

@@ -1,5 +1,6 @@
 import { onboarding } from "./onboarding.js";
 import { esc, I } from "./actions.js";
+import { batchPanel } from "./batch.js";
 
 const periods = [0, 7, 14, 30];
 const maxAutomatic = 8;
@@ -42,7 +43,7 @@ function summary(data, continuation, changed) {
     ${examples.length ? `<ul class="welcome-examples" aria-label="Примеры новых дел">${examples.map(item =>
       `<li>${I("ListChecks")}<bdi>${esc(item.title)}</bdi></li>`).join("")}</ul>` : ""}
     <small>${changed ? "Записи сохранятся на этом компьютере. Ваши прежние решения и правки останутся в силе. " : ""}
-      Предпросмотр действует 10 минут.</small>`;
+      Предпросмотр действует ${data.account ? 30 : 10} минут.</small>`;
 }
 
 async function readJournal(file, name = "live.json", limit = 32) {
@@ -70,7 +71,7 @@ function extraFiles(files) {
 }
 
 export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVersion, rev,
-  label, trackerLabel, finish, tracker, settings, setup}) {
+  label, trackerLabel, finish, tracker, settings, setup, sources, batchId, onBatch}) {
   modal(setup ? "Настройка Диспетчера" : "Загрузка истории",
     '<section id="welcome"><nav id="welcome-nav" aria-label="Шаги настройки" hidden></nav><div id="welcome-stage"></div><p id="welcome-message" role="status"></p></section>',
     '<div id="welcome-actions"></div>');
@@ -92,9 +93,18 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     planRev = rev + 1;
     label = latest.history_label;
     trackerLabel = latest.tracker_label;
+    batch?.updateProfiles(latest.history_sources);
+    batchId = latest.history_job?.id;
   }
   let loading = false, saving = false, target, next;
   let timer, attempts = 0, paused = "";
+  let chatRequest, detached = false, extrasOpen = false;
+
+  const batch = sources && batchPanel({sources, onBatch(job) {
+    batchId = job?.id;
+    onBatch(job);
+  }, apiRequest, envelope, get, show, refreshLocal:!!setup,
+    active, signal, leave, start, waiting, announce, progress, days:() => days});
 
   function discardPreview() {
     clearTimeout(timer);
@@ -120,7 +130,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   dialog.addEventListener("close", async () => {
     clearTimeout(timer);
     if (dialog.open || !root.isConnected) return;
-    discardPreview();
+    if (!detached) discardPreview();
     controller.abort();
     try {
       await finish(target || (result ? "hub" : undefined));
@@ -165,20 +175,25 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       `<button type="button" id="welcome-${name}" aria-pressed="${source === name}">${I(icon)}${title}</button>`;
     const fromChat = source === "chat";
     const connected = !fromChat || label;
+    const periodsMarkup = `<div class="welcome-days" role="group" aria-label="Период загрузки">${periods.map(n =>
+      `<button type="button" id="welcome-days-${n}" class="btn" aria-pressed="${days === n}">${n ? n + " дней" : "Сегодня"}</button>`).join("")}</div>`;
+    const single = connected ? button("preview", batch ? (fromChat ? "Предпросмотр чата" : "Предпросмотр файла") : "Предпросмотр", "Eye", batch ? "" : "primary") :
+      button("settings", "Настройки", "Radio", batch ? "" : "primary");
+    const other = batch ? `<details id="welcome-alternatives" ${extrasOpen ? "open" : ""}>
+      <summary>Другие способы</summary>` : "";
     show(`${setup ? "" : progress(0)}
-      <h3 tabindex="-1">${setup ? "Откуда загрузить историю?" : "С чего начнём?"}</h3>
-      <p>Соберите дела в одном журнале. Если у вас есть прежний журнал, начните с файла. Сначала вы увидите, что можно добавить. Агенты не запустятся.</p>
+      ${batch ? batch.panel() + periodsMarkup + batch.options() + other : `
+      <h3 tabindex="-1">С чего начнём?</h3>
+      <p>Соберите дела в одном журнале. Если у вас есть прежний журнал, начните с файла. Сначала вы увидите, что можно добавить. Агенты не запустятся.</p>`}
       <div class="welcome-sources" role="group" aria-label="Откуда загрузить историю">
         ${choice("chat", "MessagesSquare", "Из переписки")}
         ${choice("journal", "FileText", "Из файла")}
-        <button type="button" id="welcome-tracker">${I("Ticket")}Из ${esc(trackerLabel || "трекера")}${I("ChevronRight")}</button>
+        <button type="button" id="welcome-tracker">${I("Ticket")}${batch ? "Найти по ключу" : "Из " + esc(trackerLabel || "трекера")}${I("ChevronRight")}</button>
       </div>
       <div class="welcome-source">
         ${fromChat ? `
           <strong>${label ? esc(label) + " · Упоминания и личные сообщения" : "Источник переписки не подключён"}</strong>
-          ${label ? `<div class="welcome-days" role="group" aria-label="Период загрузки">${periods.map(n =>
-            `<button type="button" id="welcome-days-${n}" class="btn" aria-pressed="${days === n}">${n ? n + " дней" : "Сегодня"}</button>`).join("")}</div>
-            <small>Новые обращения попадут во «Входящие».</small>` :
+          ${label ? (batch ? "" : periodsMarkup + "<small>Новые обращения попадут во «Входящие».</small>") :
             "<small>Настройте доступ к переписке или выберите файл журнала.</small>"}
           ${button("connection", "Входящие и подключение", "Radio")}` : `
           <strong>Журнал предыдущей версии</strong>
@@ -187,10 +202,9 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
           <div class="row wrap">${button("choose", "Выбрать файл", "Folders")}<bdi id="welcome-name">${esc(file?.name)}</bdi></div>
           ${extraFiles(files)}`}
       </div>
-      <small>К этому шагу можно вернуться через «Настройки → Загрузить историю».</small>`,
-      button("skip", "Пропустить", "", "quiet") + (wizard ? button("continue","К календарю","ArrowRight") : "") +
-      (connected ? button("preview", "Предпросмотр", "Eye", "primary") :
-        button("settings", "Настройки", "Radio", "primary")));
+      ${batch ? single + "</details>" : "<small>К этому шагу можно вернуться через «Настройки → Загрузить историю».</small>"}`,
+      button("skip", "Пропустить", "", "quiet") + (wizard ? button("continue","К календарю","ArrowRight","smallbtn") : "") +
+      (batch ? batch.launch() : single));
 
     wizard?.navigation("history");
     if (wizard) get("continue").onclick = () => wizard.open("calendar");
@@ -199,24 +213,27 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     for (const name of ["chat", "journal"]) {
       get(name).onclick = () => {
         if (source === name) return;
+        extrasOpen = true;
         source = name;
         start();
         get(name).focus();
       };
     }
     if (fromChat) get("connection").onclick = () => connection();
+    batch?.bind();
+    if (batch || (fromChat && label)) {
+      for (const n of periods) get("days-" + n).onclick = () => {
+        days = n;
+        for (const d of periods) get("days-" + d).setAttribute("aria-pressed", String(days === d));
+      };
+    }
     if (!connected) {
       get("settings").onclick = () => leave(undefined, settings);
       return;
     }
     const inspect = get("preview");
-    inspect.onclick = () => inspectSource();
-    if (fromChat) {
-      for (const n of periods) get("days-" + n).onclick = () => {
-        days = n;
-        for (const d of periods) get("days-" + d).setAttribute("aria-pressed", String(days === d));
-      };
-    } else {
+    inspect.onclick = () => { extrasOpen = true; return inspectSource(); };
+    if (!fromChat) {
       const input = get("file");
       inspect.disabled = !file;
       get("choose").onclick = () => input.click();
@@ -360,6 +377,21 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     </section>`;
   }
 
+  // Hand off the selection or the result of the in-flight request. The
+  // server owns subsequent pages, even when this dialog is no longer open.
+  function minimizeChat() {
+    if (!active() || detached || saving || (!preview && !chatRequest)) return;
+    detached = true;
+    clearTimeout(timer);
+    const pending = chatRequest || Promise.resolve(preview.data);
+    onBatch({pending:true,running:true});
+    leave();
+    void pending.then(data => apiRequest("history/batch", {...envelope, action:"adopt", days, rev:data.rev, token:data.token,
+      automatic:!paused && attempts < maxAutomatic, attempts})).then(onBatch).catch(error => {
+      onBatch(null);
+      toast(error.status ? error.message : "Не удалось свернуть загрузку. Откройте мастер и проверьте результат.");
+    });
+  }
   function showPreview(selection) {
     const {data, automatic, resumable, readyAt} = selection;
     const partial = resumable || selection.blocked;
@@ -369,7 +401,9 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     const confirm = changed ? button("confirm", partial ? "Добавить загруженное" : "Добавить в журнал", "Plus", "primary")
       : button("hub", "Открыть поручения", "ArrowRight", "primary");
     show(summary(data, partial ? continuation(selection) : "", changed),
-      button("back", "Назад", "ArrowLeft", "quiet") + (automatic ? "" : confirm));
+      button("back", "Назад", "ArrowLeft", "quiet") +
+        (batch && source === "chat" ? button("minimize", "Свернуть", "ChevronDown") : "") + (automatic ? "" : confirm));
+    if (get("minimize")) get("minimize").onclick = minimizeChat;
     get("back").onclick = () => {
       if (!loading && preview === selection) {
         discardPreview();
@@ -417,7 +451,12 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     if (loading || !active() || previous !== preview || (previous && Date.now() < previous.readyAt)) return;
     clearTimeout(timer);
     if (previous?.automatic) attempts++;
+    if (batch && source === "chat" && !previous) {
+      actions.innerHTML = button("minimize", "Свернуть", "ChevronDown");
+      get("minimize").onclick = minimizeChat;
+    }
     waiting(true, false, previous?.automatic);
+    if (get("minimize")) get("minimize").disabled = false;
     if (previous) get("countdown").textContent = "Читаю дальше…";
     announce(previous ? "Продолжаю просмотр…" : source === "chat" ? "Загружаю обращения…" : "Читаю журнал…");
     try {
@@ -426,9 +465,21 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
         if (files[key] && active()) payload[key] = await readJournal(files[key], key + ".json", 16);
       }
       if (!active() || previous !== preview) return;
-      const data = await apiRequest("history/preview", {...envelope, ...payload}, signal);
+      let data;
+      if (batch && source === "chat") {
+        const request = new AbortController();
+        const abort = () => { if (!detached) request.abort(); };
+        signal.addEventListener("abort", abort, {once:true});
+        chatRequest = apiRequest("history/preview", {...envelope, ...payload}, request.signal);
+        try { data = await chatRequest; }
+        finally { chatRequest = undefined; signal.removeEventListener("abort",abort); }
+      } else data = await apiRequest("history/preview", {...envelope, ...payload}, signal);
       if (!active() || previous !== preview) return;
       if (previous && previous.data.account !== data.account) throw Error("Учётная запись изменилась. Проверьте подключение.");
+      if (source === "chat" && Number.isSafeInteger(data.rev) && data.rev > rev) {
+        envelope.rev = rev = data.rev;
+        planRev = rev + 1;
+      }
       if (data.rev !== rev || !data.token || previous?.data.token === data.token)
         throw Error("Журнал изменился. Закройте окно и обновите журнал.");
       const resumable = source === "chat" && data.partial && data.account &&
@@ -452,7 +503,11 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
         showPreview(preview);
         return;
       }
-      if (previous) start();
+      if (error.status === 409 && setup) {
+        try { await reload(); } catch { /* Keep the original error. */ }
+        if (!active()) return;
+      }
+      if (previous || (batch && source === "chat")) start();
       const detail = error.status === 413 ? "Лимит для live.json — 32 МиБ, для state.json и meetings.json — по 16 МиБ." :
         error instanceof TypeError ? "Потеряна связь с Диспетчером. Обновите журнал." : error.message;
       announce((previous ? "Не удалось продолжить. Загруженная часть не сохранена. " : "") + detail, true);
@@ -574,6 +629,10 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       imported();
     } catch (error) {
       if (!active()) return;
+      if (error.status === 409 && setup) {
+        try { await reload(); } catch { /* Keep the server's original conflict message. */ }
+        if (!active()) return;
+      }
       start();
       announce(error.status ? error.message :
         "Подтверждение не пришло. Обновите журнал и проверьте результат перед повтором.", true);
@@ -583,7 +642,8 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   }
 
   const wizard = setup && onboarding({setup, nav, button, get, show, waiting, announce, active, signal,
-    apiRequest, envelope, leave, history:start, tracker:setup.tracker, reload});
+    apiRequest, envelope, leave, batch, history:() => batch && batchId ? batch.restore(batchId) : start(), reload});
   if (wizard) wizard.open(setup.step);
+  else if (batch && batchId) batch.restore(batchId);
   else start();
 }

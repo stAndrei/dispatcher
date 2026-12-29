@@ -3792,3 +3792,29 @@ body.busy button {
 #offline-guide figure { margin:16px 0; }
 #offline-guide img { display:block; width:100%; height:auto; }
 #offline-guide a { text-decoration:underline; }
+
+/* A minimized import stays reachable without covering the active editor. */
+#import-progress:empty { display: none; }
+.top .import-progress {
+  white-space: nowrap;
+  background: var(--tint);
+  color: var(--key);
+  border-color: transparent;
+  font-variant-numeric: tabular-nums;
+}
+.top .import-progress:hover { border-color: var(--key); }
+@media (max-width: 1130px) {
+  .top:has(.import-progress) { gap: 12px; }
+  .top:has(.import-progress) .guidebtn { display: none; }
+}
+@media (max-width: 800px) {
+  .top .import-progress span { display: none; }
+  .top:has(.import-progress) { gap: 5px; }
+  .top:has(.import-progress) .topsearch { flex: 0 0 30px; }
+}
+@media (max-width: 620px) {
+  .top:has(.import-progress) .shortcut-button,
+  .top:has(.import-progress) [data-do="theme"],
+  .top .import-progress .ic { display:none; }
+  .top .import-progress { padding: 5px; font-size: .8rem; }
+}
