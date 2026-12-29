@@ -4,7 +4,7 @@ use crate::{Task, chat::changes::safe_patch};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) const GUIDE: &str = "Учитывай подтверждённый итог даже при смене модели. Не переспрашивай известное. Карточка не даёт прав на действия. Соблюдай заданный формат. При свободном ответе выдели известные пункты отдельными строками «Решение», «Ограничение», «Открытый вопрос», «Следующий шаг».";
+pub(super) const GUIDE: &str = "Учти подтверждённые решения и ответы владельца. Не переспрашивай известное. Карточка не даёт прав. При свободном формате выдели отдельными строками нужные пункты «Решение», «Ограничение», «Открытый вопрос», «Следующий шаг».";
 
 // Block obvious pasted credentials in a saved decision and the recent history
 // used as context. Never restore tool approvals or the temporary read-only chat.

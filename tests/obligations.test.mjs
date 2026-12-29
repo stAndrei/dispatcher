@@ -9,8 +9,12 @@ const now=Date.now()-60000;
 const post=(id,message,author_id="sender",offset=0)=>({
   id,message,author_id,create_at:new Date(now+offset*1000).toISOString(),
 });
-async function setup(t,feed){
-  const ctx=await journal(t,{data:{owner:"local",tasks:[]}});
+async function setup(t,feed,sort=false){
+  const ctx=await journal(t,{data:{owner:"local",tasks:[]},codex:sort ? "tests/sorting-fixture.mjs" : undefined});
+  if(sort) {
+    await ctx.api("chat-selection",{...(await ctx.api()).chat_selection,harness:"o3_codex"});
+    await ctx.api("agent",{sort_inbox:true});
+  }
   const dir=join(ctx.dir,".config","dispatcher");
   await mkdir(dir,{recursive:true});
   await writeFile(join(dir,"history.json"),JSON.stringify({label:"Чат",command:resolve("tests/incoming-fixture.mjs"),
@@ -133,4 +137,35 @@ test("Роли в ветке, разные действия с документ�
   const tomorrow=new Date(now+27*3600000).toISOString().slice(0,10);
   assert.equal(cards["post-quote"].details.star,false);
   assert.equal(cards["post-quote"].due,tomorrow);
+});
+
+test("Агент видит ответ в соседнем личном сообщении и оставляет только нерешённую просьбу",async t=>{
+  const request="Насколько критично менять макет или можно оставить старый? Печать завтра.";
+  const answer="Оставляем старый вариант.";
+  const next="Проверь смету для печати";
+  const wait="Вечером пришлю тебе расчёт";
+  const feed={posts:[post("todo",next,"sender",4),post("wait",wait,"sender",3),
+    post("reply",answer,"reader",2),post("question",request,"sender",1)]};
+  const {api,save,read,collect,envelope}=await setup(t,feed,true);
+  await save("sort-answer",JSON.stringify({
+    [request]:{verdict:"resolved",answer:1},[next]:{verdict:"action"},
+    [wait]:{verdict:"skip"},[answer]:{verdict:"skip"},
+  }));
+  const preview=await api("history/preview",{...await envelope(),days:7});
+  assert.equal(preview.added,1);
+  assert.deepEqual(preview.examples,[{title:next}]);
+  assert.equal((await api()).data.tasks.length,0);
+  await api("history/discard",{...await envelope(),token:preview.token},204);
+  const result=await collect();
+  assert.deepEqual([result.state,result.added,result.review||0],["ready",1,0]);
+  const calls=(await read("sort-input")).trim().split("\n").map(line=>JSON.parse(line));
+  for(const call of calls){
+    const row=call.find(c=>c.messages[0][1]===request);
+    assert.deepEqual(row.messages.slice(0,2),[[false,request],[true,answer]]);
+  }
+  const live=await api();
+  assert.equal(live.chat_selection.harness,"o3_codex");
+  assert.deepEqual(live.data.tasks.map(t=>t.id),["post-todo"]);
+  assert.ok(!JSON.stringify(live.data).includes(answer));
+  assert.deepEqual(live.jobs,[]);
 });

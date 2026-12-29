@@ -79,7 +79,14 @@ function page(name,args) {
   if (mode==="watch" && name!=="whoami") {
     const mock=JSON.parse(readFileSync(file("feed"),"utf8"));
     if(name==="search_posts") return {posts:mock.posts,users};
-    if(name==="find_channels") return {channels:[]};
+    if(name==="find_channels") {
+      assert.deepEqual(args.types,["direct"]);
+      return {channels:mock.channels||[]};
+    }
+    if(name==="get_channel_posts"){
+      assert.deepEqual(args,{channel:"one",limit:30});
+      return {users:[...users,actor("reader")],...mock.channel};
+    }
     if(name==="get_thread") {
       assert.equal(args.limit,30);
       return {...mock.threads[args.thread_id], participants:[...users,actor("reader")]};

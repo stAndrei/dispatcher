@@ -13,7 +13,7 @@ const local = {command:mail.command,args:["serve","mailbox"],driver:"mailbox",fo
 const row = (preview,key) => preview.sources.find(r => r.key === key);
 const ticket = job => ({id:job.id,generation:job.generation,rev:job.rev});
 
-async function setup(t, mailbox = mail) {
+async function setup(t, mailbox = mail, sort = false) {
   const bin = await mkdtemp(join(tmpdir(),"dispatcher-batch-"));
   t.after(() => rm(bin,{recursive:true,force:true}));
   // Hold the first or second search without timing assertions.
@@ -27,6 +27,7 @@ exec node "$O3_FIXTURE" "$@"
 `, {mode:0o700});
   const ctx = await journal(t,{
     data:{owner:reader,tasks:[],meetings:[]},
+    codex:sort ? "tests/sorting-fixture.mjs" : undefined,
     env:{PATH:[bin,dirname(process.execPath),"/usr/bin","/bin"].join(":"),
       O3_FIXTURE:resolve("tests/tracker-fixture.mjs")},
   });
@@ -42,6 +43,7 @@ exec node "$O3_FIXTURE" "$@"
   const meeting = {id:"sample",subject:"Согласование",start:new Date(Date.now()-3600000).toISOString(),
     end:new Date(Date.now()-1800000).toISOString(),organizer:{name:"Участник"}};
   await ctx.save("scenario",JSON.stringify({owner:reader,events:[meeting]}));
+  if (sort) await ctx.api("agent",{sort_inbox:true});
   const initial = await ctx.api();
   const envelope = {mode:"live",journal_key:initial.journal_key,rev:initial.data.rev,
     agent_version:initial.agent.settings.version};
@@ -384,4 +386,35 @@ test("При паузе MCP проверяем другие подключени
   assert.ok(row(stopped,"chat").resume_after>0);
   await call("check",{sources:["chat"]});
   assert.equal(await read("requests"),calls);
+});
+
+test("Агент разбирает только заголовки писем и тикетов до записи и предпросмотра",async t=>{
+  const {api,save,read,call,done,begin} = await setup(t,mail,true);
+  const sources=["mail","tracker"];
+  await save("sort-answer",JSON.stringify({
+    "Подготовить смету":{verdict:"action"},
+    "Сверить даты":{verdict:"review"},
+    "TASK-1 · Проверить <b>файл</b>":{verdict:"skip"},
+    "TASK-2 · Заполнить таблицу":{verdict:"action"},
+  }));
+  const preview=await done(await begin(sources));
+  assert.deepEqual(preview.sources.map(s=>[s.state,s.added]),[["ready",1],["ready",1]]);
+  assert.deepEqual(row(preview,"tracker").items.map(t=>t.id),["tracker-TASK-2"]);
+  assert.equal((await api()).data.tasks.length,0);
+  await call("import",{...ticket(preview),sources,keys:["tracker-TASK-1"]},409);
+  await call("discard",ticket(preview),204);
+  const direct=await done(await call("collect",{days:7,sources}));
+  assert.deepEqual(direct.sources.map(s=>[s.state,s.added]),[["ready",1],["ready",1]]);
+  const live=await api();
+  assert.deepEqual(live.data.tasks.map(t=>t.id).sort(),["mail-latest","tracker-TASK-2"]);
+  assert.deepEqual(live.jobs,[]);
+  assert.doesNotMatch(await read("sort-input"),/discarded|unrequested|sender|Участник|localhost|cursor/);
+});
+
+test("Ошибочный ответ агента не превращает всю страницу в задачи",async t=>{
+  const {api,save,call,done} = await setup(t,mail,true);
+  await save("sort-answer",JSON.stringify([{index:0,verdict:"action",id:"fake"}]));
+  const result=await done(await call("collect",{days:7,sources:["mail"]}));
+  assert.equal(row(result,"mail").state,"error");
+  assert.equal((await api()).data.tasks.length,0);
 });

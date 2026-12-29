@@ -1666,6 +1666,8 @@ function health() {
       <label class="row wrap between">Режим ${sel("access", [["actions","Действия"],["read","Только чтение"]], agent.settings.access, "Режим работы")}</label>
       <p>${accessDescription()}</p>
       <label class="row wrap between">Браузер агента ${sel("browser", [["chrome","Google Chrome"],["lowkey","lowkey"]], agent.settings.browser, "Браузер")}</label>
+      ${mode === "live" ? `<label class="row wrap between">Разбор входящих ${sel("sort_inbox", [["local","Локальные правила"],["agent","Codex"]], agent.settings.sort_inbox ? "agent" : "local", "Разбор входящих")}</label>
+      <p>При загрузке и фоновом сборе обычный Codex без инструментов выделит дела, где нужен ваш шаг. Он получит отрывки переписки с вашими ответами, темы писем, названия и статусы тикетов. Запросы расходуют лимит. Правило закрытия по ответу включается отдельно во «Входящих».</p>` : ""}
     </section>` : ""}
     ${mode === "live" ? `<section class="box background">
       <div class="row between wrap"><h2>Проекты Git</h2>
@@ -2638,7 +2640,7 @@ function showWelcome(step = "history") {
   };
   welcome({setup, modal, dismiss, toast, apiRequest, journalKey:journal, agentVersion:version, rev:data.rev,
     label:historyLabel, trackerLabel, tracker:importTracker, settings:() => go("health"),
-    sources:historySources, batchId:historyJob?.id,
+    sources:historySources, batchId:historyJob?.id, sortInbox:agent.settings.sort_inbox,
     onBatch(job) {
       if (allowActions() && journalKey === journal && version === agent.settings.version) setHistoryJob(job);
     },
@@ -3802,6 +3804,7 @@ document.addEventListener("change", (e) => {
   }
   if (e.target.id === "date" && v && e.target.validity.valid) return go("calendar/" + v);
   if (!k || busy) return;
+  if (k === "sort_inbox") return updateAgent({sort_inbox:v === "agent"});
   if (k === "access" || k === "browser") return updateAgent({ [k]: v });
   if (k.startsWith("status-")) return changeStatus(task(k.slice(7)), v);
   if (k === "kind") return update(t, {}, { kind: v, manual_kind: true });

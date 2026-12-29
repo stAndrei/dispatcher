@@ -22,8 +22,9 @@ impl Reader {
         }
     }
 
-    async fn page(&self, payload: Payload) -> Result<()> {
+    async fn page(&self, mut payload: Payload) -> Result<()> {
         let app = &self.app;
+        payload.sort(app, true).await?;
         let mut live = app.live.lock().await;
         app.refresh("live", &mut live)?;
         let mut slot = app.history.batch.job.lock().unwrap();
@@ -100,6 +101,7 @@ impl Reader {
                     expected.as_deref(),
                     |page| self.page(Payload::Chat(Box::new(page))),
                     |until| self.waiting(until),
+                    app.agent.settings().sort_inbox,
                 )
                 .await
             }

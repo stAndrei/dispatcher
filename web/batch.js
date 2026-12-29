@@ -111,7 +111,7 @@ function issues(row) {
 // Only the user's choices survive a minimized preview. The server owns both
 // the records and the job. Never persist candidate titles or mail in the page.
 let selection;
-export function batchPanel({sources, batchId, onBatch, apiRequest, envelope, get, show,
+export function batchPanel({sources, batchId, sortInbox, onBatch, apiRequest, envelope, get, show,
   active, signal, leave, start, waiting, announce, progress, days, refreshLocal}) {
   const field = name => get("batch-" + name);
   const call = (action, args) => apiRequest("history/batch", {...envelope, action, ...args}, signal);
@@ -158,9 +158,11 @@ export function batchPanel({sources, batchId, onBatch, apiRequest, envelope, get
       read.disabled = !picked.size || check.disabled;
       const all = profilesNow.every(s => !s.configured || picked.has(s.key));
       read.textContent = previewOnly ? "Предпросмотр" : all || !picked.size ? "Загрузить все" : "Загрузить выбранные · " + picked.size;
-      if (field("effect")) field("effect").textContent = previewOnly ?
-        "Сначала вы увидите список. Сохранение только после подтверждения." :
-        "Дела сразу появятся во входящих, встречи — в календаре. Агенты не запустятся.";
+      const effect = previewOnly ? "Сначала вы увидите список. Сохранение только после подтверждения." :
+        "Дела сразу появятся во входящих, встречи — в календаре.";
+      const analyze = sortInbox && [...picked].some(key => key !== "calendar");
+      if (field("effect")) field("effect").textContent = effect + (analyze ?
+        " Входящие разберёт Codex. Запросы расходуют лимит модели." : " Агенты не запустятся.");
     };
     const bindRows = () => {
       if (checkingOnly) return;

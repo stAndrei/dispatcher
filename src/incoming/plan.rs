@@ -9,11 +9,17 @@ pub(super) fn suggest(
     today: NaiveDate,
 ) {
     let text = super::intent::prose(source);
-    let words: Vec<_> = text
+    let tokens: Vec<_> = text
         .split_whitespace()
-        .map(|s| s.trim_matches(|c: char| !(c.is_alphanumeric() || c == '@')))
-        .filter(|s| !s.is_empty())
+        .map(|s| {
+            (
+                s.trim_matches(|c: char| !(c.is_alphanumeric() || c == '@')),
+                s,
+            )
+        })
+        .filter(|(word, _)| !word.is_empty())
         .collect();
+    let words: Vec<_> = tokens.iter().map(|(word, _)| *word).collect();
     task.details.star = words.iter().enumerate().any(|(i, word)| {
         matches!(
             *word,
@@ -26,8 +32,12 @@ pub(super) fn suggest(
                 | "критично"
                 | "блокер"
                 | "asap"
-        ) && !words[..i].ends_with(&["не"])
-            && !matches!(words.get(i + 1), Some(&"не" | &"снят"))
+        ) && !tokens[i].1.contains('?')
+            && !words[..i].ends_with(&["не"])
+            && !matches!(words.get(i + 1), Some(&"не" | &"снят" | &"ли"))
+            && !words[i.saturating_sub(4)..i]
+                .iter()
+                .any(|w| matches!(*w, "насколько" | "сколь" | "как"))
     });
     let sent = created
         .with_timezone(&FixedOffset::east_opt(10800).unwrap())
@@ -269,6 +279,11 @@ mod tests {
         for message in [
             "Не срочно, спасибо!",
             "Это не важно",
+            "А насколько критично перенести встречу? Сегодня последний день.",
+            "Насколько это для тебя важно?",
+            "Срочно ли менять дату?",
+            "Как срочно нужен ответ?",
+            "Это критично?",
             "В отпуске до 25.12",
             "До завтра!",
             "Сегодня отправил отчёт",

@@ -1,11 +1,12 @@
 //! Local, opt-in polling. No writes to the external service. A positive
 //! observation must survive another independent read and an unchanged card.
 use super::*;
-use crate::incoming::proof;
+use crate::incoming::{decision, proof};
 use axum::{Router, routing::post};
 use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
+use std::collections::HashSet;
 
 const FAILURE: Error = (
     StatusCode::INTERNAL_SERVER_ERROR,
@@ -21,7 +22,7 @@ const BUSY: Error = (
 #[derive(Default)]
 pub(super) struct Runtime {
     state: Mutex<Local>,
-    changed: tokio::sync::Notify,
+    pub(super) changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -191,11 +192,36 @@ async fn configure(State(app): State<App>, Json(req): Json<Update>) -> Result<Js
     cfg.status(&app)
 }
 
-fn eligible(app: &App, live: &Data, t: &Task, cfg: &Watch) -> bool {
+// Drafts and queued work can change independently of the journal revision.
+// Rebuild this set under the live lock before accepting any model verdict.
+fn decision_cards(app: &App, live: &Data, cfg: &Watch, uid: &str) -> Result<HashSet<String>> {
+    if !cfg.close_replies
+        || !app.agent.settings().sort_inbox
+        || (live.owner != "local" && live.owner != uid)
+    {
+        return Ok(HashSet::new());
+    }
+    let label = incoming::label().ok_or(STALE)?;
+    let skip = triage::protected_work(app, live, uid)?;
+    Ok(live
+        .tasks
+        .iter()
+        .filter(|t| {
+            !skip.contains(&t.id)
+                && triage::from_chat(t, &cfg.links, &label)
+                && triage::original(t, &["", "reply", "decision"])
+                && decision::candidate(t)
+        })
+        .map(|t| t.id.clone())
+        .collect())
+}
+
+fn eligible(app: &App, live: &Data, t: &Task, cfg: &Watch, decisions: &HashSet<String>) -> bool {
     t.source.starts_with(&cfg.links)
         && !t.events.iter().any(|s| s.starts_with("Автозакрытие ·"))
         && proof::allowed(t)
         && (cfg.close_withdrawn
+            || decisions.contains(&t.id)
             || (cfg.close_replies && t.details.kind == "reply" && proof::automatic(t)))
         && !app.chats.busy("live", t)
         && !live
@@ -224,36 +250,52 @@ async fn scan(
     } else {
         let since = cfg.cursor.saturating_sub(120).clamp(now - 86400, now);
         let since = DateTime::from_timestamp(since, 0).ok_or(STALE)?;
-        (now, incoming::since_time(since, Some(&uid)).await?)
+        (
+            now,
+            incoming::since_time(since, Some(&uid), app.agent.settings().sort_inbox).await?,
+        )
     };
     if batch.deferred {
         return Err(upstream(
             "Источник запросил паузу дольше пяти минут. Повторите попытку позже.",
         ));
     }
+    if batch.continuation.is_none() {
+        sorting::chat(app, &mut batch, false).await?;
+    }
     let mut verified = Vec::new();
     if !batch.partial {
         let candidates = {
             let live = context.current(app).await?;
+            let decisions = decision_cards(app, &live, &cfg, &uid)?;
             let local = runtime.state.lock().unwrap();
             let mut cards = live
                 .tasks
                 .iter()
-                .filter(|t| eligible(app, &live, t, &cfg))
+                .filter(|t| eligible(app, &live, t, &cfg, &decisions))
                 .collect::<Vec<_>>();
             if !cards.is_empty() {
                 let index = local.offset % cards.len();
                 cards.rotate_left(index);
                 cards.sort_by_key(|t| !local.pending.contains_key(&t.id));
             }
-            cards.into_iter().take(2).cloned().collect::<Vec<_>>()
+            cards
+                .into_iter()
+                .take(2)
+                .map(|t| (t.clone(), decisions.contains(&t.id)))
+                .collect::<Vec<_>>()
         };
-        for t in candidates {
-            if let Some(ev) = incoming::evidence(app, &t).await?
+        for (t, check_decision) in candidates {
+            let proof = if check_decision {
+                decision::evidence(app, &t, &batch.direct).await?
+            } else {
+                incoming::evidence(app, &t).await?
+            };
+            if let Some(ev) = proof
                 && if ev.withdrawn {
                     cfg.close_withdrawn
                 } else {
-                    cfg.close_replies && proof::automatic(&t)
+                    cfg.close_replies && (check_decision || proof::automatic(&t))
                 }
             {
                 verified.push((t, ev));
@@ -295,10 +337,17 @@ async fn scan(
     let added = items.tasks.len();
     next.tasks.splice(..0, items.tasks);
     let mut closed = 0;
+    let decisions = if verified.is_empty() {
+        HashSet::new()
+    } else {
+        decision_cards(app, &live, &cfg, &uid)?
+    };
     let mut state = runtime.state.lock().unwrap();
     let mut pending = HashMap::new();
     for (card, ev) in verified {
-        if !eligible(app, &live, &card, &cfg) {
+        if !eligible(app, &live, &card, &cfg, &decisions)
+            || (!ev.withdrawn && !proof::automatic(&card) && !decisions.contains(&card.id))
+        {
             continue;
         }
         if state

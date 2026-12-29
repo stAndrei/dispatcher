@@ -71,7 +71,7 @@ function extraFiles(files) {
 }
 
 export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVersion, rev,
-  label, trackerLabel, finish, tracker, settings, setup, sources, batchId, onBatch}) {
+  label, trackerLabel, finish, tracker, settings, setup, sources, batchId, onBatch, sortInbox}) {
   modal(setup ? "Настройка Диспетчера" : "Загрузка истории",
     '<section id="welcome"><nav id="welcome-nav" aria-label="Шаги настройки" hidden></nav><div id="welcome-stage"></div><p id="welcome-message" role="status"></p></section>',
     '<div id="welcome-actions"></div>');
@@ -100,7 +100,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
   let timer, attempts = 0, paused = "";
   let chatRequest, detached = false, extrasOpen = false;
 
-  const batch = sources && batchPanel({sources, onBatch(job) {
+  const batch = sources && batchPanel({sources, sortInbox, onBatch(job) {
     batchId = job?.id;
     onBatch(job);
   }, apiRequest, envelope, get, show, refreshLocal:!!setup,
@@ -184,7 +184,7 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
     show(`${setup ? "" : progress(0)}
       ${batch ? batch.panel() + periodsMarkup + batch.options() + other : `
       <h3 tabindex="-1">С чего начнём?</h3>
-      <p>Соберите дела в одном журнале. Если у вас есть прежний журнал, начните с файла. Сначала вы увидите, что можно добавить. Агенты не запустятся.</p>`}
+      <p>Соберите дела в одном журнале. Если у вас есть прежний журнал, начните с файла. Сначала вы увидите, что можно добавить.</p>`}
       <div class="welcome-sources" role="group" aria-label="Откуда загрузить историю">
         ${choice("chat", "MessagesSquare", "Из переписки")}
         ${choice("journal", "FileText", "Из файла")}
@@ -337,10 +337,10 @@ export function welcome({modal, dismiss, toast, apiRequest, journalKey, agentVer
       <p>${esc(label)} · <bdi>${esc(account)}</bdi></p>
       <div class="welcome-source welcome-watch">
         <strong>Фоновый сбор каждые 45 секунд</strong>
-        <small>Пока Диспетчер работает в режиме действий, новые упоминания и личные сообщения попадут во «Входящие». Учётная запись закрепится за этим журналом. Сообщения не отправляются.</small>
+        <small>В режиме действий Диспетчер проверяет упоминания и личные сообщения. Учётная запись закрепится за этим журналом. Сообщения не отправляются.</small>
         ${toggle("close-replies", "Закрывать дела после моего ответа", incoming.close_replies)}
         ${toggle("close-withdrawn", "Закрывать отозванные обращения", incoming.close_withdrawn)}
-        <small>Дело закроется только после двух совпавших проверок полной ветки. Для ответа нужен сохранённый черновик или указанная в деле ссылка.</small>
+        <small>Дело закроется после двух совпавших проверок. ${sortInbox ? "Codex сверит ваш ответ с вопросом в ветке или личном диалоге. Если вы обещали что-то сделать, дело останется открытым." : "Для ответа нужен сохранённый черновик или ссылка из дела. Сверку решений без черновика можно включить в настройке «Разбор входящих»."}</small>
       </div>`,
       button("back", "Назад", "ArrowLeft", "quiet") + button("enable", "Подтвердить и включить", "Play", "primary"));
     get("back").onclick = () => renderConnection(incoming);

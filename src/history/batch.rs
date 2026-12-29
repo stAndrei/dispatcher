@@ -148,6 +148,7 @@ pub(crate) fn settings_changed(app: &App) {
     let runtime = &app.history.batch;
     runtime.job.lock().unwrap().take();
     runtime.changed.notify_waiters();
+    app.history.polling.changed.notify_waiters();
 }
 
 enum Payload {
@@ -155,6 +156,20 @@ enum Payload {
     Mail(mail::Batch),
     Tracker(Arc<tracker::Batch>),
     Calendar(calendar::Batch),
+}
+
+impl Payload {
+    async fn sort(&mut self, app: &App, direct: bool) -> Result<()> {
+        match self {
+            Self::Chat(batch) => super::sorting::chat(app, batch, direct).await,
+            Self::Mail(batch) => super::sorting::headers(app, &mut batch.tasks, true).await,
+            Self::Tracker(batch) => {
+                let batch = Arc::get_mut(batch).ok_or(STALE)?;
+                super::sorting::headers(app, &mut batch.tasks, false).await
+            }
+            Self::Calendar(_) => Ok(()),
+        }
+    }
 }
 
 struct Row {
@@ -509,7 +524,10 @@ async fn read(
             let expected = incoming::binding(app)?;
             let batch = match resume {
                 Some(cursor) => cursor.resume(expected.as_deref()).await?,
-                None => incoming::load(days, expected.as_deref()).await?,
+                None => {
+                    incoming::load(days, expected.as_deref(), app.agent.settings().sort_inbox)
+                        .await?
+                }
             };
             Ok(Payload::Chat(Box::new(batch)))
         }
@@ -574,6 +592,10 @@ async fn work(app: App, id: String, generation: u64, key: Source, mut attempts: 
         let result = tokio::time::timeout(Duration::from_secs(150), read(&app, key, days, cursor))
             .await
             .unwrap_or_else(|_| Err(upstream("Источник не ответил вовремя. Повторите позже.")));
+        let result = match result {
+            Ok(mut payload) => payload.sort(&app, false).await.map(|_| payload),
+            Err(error) => Err(error),
+        };
         let live = app.live.lock().await;
         let mut slot = app.history.batch.job.lock().unwrap();
         let Some(job) = slot
@@ -843,6 +865,8 @@ fn adopt(
     }
     row.finish(Ok(Payload::Chat(Box::new(incoming::Batch {
         tasks: snap.items.tasks,
+        context: Default::default(),
+        direct: Default::default(),
         uid,
         partial: meta.partial,
         deferred: meta.deferred,

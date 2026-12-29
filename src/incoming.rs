@@ -1,6 +1,7 @@
 //! Read-only message source. The local profile is the only source
 //! of the executable, arguments and permalink prefix. Polling requires explicit consent.
 pub(crate) mod confirm;
+pub(crate) mod decision;
 mod intent;
 mod obligations;
 pub(crate) use obligations::legacy_intent;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::PathBuf,
     process::Stdio,
@@ -111,6 +112,9 @@ pub fn label() -> Option<String> {
 
 pub struct Batch {
     pub tasks: Vec<Task>,
+    // Ephemeral input for the classifier. Never serialize it into a task.
+    pub context: HashMap<String, Vec<(bool, String)>>,
+    pub direct: HashSet<String>,
     pub partial: bool,
     pub account: String,
     pub uid: String,
@@ -481,21 +485,28 @@ impl Scan {
                 if row["type"] != "direct" || row["is_archived"] == true {
                     continue;
                 }
-                if timestamp(row, "last_post_at").is_some_and(|t| t < self.since) {
-                    older = true;
-                    continue;
-                }
                 let id = field(row, "id");
                 if !valid_id(id) {
                     self.partial = true;
                     continue;
                 }
-                if self.channels.insert(id.into()) {
+                let new = self.channels.insert(id.into());
+                if timestamp(row, "last_post_at").is_some_and(|t| t < self.since) {
+                    older = true;
+                } else if new {
                     self.pages
                         .push_back(("get_channel_posts", json!({"channel":id,"limit":30})));
                 }
             } else {
                 older |= timestamp(row, "create_at").is_some_and(|t| t < self.since);
+                if self.context.sort_inbox
+                    && tool == "search_posts"
+                    && self.channels.contains(field(row, "channel_id"))
+                {
+                    // The DM page has the surrounding messages, including
+                    // unmentioned owner replies missing from search results.
+                    continue;
+                }
                 if self
                     .consider(row, users, tool == "get_channel_posts")
                     .is_none()
@@ -503,6 +514,9 @@ impl Scan {
                     self.partial = true;
                 }
             }
+        }
+        if self.context.sort_inbox && tool == "get_channel_posts" {
+            self.direct_context(field(&args, "channel"), rows, users, &page);
         }
         // The connector orders pages newest first. Keep paging mentions
         // alongside direct dialogs instead of exhausting a single long chat.
@@ -629,8 +643,8 @@ async fn conversation(app: &App, url: &str) -> Result<Option<Conversation>> {
     .map_err(|_| upstream(ACCESS))?
 }
 
-pub async fn load(days: u8, expected: Option<&str>) -> Result<Batch> {
-    since_time(period(days)?, expected).await
+pub async fn load(days: u8, expected: Option<&str>, sort_inbox: bool) -> Result<Batch> {
+    since_time(period(days)?, expected, sort_inbox).await
 }
 
 fn period(days: u8) -> Result<DateTime<Utc>> {
@@ -648,22 +662,32 @@ fn period(days: u8) -> Result<DateTime<Utc>> {
     };
     Ok(since)
 }
-pub(crate) async fn since_time(since: DateTime<Utc>, expected: Option<&str>) -> Result<Batch> {
+pub(crate) async fn since_time(
+    since: DateTime<Utc>,
+    expected: Option<&str>,
+    sort_inbox: bool,
+) -> Result<Batch> {
     let p = profile().ok_or_else(|| upstream(PROFILE))?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let Session { peer, uid, account } = timeout_at(deadline, Session::open(&p, expected))
         .await
         .map_err(|_| upstream(TIMEOUT))??;
-    let scan = new_scan(p, uid, &account, since)?;
+    let scan = new_scan(p, uid, &account, since, sort_inbox)?;
     collect(scan, peer, account, deadline).await
 }
 
-fn new_scan(p: Profile, uid: String, account: &str, since: DateTime<Utc>) -> Result<Scan> {
+fn new_scan(
+    p: Profile,
+    uid: String,
+    account: &str,
+    since: DateTime<Utc>,
+    sort_inbox: bool,
+) -> Result<Scan> {
     let after = since
         .date_naive()
         .pred_opt()
         .ok_or_else(|| upstream(FORMAT))?;
-    let scan = Scan {
+    let mut scan = Scan {
         context: Default::default(),
         profile: p,
         uid,
@@ -682,6 +706,11 @@ fn new_scan(p: Profile, uid: String, account: &str, since: DateTime<Utc>) -> Res
         found: Vec::new(),
         partial: false,
     };
+    scan.context.sort_inbox = sort_inbox;
+    scan.context.keep_review = sort_inbox;
+    if sort_inbox {
+        scan.pages.swap(0, 1);
+    }
     Ok(scan)
 }
 
@@ -693,6 +722,7 @@ pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
     expected: Option<&str>,
     mut save: impl FnMut(Batch) -> F,
     mut waiting: impl FnMut(Option<Instant>),
+    sort_inbox: bool,
 ) -> Result<bool> {
     let since = period(days)?;
     let p = profile().ok_or_else(|| upstream(PROFILE))?;
@@ -714,7 +744,7 @@ pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
                             return Err((axum::http::StatusCode::CONFLICT, CHANGED));
                         }
                     } else {
-                        let mut next = new_scan(p.clone(), uid, &account, since)?;
+                        let mut next = new_scan(p.clone(), uid, &account, since, sort_inbox)?;
                         next.context.keep_review = true;
                         scan = Some(next);
                     }
@@ -746,6 +776,8 @@ pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
                             return Err(upstream(PROFILE));
                         }
                         save(Batch {
+                            context: std::mem::take(&mut s.context.messages),
+                            direct: s.channels.clone(),
                             tasks: s.found[first..]
                                 .iter()
                                 .map(|(_, task)| task.clone())
@@ -884,11 +916,13 @@ async fn collect(
     let uid = scan.uid.clone();
     let partial = scan.partial || !scan.pages.is_empty();
     let deferred = pause > Duration::from_secs(300);
-    let (tasks, continuation) =
+    let direct = scan.channels.clone();
+    let (tasks, context, continuation) =
         if !deferred && !scan.pages.is_empty() && scan.found.len() < CARD_LIMIT {
             let tasks = scan.found.iter().map(|(_, t)| t.clone()).collect();
             (
                 tasks,
+                scan.context.messages.clone(),
                 Some(Continuation {
                     scan,
                     ready: Instant::now() + pause,
@@ -896,10 +930,16 @@ async fn collect(
                 }),
             )
         } else {
-            (scan.found.into_iter().map(|(_, t)| t).collect(), None)
+            (
+                scan.found.into_iter().map(|(_, t)| t).collect(),
+                scan.context.messages,
+                None,
+            )
         };
     Ok(Batch {
         tasks,
+        context,
+        direct,
         account,
         uid,
         partial,

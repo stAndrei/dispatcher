@@ -41,6 +41,8 @@ pub struct Settings {
     pub access: Access,
     pub provider: Provider,
     pub browser: Browser,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sort_inbox: bool,
 
     pub(crate) version: u64,
 }

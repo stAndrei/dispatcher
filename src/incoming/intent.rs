@@ -302,6 +302,16 @@ fn without_time<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
 }
 
 pub(crate) fn classify(text: &str, login: &str, mine: bool, direct: bool) -> Intent {
+    classify_message(text, login, mine, direct, false)
+}
+
+pub(super) fn classify_message(
+    text: &str,
+    login: &str,
+    mine: bool,
+    direct: bool,
+    sort_inbox: bool,
+) -> Intent {
     let login = login.to_lowercase();
     let mut addressed = direct || mine;
     let mut answer = Noise;
@@ -347,10 +357,16 @@ pub(crate) fn classify(text: &str, login: &str, mine: bool, direct: bool) -> Int
             ["мне", "нужен" | "нужна" | "нужны", ..] => &part[1..],
             _ => part,
         };
-        match clause(without_time(part), mine, sentence.ends_with('?')) {
+        let part = without_time(part);
+        match clause(part, mine, sentence.ends_with('?')) {
             Request => return Request,
             i @ (Promise | Waiting) => answer = i,
             Review if answer == Noise => answer = Review,
+            // The agent can recognise an implicit request. Keep the same
+            // addressing and quotation boundaries as the local classifier.
+            Noise if sort_inbox && !mine && answer == Noise && !social(part) && subject(part) => {
+                answer = Review
+            }
             _ => {}
         }
     }

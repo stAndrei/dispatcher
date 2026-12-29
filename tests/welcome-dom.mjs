@@ -69,6 +69,16 @@ await runDOM([], async ({$, launch, until, active, click, posts, profile, api, r
   await until(() => !$("#modal").open, "закрытия трекера");
   assert.ok(posts.every(p => p.path === "/api/welcome"));
   console.log("Настройки и трекер доступны из мастера без автоматического импорта.");
+  const sorting = '[data-select="sort_inbox"]';
+  assert.equal($(sorting).value, "local");
+  for (const choice of ["agent", "local"]) {
+    $(sorting).value = choice;
+    $(sorting).dispatchEvent(new Event("change", {bubbles:true}));
+    await until(async () => !document.body.classList.contains("busy") &&
+      !!(await api()).agent.settings.sort_inbox === (choice === "agent"), "сохранения режима разбора");
+    assert.equal($(sorting).value, choice);
+  }
+  assert.deepEqual(posts.filter(p=>p.path==="/api/agent").map(p=>p.body.sort_inbox),[true,false]);
 
   click("[data-do=welcome]");
   await previewFile();

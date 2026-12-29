@@ -382,11 +382,13 @@ async fn prepare(app: &App, raw: Value) -> Result<Json<Value>> {
                 }
                 profile = batch::chat_profile();
                 let expected = incoming::binding(app)?;
-                let batch = if let Some(days) = req.days {
-                    incoming::load(days, expected.as_deref()).await?
+                let mut batch = if let Some(days) = req.days {
+                    incoming::load(days, expected.as_deref(), app.agent.settings().sort_inbox)
+                        .await?
                 } else {
                     resume_preview(app, &req, expected.as_deref()).await?
                 };
+                sorting::chat(app, &mut batch, false).await?;
                 deferred = batch.deferred;
                 continuation = batch.continuation;
                 (
@@ -611,6 +613,7 @@ fn commit_incoming(app: &App, current: &mut Data, mut next: Data, uid: &str) -> 
 pub(crate) mod batch;
 mod relations;
 mod reviewed;
+pub(crate) mod sorting;
 pub(crate) mod triage;
 mod watcher;
 pub(crate) use watcher::{routes, watch};

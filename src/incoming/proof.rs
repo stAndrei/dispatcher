@@ -10,6 +10,23 @@ pub(crate) struct Evidence {
     conversation: u64,
 }
 
+pub(super) fn decision(posts: &[&Value], answer: &Value, prefix: &str) -> Option<Evidence> {
+    let mut hash = DefaultHasher::new();
+    posts.hash(&mut hash);
+    let time = DateTime::parse_from_rfc3339(field(answer, "create_at"))
+        .ok()?
+        .with_timezone(&FixedOffset::east_opt(10800)?);
+    Some(Evidence {
+        citation: format!(
+            "Владелец ответил и решил вопрос {} МСК. {prefix}{}",
+            time.format("%d.%m.%Y в %H:%M"),
+            field(answer, "id")
+        ),
+        conversation: hash.finish(),
+        withdrawn: false,
+    })
+}
+
 // Keep only a change detector for the second read. Do not cache chat content.
 fn fingerprint(thread: &Value) -> u64 {
     let mut hash = DefaultHasher::new();
@@ -45,7 +62,7 @@ pub(super) fn inspect(
     proof(t, owner, login, thread, prefix)
 }
 
-fn plain(post: &Value) -> bool {
+pub(super) fn plain(post: &Value) -> bool {
     ["type", "edit_at", "delete_at"]
         .iter()
         .all(|key| post[*key].is_null() || post[*key] == "")
@@ -58,14 +75,9 @@ fn plain(post: &Value) -> bool {
             .all(|key| post[key].is_null() || post[key].as_array().is_some_and(Vec::is_empty))
 }
 
-// Both kinds of completion need an intact conversation, in order, tied to
-// the original request. A search hit or an isolated reply is not enough.
-fn complete<'a>(thread: &'a Value, t: &Task, id: &str, owner: &str) -> Option<&'a [Value]> {
-    let root = &thread["root_post"];
+pub(super) fn origin(root: &Value, users: &Value, t: &Task, id: &str, owner: &str) -> Option<()> {
     let author = field(root, "author_id");
     let message = field(root, "message").trim();
-    let replies = thread["posts"].as_array()?;
-    // Some sources return a cursor even when all replies are present.
     if root["id"] != id
         || !field(root, "root_id").is_empty()
         || !plain(root)
@@ -75,15 +87,10 @@ fn complete<'a>(thread: &'a Value, t: &Task, id: &str, owner: &str) -> Option<&'
         || message.chars().count() > 280
         || !crate::chat::changes::safe_patch(message)
         || (message != t.excerpt.trim() && summary(message) != t.excerpt.trim())
-        || root["reply_count"].as_u64()? != replies.len() as u64
-        || !field(thread, "prev_cursor").is_empty()
     {
         return None;
     }
-    let profile = thread["participants"]
-        .as_array()?
-        .iter()
-        .find(|u| u["id"] == author)?;
+    let profile = users.as_array()?.iter().find(|u| u["id"] == author)?;
     if profile["is_bot"] == true
         || !(field(profile, "username") == t.author.trim_start_matches('@')
             || field(profile, "full_name") == t.author)
@@ -91,6 +98,25 @@ fn complete<'a>(thread: &'a Value, t: &Task, id: &str, owner: &str) -> Option<&'
         return None;
     }
 
+    Some(())
+}
+
+// A search hit or an isolated reply is not enough.
+pub(super) fn complete<'a>(
+    thread: &'a Value,
+    t: &Task,
+    id: &str,
+    owner: &str,
+) -> Option<&'a [Value]> {
+    let root = &thread["root_post"];
+    origin(root, &thread["participants"], t, id, owner)?;
+    let replies = thread["posts"].as_array()?;
+    // Some sources return a cursor even when all replies are present.
+    if root["reply_count"].as_u64()? != replies.len() as u64
+        || !field(thread, "prev_cursor").is_empty()
+    {
+        return None;
+    }
     let mut previous = DateTime::parse_from_rfc3339(field(root, "create_at")).ok()?;
     let mut ids = HashSet::from([id]);
     for post in replies {
@@ -169,7 +195,7 @@ fn withdrawn(
     })
 }
 
-fn phrase(text: &str) -> String {
+pub(super) fn phrase(text: &str) -> String {
     text.trim()
         .trim_end_matches(['.', '!'])
         .trim_end()

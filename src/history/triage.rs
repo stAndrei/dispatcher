@@ -49,6 +49,18 @@ enum Action {
 // not draft text, pending messages or agent answers. The live lock protects
 // registrations and writes. Do not take the registry lock inside Store::with.
 fn protected(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
+    let mut ids = protected_work(app, live, uid)?;
+    // Generated notes protect cards during bulk cleanup, but are not an
+    // outstanding obligation when checking an actual answer.
+    app.db.with(|db| {
+        let mut query = db.prepare("SELECT item.key FROM preferences p, json_each(p.body,'$.items') item WHERE p.name='preparation'")?;
+        for id in query.query_map([], |r| r.get::<_,String>(0))? { ids.insert(id?); }
+        Ok(())
+    }).map_err(|_| upstream("Не удалось проверить подготовленные решения."))?;
+    Ok(ids)
+}
+
+pub(super) fn protected_work(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
     let mut ids: HashSet<String> = app.db.with(|db| {
         let mut ids: HashSet<String> = db.prepare(
             "SELECT task_id FROM outbox WHERE owner=?1
@@ -60,8 +72,6 @@ fn protected(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
              UNION ALL SELECT source FROM team_messages WHERE owner=?1
              UNION ALL SELECT target FROM team_messages WHERE owner=?1
              UNION ALL SELECT task_id FROM team_resources WHERE owner=?1
-             UNION ALL SELECT item.key FROM preferences p, json_each(p.body,'$.items') item
-                 WHERE p.name='preparation'
              UNION ALL SELECT json_extract(rule.value,'$.example') FROM preferences p, json_each(p.body,'$.rules') rule
                  WHERE p.name='incoming-templates'"
         )?.query_map([&live.owner], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -98,7 +108,7 @@ fn protected(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
     Ok(ids)
 }
 
-fn from_chat(t: &Task, prefix: &str, label: &str) -> bool {
+pub(super) fn from_chat(t: &Task, prefix: &str, label: &str) -> bool {
     let Some(post) = t.id.strip_prefix("post-") else {
         return false;
     };
@@ -106,24 +116,27 @@ fn from_chat(t: &Task, prefix: &str, label: &str) -> bool {
 }
 
 fn untouched(t: &Task) -> bool {
+    t.events.is_empty() && original(t, &["", "reply"])
+}
+
+pub(super) fn original(t: &Task, kinds: &[&str]) -> bool {
     !t.author.trim().is_empty()
         && !t.excerpt.trim().is_empty()
         && !t.title.trim().is_empty()
         && t.project_id.is_empty()
         && t.code.is_empty()
-        && t.events.is_empty()
         && t.due.is_empty()
         && t.thread.is_empty()
         && t.thread_harness.is_default()
         && t.messages.is_empty()
         && t.reports.is_empty()
         && t.review_index.is_none()
-        && (t.details == Details::default()
-            || t.details
-                == Details {
-                    kind: "reply".into(),
-                    ..Details::default()
-                })
+        && kinds.contains(&t.details.kind.as_str())
+        && t.details
+            == Details {
+                kind: t.details.kind.clone(),
+                ..Details::default()
+            }
 }
 
 pub(crate) async fn command(State(app): State<App>, Json(raw): Json<Value>) -> Result<Json<Value>> {
