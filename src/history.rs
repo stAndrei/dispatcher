@@ -178,6 +178,8 @@ impl Archive {
         }
         let mut ids = HashSet::new();
         for task in &mut items.tasks {
+            // Imported files cannot assign local review or sorting hints.
+            task.chat_review.clear();
             // IDs are also client-side route segments and action arguments.
             if task.id.is_empty()
                 || task.id.len() > 256
@@ -609,5 +611,6 @@ fn commit_incoming(app: &App, current: &mut Data, mut next: Data, uid: &str) -> 
 pub(crate) mod batch;
 mod relations;
 mod reviewed;
+pub(crate) mod triage;
 mod watcher;
 pub(crate) use watcher::{routes, watch};

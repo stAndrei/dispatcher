@@ -5,6 +5,7 @@ import { createAdvice } from "./advice.js";
 import { createCalendar, calendarLinks } from "./calendar.js";
 import { diagnosticButton, showDiagnostics, checkWindows, attachModels } from "./diagnostics.js";
 import { welcome } from "./welcome.js";
+import { isTriage, triageDialog } from "./triage.js";
 import { openDiff } from "./diffview.js";
 import { teamDialog, teamButton } from "./team.js";
 import { trackerDialog } from "./tracker.js";
@@ -15,7 +16,7 @@ import { annotate } from "./annotations.js";
 import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo, continuation, reviewHint } from "./workflow.js";
 import { restoreLayout, measureTurn, draftsFor } from "./retro.js";
 import { closeVoice, openVoice } from "./voice.js";
-import { generalComposer, hubList, timeline, queueCard, moscowField, scheduleTime, workflowSummary } from "./hub.js";
+import { generalComposer, hubList, inboxRole, orderedQueue, timeline, queueCard, moscowField, scheduleTime, workflowSummary } from "./hub.js";
 import { highlightShortcut, searchKeys, shortcut, shortcutHelp, showShortcutHints } from "./shortcuts.js";
 
 const a = (to, text, ic = "", cls = "") => `<a class="${cls}" href="#${esc(to)}">${I(ic)}${text}</a>`;
@@ -49,6 +50,10 @@ const statuses = {
   skip: ["Не моё", "CircleMinus", "neutral"],
 };
 const stat = (s) => badge(statuses[s][0], statuses[s][2], statuses[s][1]);
+function inboxReason(t) {
+  const role = inboxRole(t);
+  return role ? `<div class="row wrap">${badge(esc(role.label), "blue", "MessagesSquare")}<small>${esc(role.reason)}</small></div>` : "";
+}
 const sections = {
   hub: ["Поручения", "Activity"],
   today: ["Сегодня", "Sun"],
@@ -171,6 +176,7 @@ let journalKey,
   calendarDay = day;
 let data,
   tasks = [],
+  triage = [],
   contacts = [],
   page = "today",
   chosen = "",
@@ -238,15 +244,21 @@ const dueKey = (t) => t.due || "z";
 const order = (x, y) =>
   rank(x) - rank(y) || Number(y.star) - Number(x.star) || (x.tier || 3) - (y.tier || 3) ||
   dueKey(x).localeCompare(dueKey(y)) || y.no - x.no;
+function queueContext() {
+  const events = new Map();
+  for (const event of journalEvents) if (!events.has(event.id)) events.set(event.id, event);
+  return {jobs:agentJobs, queued, events, today:day, pending:new Set(interrupted.map(record => record.id))};
+}
 // A suggestion belongs in the day view without accepting a request for the user.
 const plannedInbox = t => mode === "live" && t.s === "inbox" && (t.star || t.due);
-const workQueue = () => tasks.filter(t => eligible(t) && t.kind !== "goal" &&
-  (["mine", "promised", "working"].includes(t.s) || plannedInbox(t))).sort(order);
+const workQueue = () => orderedQueue(tasks.filter(t => eligible(t) && t.kind !== "goal" &&
+  (["mine", "promised", "working"].includes(t.s) || plannedInbox(t))), queueContext());
 const forReview = () => mode === "live" && !workQueue().length
-  ? tasks.filter(t => t.s === "inbox" && eligible(t)).slice(0, 3) : [];
+  ? getQueue("inbox").filter(eligible).slice(0, 3) : [];
 const tasksDay = () => workQueue().filter((t) => t.due && t.due <= day);
 function getQueue(k) {
   if (k === "hub") return tasks.filter(t => eligible(t) || agentJobs.has(t.id) || queued.has(t.id) || needsRecovery(t));
+  if (k === "inbox") return orderedQueue(tasks.filter(t => t.s === "inbox"), queueContext());
   if (k === "today") return workQueue();
   if (k === "closed")
     return tasks
@@ -256,7 +268,6 @@ function getQueue(k) {
     .filter(
       (t) =>
         ({
-          inbox: t.s === "inbox",
           important: t.star && eligible(t),
           waiting: eligible(t) && t.s === "waiting",
           verify: eligible(t) && t.s === "check",
@@ -279,7 +290,8 @@ async function loadDrafts(journal, mode, data, state) {
   const permanent = mode === "demo" || !!(state?.settings.access === "actions" && owner);
   const id = JSON.stringify([journal, mode, owner, permanent]);
   const current = sessions.get(id);
-  const incoming = mode === "live" && permanent && data.tasks.some(t => t.id.startsWith("post-") && !task(t.id));
+  const incoming = mode === "live" && permanent &&
+    data.tasks.some(t => t.id.startsWith("post-") && !isTriage(t) && !task(t.id));
   if (incoming && current?.unsaved()) await current.flush();
   if (!current || (!current.unsaved() && (current !== drafts || !current.loaded || incoming))) {
     const store = await draftsFor({
@@ -358,6 +370,9 @@ function hydrate(result) {
       next: t.step,
     };
   });
+  // Keep the original numbering for links, drafts and references to older cards.
+  triage = tasks.filter(isTriage);
+  if (triage.length) tasks = tasks.filter(t => !isTriage(t));
   indexNames();
   contacts = indexPeople();
   taskIndex.clear();
@@ -391,12 +406,12 @@ async function apiRequest(path, body, signal) {
   if (!r.ok) throw Object.assign(Error((await r.text()).slice(0, 250)), { status: r.status });
   return r.status === 204 ? undefined : r.json();
 }
-async function fetchJournal(action, revision = data?.rev) {
+async function fetchJournal(action, revision = data?.rev, signal) {
   const journalMode = mode;
   const result = await apiRequest(journalMode, action && {
     ...action, rev: revision, access: agent?.settings.access, provider: agent?.settings.provider,
     selection_version: ["ask", "verify", "options", "route"].includes(action.action) ? chatSelection.version : undefined,
-  });
+  }, signal);
   if (!action) result.drafts = await loadDrafts(result.journal_key, journalMode, result.data, result.agent);
   return result;
 }
@@ -626,7 +641,7 @@ function rowTask(t) {
         : t.project)
     : t.snooze
       ? "Отложено до " + dateText(t.snooze)
-      : types[t.kind][0] + " · " + (t.s === "waiting" ? personName(t.owner) : tagTier(t));
+      : (inboxRole(t)?.label || types[t.kind][0]) + " · " + (t.s === "waiting" ? personName(t.owner) : tagTier(t));
   return `<div class="taskrow ${chosen === t.id ? "sel" : ""} ${closed ? "done" : ""}">
  ${closed ? I(statuses[t.s][1]) : ib("done:" + t.id, "Circle", "Готово · " + t.title, "round")}
  ${a(openTask(t), `<span class="tcopy"><b>${esc(t.title)}</b><small><span data-chat="${esc(t.id)}">${agentJobs.has(t.id) || needsRecovery(t) || hasSteps(t) ? runLabel(t) + " · " : ""}</span>${esc(line)}</small>${related}</span><span class="end">${closed ? I("ChevronRight") : urgent ? badge(esc(displayDue(t)), "amber", "Clock3") : esc(displayDue(t))}${t.star ? I("Star") : ""}</span>`, "", "tasklink")}</div>`;
@@ -1354,6 +1369,7 @@ function card(t) {
     ${ib("closecard", "X", "Вернуться к списку")}</div>
  <div class="sheetbody" id="sheetbody">
  <h2>${esc(t.title)}</h2>
+ ${inboxReason(t)}
  ${t.project_id ? `<details class="git-workspace" data-panel="git-workspace">
    <summary>${I("GitBranch")}Git · ${esc(t.project_id)}</summary><div id="task-workspace"></div></details>` : ""}
  ${t.subtasks ? link("tree/" + t.id, childProgress(t), "Network") : ""}
@@ -1394,10 +1410,14 @@ function inbox() {
   const tabs = `<nav class="seg" aria-label="Обращения">${a("inbox", "Новые · " + pending.length, "", inboxHistory ? "" : "active")}${a("inbox/history", "Разобранные", "", inboxHistory ? "active" : "")}</nav>`;
   const t = items.find((t) => t.id === part) || items[0];
   const description = t ? (t.excerpt || t.step).trim() : "";
-  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}<div class="row wrap between padrow">${tabs}${historyButton()}</div>${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${statuses[m.s][0]}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
+  const review = mode === "live" ? b("triage", "Разбор переписки · " + triage.filter(t => t.chat_review === "review").length,
+    "MessagesSquare", "smallbtn") : "";
+  return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}
+    <div class="inbox-tools padrow">${tabs}${review ? `<div class="row wrap">${review}${historyButton()}</div>` : ""}</div>
+    ${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${esc(inboxRole(m)?.label || statuses[m.s][0])}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
  <section class="reader">${
    t
-     ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
+     ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${inboxReason(t)}${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
  ${link(openTask(t, "tasks"), "Открыть карточку", "ArrowUpRight")}<div class="row wrap padrow">${t.s === "inbox" ? b("accept:" + t.id, "Взять в работу", "Plus", "primary") + b("assign:" + t.id, "Делегировать", "UserRoundCheck") + b("skip:" + t.id, "Не моё", "CircleMinus") : ""}${t.source?.startsWith("https://") && open(t) ? b("bind:" + t.id, "Связать с делом", "Link2") : ""}</div>`
      : placeholder(inboxHistory ? "Пока нет разобранных обращений" : "Нет новых обращений")
  }</section></div>`;
@@ -1742,11 +1762,8 @@ function watchReply() {
 }
 
 function hubRows() {
-  const events = new Map();
-  for (const event of journalEvents) if (!events.has(event.id)) events.set(event.id, event);
   const fresh = new Set(tasks.filter(unread).map(t => t.id));
-  return hubList(tasks, hubFilter, { chosen, key, team, jobs: agentJobs, queued, events, today:day, unread:t => fresh.has(t.id),
-    pending: new Set(interrupted.map(record => record.id)) });
+  return hubList(tasks, hubFilter, { ...queueContext(), chosen, key, team, unread:t => fresh.has(t.id) });
 }
 
 function hub() {
@@ -2565,6 +2582,41 @@ function routeWork(projects, projectVersion, kickoff) {
   });
 }
 
+function showTriage() {
+  if (mode !== "live" || !agent || busy) return;
+  if (dirty) return toast("Сначала сохраните заметки встречи");
+  const journal = journalKey, owner = data.owner;
+  const current = () => mode === "live" && journalKey === journal && data.owner === owner && !dirty;
+  const snapshot = () => ({rows:triage, writable:allowActions(), configured:!!historyLabel, loading:historyJob?.running,
+    scope:{mode:"live", journal_key:journal, agent_version:agent.settings.version, rev:data.rev}});
+  triageDialog({modal, key, ref, snapshot, apiRequest,
+    async run(work) {
+      if (busy || !current()) throw Error("Сначала обновите журнал.");
+      busy = "triage";
+      document.body.classList.add("busy");
+      try { return await work(); }
+      finally {
+        busy = "";
+        document.body.classList.remove("busy");
+      }
+    },
+    async prepare(scope) {
+      if (drafts?.unsaved()) await drafts.flush();
+      if (!current() || !allowActions() || data.rev !== scope.rev || agent.settings.version !== scope.agent_version)
+        throw Error("Журнал или настройки изменились.");
+      if (!drafts?.loaded || drafts.unsaved()) throw Error("Сначала дождитесь сохранения черновиков.");
+    },
+    async reload(minimum) {
+      const latest = await fetchJournal(undefined, undefined, AbortSignal.timeout(15000));
+      if (!current() || latest.journal_key !== journal || latest.data.owner !== owner ||
+          latest.data.rev < minimum || latest.data.rev < data.rev || !latest.agent) throw Error("Обновите журнал.");
+      if (latest.data.rev !== data.rev) undoItem = null;
+      hydrate(latest);
+      render(true);
+    },
+  });
+}
+
 function showWelcome(step = "history") {
   if (mode !== "live" || !agent || busy) return;
   if (dirty) return toast("Сначала сохраните заметки встречи");
@@ -3343,6 +3395,8 @@ function handle(command, button) {
       return showWelcome(n === "priorities" ? n : "agent");
     case "welcome":
       return showWelcome();
+    case "triage":
+      return showTriage();
     case "tracker":
       return importTracker();
     case "diff":

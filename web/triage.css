@@ -1,0 +1,92 @@
+.inbox-tools, #triage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.inbox-tools .seg {
+  justify-self: start;
+}
+.inbox-tools .btn {
+  flex: 1 1 auto;
+  min-height: 34px;
+}
+#modal:has(#triage) {
+  width: min(94vw, 630px);
+}
+#triage {
+  overflow-wrap: anywhere;
+  font-size: .94rem;
+}
+#triage p {
+  margin: 0;
+}
+#triage .seg {
+  align-items: stretch;
+}
+#triage .seg .btn {
+  flex: 1 1 auto;
+}
+#triage-status:empty {
+  display: none;
+}
+#triage-status:not(.failure) {
+  color: var(--key);
+}
+#triage > p, #triage small, .triage-empty {
+  font-size: .86rem;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.triage-legacy, .triage-summary {
+  display: flex;
+  gap: 8px 14px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--faint);
+}
+.triage-legacy {
+  flex-wrap: wrap;
+  align-items: center;
+}
+.triage-legacy small {
+  flex: 1 1 240px;
+}
+.triage-summary {
+  flex-direction: column;
+}
+#triage-list {
+  max-height: min(48vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#triage article {
+  display: grid;
+  gap: 7px;
+  padding: 12px 4px;
+  border-top: 1px solid var(--line);
+}
+#triage article header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+#triage article header bdi {
+  font-weight: 600;
+}
+#triage article .source {
+  padding: 0 6px;
+  border: none;
+  font-size: .83rem;
+  color: var(--key);
+}
+.triage-empty {
+  padding: 20px 0;
+  text-align: center;
+}
+@media (max-width: 480px) {
+  #triage .btn { padding-inline: 7px; }
+  #triage article .spacer { display: none; }
+  #triage article .btn { flex: 1 1 auto; }
+}

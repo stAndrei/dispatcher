@@ -33,6 +33,9 @@ pub struct Details {
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Task {
+    // Only the chat connector and the explicit review action set this.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub chat_review: String,
     pub project_id: String,
     pub code: String,
     pub details: Details,

@@ -53,6 +53,11 @@ impl Reader {
         page.profile = row.profile;
         page.data = Some(payload);
         let selected = page.select(app, &live, job.account.as_deref())?;
+        let review = selected
+            .tasks
+            .iter()
+            .filter(|t| t.chat_review == "review")
+            .count();
         let count = selected.tasks.len() + selected.meetings.len();
         if count > 0 {
             let mut next = live.clone();
@@ -66,7 +71,8 @@ impl Reader {
                 job.account = account;
             }
         }
-        row.saved += count;
+        row.review += review;
+        row.saved += count - review;
         row.skipped += selected.existing;
         job.expires = Instant::now() + TTL;
         Ok(())
@@ -136,7 +142,11 @@ pub(super) async fn run(app: App, id: String, key: Source, days: u8) {
             Ok(true) => "partial",
             Err((_, message)) => {
                 row.message = Some(message);
-                if row.saved > 0 { "partial" } else { "error" }
+                if row.saved + row.review > 0 {
+                    "partial"
+                } else {
+                    "error"
+                }
             }
         };
     });

@@ -81,6 +81,7 @@ function resultRow(row, selecting) {
     account, pages_read != null && "Прочитано страниц · " + pages_read,
     resume_after > 0 && state === "waiting" && "Продолжу через " + resume_after + " с",
     (added || state === "ready") && (key === "calendar" ? "Новых встреч · " : "Новых дел · ") + added,
+    row.review > 0 && "На разбор · " + row.review,
     existing > 0 && "Уже в журнале · " + existing,
   ].filter(Boolean).join(" · ");
   const selectable = selecting && added > 0 && ["ready","partial","stopped"].includes(state);
@@ -257,14 +258,16 @@ export function batchPanel({sources, batchId, onBatch, apiRequest, envelope, get
     const meetings = job.sources.find(row => row.key === "calendar")?.added || 0;
     const tasks = job.sources.reduce((n,row) => n + row.added, 0) - meetings;
     const partial = job.sources.some(row => row.state !== "ready");
+    const review = job.sources.some(row => row.review > 0);
     const title = partial ? "Загрузка завершена частично" : "Загрузка завершена";
     show(`<h3 tabindex="-1">${title}</h3>
       <p>Добавлено дел · ${tasks} &nbsp; Встреч · ${meetings}</p>
+      ${review ? "<small>Сомнительные сообщения доступны в разделе «Входящие → Разбор переписки».</small>" : ""}
       <div id="welcome-batch-summary">${cards}</div>
       <small>Записи уже сохранены в журнале. Повторная загрузка пропустит совпадения.</small>`,
       button("discard","Новая загрузка","ArrowLeft","quiet") +
-      (meetings ? button("calendar","В календарь","CalendarDays",tasks ? "" : "primary") : "") +
-      (tasks ? button("inbox","Во входящие","Inbox","primary") :
+      (meetings ? button("calendar","В календарь","CalendarDays",tasks || review ? "" : "primary") : "") +
+      (tasks || review ? button("inbox","Во входящие","Inbox","primary") :
         !meetings ? button("close","Готово","Check","primary") : ""));
     for (const target of ["calendar","inbox","close","discard"]) {
       const el = field(target);

@@ -1,6 +1,9 @@
 //! Read-only message source. The local profile is the only source
 //! of the executable, arguments and permalink prefix. Polling requires explicit consent.
 pub(crate) mod confirm;
+mod intent;
+mod obligations;
+pub(crate) use obligations::legacy_intent;
 mod plan;
 pub(crate) mod proof;
 use crate::{App, Result, Task, chat::changes::safe_patch, invalid, platform, upstream};
@@ -232,7 +235,12 @@ impl Peer {
         let history = method == "tools/call"
             && matches!(
                 field(&params, "name"),
-                "whoami" | "find_channels" | "search_posts" | "get_channel_posts" | "list_events"
+                "whoami"
+                    | "find_channels"
+                    | "search_posts"
+                    | "get_channel_posts"
+                    | "get_thread"
+                    | "list_events"
             );
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
@@ -298,7 +306,7 @@ impl Peer {
     }
 }
 
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     (1..=80).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
@@ -339,6 +347,7 @@ fn summary(text: &str) -> String {
 }
 
 struct Scan {
+    context: obligations::Context,
     profile: Profile,
     uid: String,
     pages_read: usize,
@@ -351,7 +360,7 @@ struct Scan {
     partial: bool,
 }
 impl Scan {
-    fn message(&mut self, row: &Value, users: &[Value], mentions: bool) -> Option<()> {
+    fn message(&mut self, row: &Value, users: &[Value], intent: intent::Intent) -> Option<()> {
         let created = timestamp(row, "create_at")?;
         if created > Utc::now().timestamp() + 60 {
             return None;
@@ -359,30 +368,16 @@ impl Scan {
         let id = field(row, "id");
         let from = field(row, "author_id");
         let text = field(row, "message");
-        if created < self.since
-            || !field(row, "delete_at").is_empty()
-            || from == self.uid
-            || text.trim().is_empty()
-            || !field(row, "type").is_empty()
-        {
+        use intent::Intent;
+        if intent == Intent::Noise || intent == Intent::Review && !self.context.keep_review {
             return Some(());
-        }
-        if !valid_id(id) || !valid_id(from) {
-            return None;
         }
         let user = users
             .iter()
             .find(|u| u["id"] == from)
             .unwrap_or(&Value::Null);
-        if user["is_bot"] == true || row["is_bot"] == true {
-            return Some(());
-        }
-        if mentions
-            && !text
-                .split(|c: char| !(c.is_alphanumeric() || "@._-".contains(c)))
-                .any(|s| s.trim_end_matches('.').eq_ignore_ascii_case(&self.mention))
-        {
-            return Some(());
+        if self.found.len() >= CARD_LIMIT {
+            return None;
         }
         if !self.posts.insert(id.into()) {
             return Some(());
@@ -409,11 +404,25 @@ impl Scan {
                 title
             },
             excerpt,
-            step: "Разобрать обращение и решить, что делать дальше.".into(),
+            chat_review: match intent {
+                Intent::Request => "request",
+                Intent::Waiting => "waiting",
+                Intent::Promise => "promise",
+                Intent::Review => "review",
+                Intent::Noise => unreachable!(),
+            }
+            .into(),
+            step: match intent {
+                Intent::Review => "Проверьте по переписке, нужно ли ваше действие.",
+                Intent::Promise => "Выполнить обещание и сообщить о результате.",
+                Intent::Waiting => "Проверить, получен ли обещанный результат от собеседника.",
+                _ => "Выполнить просьбу или уточнить условия у автора.",
+            }
+            .into(),
             ..Task::default()
         };
         let sent = DateTime::parse_from_rfc3339(field(row, "create_at")).ok()?;
-        task.status = 7;
+        task.status = if intent == Intent::Review { 5 } else { 7 };
         task.edited = sent.to_rfc3339();
         let full = field(user, "full_name");
         let display = if full.is_empty() {
@@ -424,15 +433,30 @@ impl Scan {
         if safe_patch(&display) && !display.chars().any(char::is_control) {
             task.author_display = display.trim().chars().take(100).collect();
         }
-        if row["message_truncated"] != true && text.chars().count() <= 280 && safe_patch(text) {
-            plan::suggest(&mut task, sent, crate::model::today());
-            proof::classify(&mut task, self.mention.trim_start_matches('@'));
+        if intent != Intent::Review
+            && row["message_truncated"] != true
+            && text.chars().count() <= 280
+            && safe_patch(text)
+        {
+            plan::suggest(&mut task, text, sent, crate::model::today());
+            if intent == Intent::Request {
+                proof::classify(&mut task, self.mention.trim_start_matches('@'));
+                if task.details.kind.is_empty() && text.trim_end().ends_with('?') {
+                    task.step = "Ответить на вопрос в переписке.".into();
+                }
+            }
         }
         self.found.push((created, task));
         Some(())
     }
 
     fn page(&mut self, tool: &'static str, mut args: Value, page: Value) -> Result<()> {
+        if tool == "get_thread" {
+            if self.thread(&args, &page).is_none() {
+                self.partial = true
+            }
+            return Ok(());
+        }
         self.partial |= page["partial"] == true
             || page["truncated"] == true
             || (page["has_more"] == true && field(&page, "next_cursor").is_empty());
@@ -472,7 +496,10 @@ impl Scan {
                 }
             } else {
                 older |= timestamp(row, "create_at").is_some_and(|t| t < self.since);
-                if self.message(row, users, tool == "search_posts").is_none() {
+                if self
+                    .consider(row, users, tool == "get_channel_posts")
+                    .is_none()
+                {
                     self.partial = true;
                 }
             }
@@ -637,6 +664,7 @@ fn new_scan(p: Profile, uid: String, account: &str, since: DateTime<Utc>) -> Res
         .pred_opt()
         .ok_or_else(|| upstream(FORMAT))?;
     let scan = Scan {
+        context: Default::default(),
         profile: p,
         uid,
         pages_read: 0,
@@ -686,7 +714,9 @@ pub(crate) async fn history_pages<F: Future<Output = Result<()>> + Send>(
                             return Err((axum::http::StatusCode::CONFLICT, CHANGED));
                         }
                     } else {
-                        scan = Some(new_scan(p.clone(), uid, &account, since)?);
+                        let mut next = new_scan(p.clone(), uid, &account, since)?;
+                        next.context.keep_review = true;
+                        scan = Some(next);
                     }
                     verified = true;
                     Ok(())

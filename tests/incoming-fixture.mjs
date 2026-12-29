@@ -35,7 +35,7 @@ function interruptedPage(name,args) {
       appendFileSync(marker,"wait");
       return {error:{code:429,message:"quota",data:{retry_after:1}}};
     }
-    return {result:{structuredContent:{posts:[post("test-"+n,"@reader, ответь",1)],users,
+    return {result:{structuredContent:{posts:[post("test-"+n,"@reader, ответь на вопрос",1)],users,
       next_cursor:n===8 ? "" : String(n+1)}}};
   }
   if(name==="search_posts" && !args.next) {
@@ -61,10 +61,21 @@ function interruptedPage(name,args) {
   }
   assert.equal(name,"get_channel_posts");
   assert.deepEqual(args,{channel:"one",limit:30});
-  return {result:{structuredContent:{posts:[shared,post("direct","Обсудим ошибку 429 и лимит запросов",0)],users}}};
+  return {result:{structuredContent:{posts:[shared,post("direct","Проверь ошибку 429 и лимит запросов",0)],users}}};
 }
 
 function page(name,args) {
+  if (mode==="obligations" && name!=="whoami") {
+    const mock=JSON.parse(readFileSync(file("feed"),"utf8"));
+    if(name==="search_posts") return {posts:mock.mentions||[],users};
+    if(name==="find_channels") return {channels:[{id:"one",type:"direct"}]};
+    if(name==="get_channel_posts") return {posts:mock.posts,users};
+    if(name==="get_thread"){
+      assert.equal(args.limit,30);
+      return {...mock.threads[args.thread_id],participants:[...users,actor("reader")]};
+    }
+    assert.fail("Unexpected operation "+name);
+  }
   if (mode==="watch" && name!=="whoami") {
     const mock=JSON.parse(readFileSync(file("feed"),"utf8"));
     if(name==="search_posts") return {posts:mock.posts,users};
@@ -98,12 +109,12 @@ function page(name,args) {
       if (args.channel==="another") return {posts:null};
       assert.equal(args.channel,"one");
       if (mode==="pages") {
-        if (args.next==="messages") return {posts:[post("older","Прочитай",4)]};
-        return {posts:[shared,post("link","Смотри https://localhost/private"),post("hidden","token"+"=discarded")],
+        if (args.next==="messages") return {posts:[post("older","Прочитай отчёт",4)]};
+        return {posts:[shared,post("link","Проверь ссылку https://localhost/private"),post("hidden","Пришли ключ token"+"=discarded")],
           next_cursor:"messages",users};
       }
-      return {users,posts:[post("latest","Подготовь отчёт",0), shared, post("week","Текст",9),
-        post("month","Текст",22),post("expired","Текст",31)]};
+      return {users,posts:[post("latest","Подготовь отчёт",0), shared, post("week","Согласуй заявку",9),
+        post("month","Назначь встречу",22),post("expired","Текст",31)]};
     default: throw Error("Unexpected tool "+name);
   }
 }

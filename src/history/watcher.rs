@@ -284,7 +284,6 @@ async fn scan(
         return cfg.status(app);
     }
     reviewed::filter(app, &batch.uid, &mut batch.tasks)?;
-    batch.tasks.retain(proof::candidate);
     let mut items = Archive {
         tasks: batch.tasks,
         reviewed_posts: Default::default(),

@@ -164,6 +164,7 @@ struct Row {
     message: Option<&'static str>,
     data: Option<Payload>,
     saved: usize,
+    review: usize,
     skipped: usize,
     retry_at: Option<Instant>,
 }
@@ -185,6 +186,7 @@ impl Row {
             message: (!configured).then_some("Проверьте настройки подключения."),
             data: None,
             saved: 0,
+            review: 0,
             skipped: 0,
             retry_at: None,
         }
@@ -269,6 +271,9 @@ impl Row {
         }
         if self.data.is_none() {
             out["added"] = json!(self.saved);
+            if self.review > 0 {
+                out["review"] = json!(self.review);
+            }
             out["existing"] = json!(self.skipped);
             if let Some(ready) = self.retry_at {
                 out["resume_after"] = json!(
@@ -462,6 +467,16 @@ pub(crate) async fn summary(State(app): State<App>) -> Result<Json<Value>> {
         json!({"journal_key":journal_key(&app),"agent_version":app.agent.settings().version});
     describe(&app, &live, &mut out);
     Ok(Json(out))
+}
+
+pub(super) fn active(app: &App, live: &Data) -> bool {
+    app.history
+        .batch
+        .job
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|j| j.valid(app, live) && j.running())
 }
 
 pub(super) fn reading_chat(app: &App, live: &Data) -> bool {

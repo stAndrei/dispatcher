@@ -45,39 +45,6 @@ pub(super) fn inspect(
     proof(t, owner, login, thread, prefix)
 }
 
-pub(crate) fn candidate(t: &Task) -> bool {
-    let title = t.title.trim();
-    if t.author.trim().is_empty() || title == "Сообщение" || title.starts_with('>') {
-        return false;
-    }
-    let lower = title.to_lowercase();
-    if cancellation(&lower) {
-        return false;
-    }
-    // The short title can lose colons around emoji or cut off a request after
-    // a greeting. Check the original excerpt for words with useful content.
-    let text = t.excerpt.to_lowercase();
-    text.split_whitespace().any(|word| {
-        if word == "[ссылка]" {
-            return false;
-        }
-        let word = if word.starts_with('@') {
-            word.split_once([',', ':']).map_or("", |(_, tail)| tail)
-        } else {
-            word
-        };
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != ':');
-        if word.starts_with(':') && word.ends_with(':') {
-            return false;
-        }
-        let word = word.trim_matches(':');
-        const NOISE: &str = "привет здравствуйте добрый день доброе утро вечер спасибо спс большое \
-            благодарю пожалуйста ок окей ok okay да нет ага понял поняла понятно хорошо отлично \
-            супер принял приняла принято договорились ясно thanks";
-        !word.is_empty() && !NOISE.split_whitespace().any(|w| w == word)
-    })
-}
-
 fn plain(post: &Value) -> bool {
     ["type", "edit_at", "delete_at"]
         .iter()
@@ -212,7 +179,7 @@ fn phrase(text: &str) -> String {
 
 // Only whole statements. Questions, quoted messages, links, partial
 // cancellations and conditional statements cannot close a task.
-fn cancellation(text: &str) -> bool {
+pub(super) fn cancellation(text: &str) -> bool {
     let text = phrase(text);
     let text = text
         .strip_prefix("спасибо, ")

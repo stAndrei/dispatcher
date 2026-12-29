@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { generalComposer, hubList, moscowField, queueCard, scheduleTime, timeline } from "../web/hub.js";
+import { generalComposer, hubList, inboxRole, orderedQueue, moscowField, queueCard, scheduleTime, timeline } from "../web/hub.js";
 import { interruptions } from "../web/workflow.js";
 
 const key = t => "№ " + t.no;
@@ -30,6 +30,108 @@ function dashboard(filter, today = "2026-01-02") {
   });
 }
 const ids = html => Array.from(html.matchAll(/href="#hub\/(\w+)"/g), m => m[1]);
+
+function openList(rows, options = {}) {
+  return hubList(rows, "open", {key, today:"2026-01-02", jobs:new Map(), pending:new Set(),
+    queued:new Map(), events:new Map(), ...options});
+}
+
+test("Открытые учитывают срок, время МСК, приоритет и звезду. Ждущие других и отложенные не вытесняют работу", () => {
+  const rows = [
+    {id:"ordinary"}, {id:"later", due:"2026-01-08"}, {id:"star", star:true},
+    {id:"middle", tier:2}, {id:"high", tier:1}, {id:"highStar", tier:1, star:true},
+    {id:"early", due:"2026-01-03"}, {id:"today", due:"2026-01-02", star:true},
+    {id:"past", due:"2026-01-01"}, {id:"afternoon", due:"2026-01-01", details:{clock:"14:00"}},
+    {id:"morning", due:"2026-01-01", details:{clock:"09:00"}},
+    {id:"waiting", s:"waiting", due:"2025-12-20"},
+    {id:"postponed", snooze:"2026-01-05", due:"2025-12-20"},
+  ].map(t => ({s:"mine", title:t.id, ...t}));
+  assert.deepEqual(ids(openList(rows)), ["morning","afternoon","past","today","highStar","high",
+    "star","middle","early","later","ordinary","waiting"]);
+});
+
+test("При равных сроках принятые дела впереди входящих, после смены статуса подсказка импорта не влияет", () => {
+  const rows = [
+    {id:"other"}, {id:"later", chat_review:"waiting"}, {id:"request", chat_review:"request"},
+    {id:"question", kind:"reply"}, {id:"promised", chat_review:"promise"},
+    {id:"manual", s:"mine", chat_review:"waiting"}, {id:"working", s:"working"},
+    {id:"accepted", s:"promised"}, {id:"urgent", due:"2026-01-02"},
+  ].map(t => ({s:"inbox", title:t.id, ...t}));
+  assert.deepEqual(ids(openList(rows)), ["urgent","manual","working","accepted",
+    "promised","request","question","other","later"]);
+});
+
+test("Входящие сортируются по времени сообщения независимо от страницы. Номера и выбор сохраняются", () => {
+  const rows = [
+    {id:"invalid", no:133, edited:"?"},
+    {id:"older", no:132, edited:"2026-01-02T10:00:00+03:00"},
+    {id:"newer", no:24, edited:"2026-01-02T08:00:00Z"},
+  ].map(t => ({s:"inbox", title:t.id, chat_review:"request", ...t}));
+  const original = structuredClone(rows);
+  for (const batch of [rows, [...rows].reverse()]) {
+    const html = openList(batch, {chosen:"older"});
+    assert.deepEqual(ids(html), ["newer","older","invalid"]);
+    assert.match(html, /href="#hub\/older"[^>]*aria-current="page"[^>]*>\s*<div[^>]*><span class="code">№ 132</);
+  }
+  assert.deepEqual(rows,original);
+});
+
+test("Срочные дела идут после вопросов. Активный агент не поднимает весь проект", () => {
+  const rows = [
+    {id:"first", project:"Г"}, {id:"top", project:"Б", due:"2025-01-01"},
+    {id:"second", project:"Г"}, {id:"queued", project:"В"},
+    {id:"star", project:"А", star:true}, {id:"high", project:"В", tier:1},
+    {id:"today", project:"Б", due:"2026-01-02", details:{clock:"17:30"}},
+    {id:"running", project:"Г"}, {id:"reply", project:"А", details:{fields:{caseQuestion:"Согласовать?"}}},
+  ].map(t => ({s:"mine", title:t.id, ...t}));
+  const html = openList(rows, {jobs:new Map([["running",{}]]), queued:new Map([["queued",{state:"waiting"}]])});
+  assert.deepEqual(ids(html),["reply","top","today","high","star","running","queued","first","second"]);
+  assert.match(html, /<h3>Б<span class="count">2<\/span>/);
+  assert.match(html, /<h3>Г<span class="count">2<\/span>/);
+  assert.match(html, /Просрочено/);
+  assert.match(html, /Сегодня до 17:30/);
+});
+
+test("Общий порядок для поручений, входящих и трёх подсказок дня не зависит от группировки по проектам", () => {
+  const rows = [
+    {id:"later", project:"А", chat_review:"waiting"},
+    {id:"old", project:"Б", chat_review:"request", edited:"2026-01-01T09:00:00Z"},
+    {id:"plain", project:"Б"}, {id:"running", project:"А"},
+    {id:"newer", project:"А", chat_review:"request", edited:"2026-01-02T09:00:00Z"},
+    {id:"promised", project:"В", chat_review:"promise"},
+    {id:"deferred", project:"В", snooze:"forever", star:true},
+  ].map(t => ({s:"inbox", title:t.id, ...t}));
+  const context = {key, today:"2026-01-02", jobs:new Map([["running",{}]]), pending:new Set(),
+    queued:new Map(), events:new Map()};
+  const original = structuredClone(rows);
+  const queue = orderedQueue(rows, context).map(t => t.id);
+  assert.deepEqual(queue, ["running","promised","newer","old","plain","later","deferred"]);
+  assert.deepEqual(ids(openList(rows, context)), queue.slice(0, -1));
+  assert.deepEqual(queue.slice(0,3), ["running","promised","newer"]);
+  assert.deepEqual(rows, original);
+});
+
+test("Подсказка объясняет роль только до принятия решения по входящему", () => {
+  for (const [chat_review, label] of [["promise","Обещал"],["request","Ко мне"],["waiting","Жду ответ"],["kept","Из разбора"]]) {
+    const t = {id:"item", title:"Документ", s:"inbox", chat_review};
+    assert.equal(inboxRole(t).label, label);
+    assert.ok(inboxRole(t).reason.length > 20);
+    assert.ok(openList([t]).includes(label));
+    t.s = "working";
+    assert.equal(inboxRole(t), undefined);
+    assert.ok(!openList([t]).includes(label));
+  }
+  assert.equal(inboxRole({s:"inbox",chat_review:"__proto__"}), undefined);
+});
+
+test("В итогах более свежее завершение остаётся первым независимо от важности и срока", () => {
+  const rows = [
+    {id:"important", edited:"2026-01-01T14:00:00Z", star:true, due:"2025-12-10", tier:1},
+    {id:"recent", edited:"2026-01-02T12:00:00Z"},
+  ].map(t => ({s:"done", title:t.id, ...t}));
+  const html = hubList(rows,"closed",{key,jobs:new Map(),pending:new Set(),queued:new Map(),events:new Map()});
+  assert.deepEqual(ids(html),["recent","important"]);
+});
 
 test("Вопросы из разных проектов и самой карточки впереди остальных дел", () => {
   const html = dashboard("open");

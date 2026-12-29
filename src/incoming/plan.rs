@@ -2,8 +2,13 @@
 use super::Task;
 use chrono::{DateTime, Datelike, Days, FixedOffset, NaiveDate, NaiveTime};
 
-pub(super) fn suggest(task: &mut Task, created: DateTime<FixedOffset>, today: NaiveDate) {
-    let text = task.excerpt.to_lowercase();
+pub(super) fn suggest(
+    task: &mut Task,
+    source: &str,
+    created: DateTime<FixedOffset>,
+    today: NaiveDate,
+) {
+    let text = super::intent::prose(source);
     let words: Vec<_> = text
         .split_whitespace()
         .map(|s| s.trim_matches(|c: char| !(c.is_alphanumeric() || c == '@')))
@@ -218,6 +223,7 @@ mod tests {
         };
         suggest(
             &mut task,
+            message,
             sent,
             NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
         );

@@ -37,7 +37,23 @@ const queuedLabel = item => item.state === "held" ? "Нужна проверка
 const projectName = t => t.project_id || t.project || "Без проекта";
 const caseQuestion = t => t.details?.fields?.caseQuestion?.trim();
 
-function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread, resources, notes }) {
+const roles = new Map([
+  ["promise", {label:"Обещал", reason:"В переписке вы пообещали результат или приняли просьбу."}],
+  ["request", {label:"Ко мне", reason:"В сообщении к вам обратились с просьбой или вопросом."}],
+  ["waiting", {label:"Жду ответ", reason:"Собеседник обещал прислать вам результат."}],
+  ["kept", {label:"Из разбора", reason:"Вы вернули это сообщение во входящие вручную."}],
+]);
+export const inboxRole = t => t.s === "inbox" ? roles.get(t.chat_review) : undefined;
+
+function urgency(t, today) {
+  if (t.s === "waiting" || t.s === "done" || t.s === "skip" || t.snooze > today) return "";
+  if (t.due && t.due < today) return "Просрочено";
+  if (t.due && t.due === today) return "Сегодня" + (t.details?.clock ? " до " + t.details.clock : "");
+  if (t.tier === 1) return "Высокий приоритет";
+  return t.star ? "Важное" : "";
+}
+
+function taskLine({t, state, urgent}, { chosen, key, jobs, queued, pending, events, unread, resources, notes }) {
   const job = jobs.get(t.id);
   const schedule = queued.get(t.id);
   const needsReply = state === "reply";
@@ -55,6 +71,7 @@ function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread
     state === "closed" ? "Готово" : hasSteps(t) ? "Остались шаги" :
     events.get(t.id)?.kind === "answered" ? events.get(t.id).label : t.step || "Открыто";
   const detail = [
+    inboxRole(t)?.label, urgent,
     resources.get(t.id),
     needsReply && projectName(t), job && harnessName(job.chat_selection), (job || needsReply) && schedule && queuedLabel(schedule),
     work?.autopilot && "Автопилот", count, work?.eta && etaText(work.eta,work.historical),
@@ -71,9 +88,63 @@ function taskLine(t, state, { chosen, key, jobs, queued, pending, events, unread
   </a>`;
 }
 
+const requestKinds = new Set(["reply", "access", "decision", "meeting", "assign"]);
+function inboxOrder(t) {
+  // Once a card is accepted its current status supersedes the import hint.
+  if (t.s !== "inbox") return 0;
+  if (t.chat_review === "promise") return 1;
+  if (t.chat_review === "waiting") return 4;
+  return t.chat_review === "request" || requestKinds.has(t.kind) ? 2 : 3;
+}
+
+function openOrder(t, today) {
+  // Follow the day view's urgency, star and tier rules. Split overdue from
+  // today and use the source time for inbox ties, independent of page arrival.
+  const tier = t.tier || 3;
+  const rank = t.s === "waiting" ? 7 : t.due && t.due < today ? -1 :
+    t.due && t.due === today ? 0 : tier;
+  const deadline = t.due ? t.due + "T" + (t.details?.clock || "24:00") : "z";
+  const time = t.s === "inbox" ? Date.parse(t.edited) : NaN;
+  return {rank, star:!!t.star, tier, deadline, inbox:inboxOrder(t),
+    received:Number.isFinite(time) ? time : Number.MIN_SAFE_INTEGER};
+}
+
+function compareOpen(a, b) {
+  return a.rank - b.rank || b.star - a.star || a.tier - b.tier ||
+    a.deadline.localeCompare(b.deadline) || a.inbox - b.inbox || b.received - a.received;
+}
+
+const stateRank = {reply:0, paused:2, running:3, queued:4, open:5, closed:6};
+function queueEntry(t, {jobs, queued, pending, events, today}) {
+  const job = jobs.get(t.id);
+  const stopped = events.get(t.id)?.kind === "stopped";
+  const item = queued.get(t.id);
+  const closed = t.s === "done" || t.s === "skip";
+  const paused = item?.state === "held" || pending.has(t.id) || (!item && !closed && stopped);
+  const deferred = t.snooze && (!today || t.snooze > today);
+  const hidden = !job && !item && !paused && (t.s === "skip" || deferred);
+  const reply = (job?.approval && !job.stopping) || (!closed && !deferred && caseQuestion(t));
+  const state = reply ? "reply" : job ? "running"
+    : paused ? "paused" : item ? "queued" : closed ? "closed" : "open";
+  const urgent = urgency(t, today);
+  const rank = hidden ? 7 : !reply && urgent ? 1 : stateRank[state];
+  return {t, state, item, hidden, urgent, rank, order:state === "open" || rank === 1 ? openOrder(t, today) : null};
+}
+
+function compareEntries(a, b) {
+  return a.rank - b.rank || (a.order && b.order ? compareOpen(a.order, b.order) :
+    a.state === "closed" ? (b.t.edited || "").localeCompare(a.t.edited || "") : 0);
+}
+
+// Other views choose their own subset (including snoozed inbox cards), but
+// use the exact same order as the hub. Never reorder the journal itself.
+export function orderedQueue(tasks, context) {
+  return tasks.map(t => queueEntry(t, context)).sort(compareEntries).map(row => row.t);
+}
+
 // Keep all questions in front, even when the active agents belong to different projects.
 export function hubList(tasks, filter, context) {
-  const { jobs, queued, pending, events, today, unread } = context;
+  const { unread } = context;
   const notes = new Map(), resources = new Map(), byID = new Map(tasks.map(t => [t.id, t]));
   for (const m of context.team?.messages || []) if (!m.read) notes.set(m.to, (notes.get(m.to) || 0) + 1);
   for (const r of context.team?.resources || []) {
@@ -83,36 +154,29 @@ export function hubList(tasks, filter, context) {
   const annotated = {...context, notes, resources};
   const all = [], counts = Object.fromEntries(Object.keys(filters).map(k => [k, 0]));
   for (const t of tasks) {
-    const job = jobs.get(t.id);
-    const stopped = events.get(t.id)?.kind === "stopped";
-    const item = queued.get(t.id);
-    const closed = t.s === "done" || t.s === "skip";
-    const paused = item?.state === "held" || pending.has(t.id) || (!item && !closed && stopped);
-    const deferred = t.snooze && (!today || t.snooze > today);
-    if (!job && !item && !paused && (t.s === "skip" || deferred)) continue;
-    const reply = (job?.approval && !job.stopping) || (!closed && !deferred && caseQuestion(t));
-    const state = reply ? "reply" : job ? "running"
-      : paused ? "paused" : item ? "queued" : closed ? "closed" : "open";
+    const entry = queueEntry(t, context);
+    if (entry.hidden) continue;
+    const {state, item} = entry;
     if (state !== "closed") counts.open++;
     if (state !== "open") counts[state]++;
     if (unread?.(t) || notes.has(t.id)) counts.unread++;
     if (item && state !== "queued" && item.state !== "held") counts.queued++;
     if (state === filter || (filter === "unread" && (unread?.(t) || notes.has(t.id))) || (filter === "open" && state !== "closed") ||
-        (filter === "queued" && item?.state === "waiting")) all.push({ t, state });
+        (filter === "queued" && item?.state === "waiting")) {
+      all.push(entry);
+    }
   }
-  const rank = { reply: 0, paused: 1, running: 2, queued: 3, open: 4, closed: 5 };
-  all.sort((a,b) => rank[a.state] - rank[b.state] ||
-    (a.state === "closed" ? (b.t.edited || "").localeCompare(a.t.edited || "") : 0));
-  const groups = new Map();
-  for (const {t, state} of all) {
-    const project = state === "reply" ? null : projectName(t);
-    if (!groups.has(project)) groups.set(project, []);
-    groups.get(project).push(taskLine(t, state, annotated));
+  // Only group adjacent rows: one active agent must not promote the entire project.
+  const groups = [];
+  for (const entry of all.sort(compareEntries)) {
+    const project = entry.state === "reply" ? null : projectName(entry.t);
+    if (groups.at(-1)?.name !== project) groups.push({name:project, rows:[]});
+    groups.at(-1).rows.push(taskLine(entry, annotated));
   }
   const buttons = Object.entries(filters).map(([k, name]) => `<button type="button" data-do="hub-filter:${k}"
     aria-pressed="${filter === k}" class="hub-filter ${k}">${name} <span>${counts[k]}</span></button>`).join("");
   return `<div class="hub-filters" role="group" aria-label="Состояние дела">${buttons}</div>` +
-    ([...groups].map(([name, rows]) => `<section class="hub-group">
+    (groups.map(({name, rows}) => `<section class="hub-group">
       <h3>${name === null ? "Нужен ответ" : esc(name)}<span class="count">${rows.length}</span></h3>
       ${rows.join("")}</section>`).join("") || `<p class="hub-empty">${filter === "open"
         ? "Открытых дел нет. Задайте вопрос или добавьте поручение." : "По этому фильтру дел нет."}</p>`);

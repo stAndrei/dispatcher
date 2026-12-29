@@ -11,15 +11,10 @@ pub(super) const GUIDE: &str = "Учитывай подтверждённый и
 pub(crate) fn sensitive(value: &str) -> bool {
     let text = value.to_lowercase();
     let compact = text.replace([' ', '\t', '\n', '\r', '"', '\''], "");
-    [
-        "bearer ",
-        "basic ",
-        "private key-----",
-        "glpat-",
-        "sk-proj-",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
+    // Keep the classifier's markers delimited in the compiled program too.
+    // Linkers may otherwise concatenate them with unrelated strings.
+    const MARKERS: &str = "bearer |basic |private key-----|glpat-|sk-proj-";
+    MARKERS.split('|').any(|s| text.contains(s))
         || [
             "token",
             "пароль",
@@ -192,4 +187,18 @@ fn private_imported_values_stay_in_journal_not_in_prompts() {
     );
     assert_eq!(working["история"], json!([["Обычный вопрос", "Ответ"]]));
     assert_eq!(task, original);
+}
+
+#[test]
+fn sensitive_values_match_each_delimited_marker() {
+    for marker in [
+        "Bearer ",
+        "Basic ",
+        "PRIVATE KEY-----",
+        "glpat-",
+        "sk-proj-",
+    ] {
+        assert!(sensitive(&format!("text {marker}sample")));
+    }
+    assert!(!sensitive("A basic-check | two values"));
 }

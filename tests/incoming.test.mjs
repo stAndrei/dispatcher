@@ -58,7 +58,7 @@ test("Страницы упоминаний, диалогов и сообщен�
   const {api,read,preview,confirm}=await setup(t,"pages");
   const p=await preview(7);
   assert.equal(p.partial,false);
-  assert.equal(p.added,4);
+  assert.equal(p.added,3);
   await confirm(p);
   const state=await api();
   const calls=(await read("requests")).trim().split("\n");
@@ -66,7 +66,7 @@ test("Страницы упоминаний, диалогов и сообщен�
   assert.equal(calls.filter(s=>s==="find_channels").length,2);
   assert.equal(calls.filter(s=>s==="get_channel_posts").length,3);
   assert.doesNotMatch(JSON.stringify([p,state]),/discarded|localhost\/private/);
-  assert.ok(state.data.tasks.some(card=>card.id==="post-link" && card.excerpt==="Смотри [ссылка]"));
+  assert.ok(state.data.tasks.some(card=>card.id==="post-link" && card.excerpt==="Проверь ссылку [ссылка]"));
 });
 
 test("Пропуск некорректной ссылки отмечает предпросмотр неполным",async t=>{
@@ -160,7 +160,7 @@ const post=(id,message,ago=0,author_id="sender")=>({
 test("Сегодня, приоритет, срок и типы определяются из обращения без принятия в работу",async t=>{
   const {api,save,preview,confirm}=await setup(t,"watch");
   const posts=[
-    post("urgent","@reader Срочно! Прошу проверить сегодня до 17:00"),
+    post("urgent","@reader Срочно! Прошу проверить отчёт сегодня до 17:00"),
     post("file","@reader пришли ссылку на протокол"),
     post("decision","@reader согласуй поставку"),
     post("access","@reader дай доступ к сайту"),
@@ -174,7 +174,7 @@ test("Сегодня, приоритет, срок и типы определя�
   assert.equal(before.added,6);
   const imported=await confirm(before);
   const {today,data}=await api();
-  assert.deepEqual(imported.planned,[{id:"post-urgent",title:"Срочно! Прошу проверить сегодня до 17:00",due:today,clock:"17:00",star:true}]);
+  assert.deepEqual(imported.planned,[{id:"post-urgent",title:"Срочно! Прошу проверить отчёт сегодня до 17:00",due:today,clock:"17:00",star:true}]);
   const cards=Object.fromEntries(data.tasks.map(card=>[card.id.slice(5),card]));
   assert.equal(cards.urgent.due,today);
   assert.equal(cards.urgent.details.clock,"17:00");
@@ -334,12 +334,12 @@ test("Разобранные сообщения из файла исключаю
   await confirm(again);
   const context={...envelope,rev:(await api()).data.rev};
   assert.equal(context.rev,envelope.rev+1);
-  const legacy={id,message:"@reader рассмотренное обращение",author_id:"sender",create_at:new Date().toISOString()};
-  await save("feed",JSON.stringify({posts:[legacy,post("fresh","@reader новый вопрос")]}));
+  const legacy={id,message:"@reader проверь заявку",author_id:"sender",create_at:new Date().toISOString()};
+  await save("feed",JSON.stringify({posts:[legacy,post("fresh","@reader посмотри отчёт")]}));
   const batch=await preview(7,{rev:context.rev});
   assert.equal(batch.reviewed_skipped,1);
   assert.equal(batch.added,1);
-  assert.equal(batch.examples[0].title,"новый вопрос");
+  assert.equal(batch.examples[0].title,"посмотри отчёт");
   assert.deepEqual(bound(),[]);
   const {verification}=await api("history/check",context);
   await api("history/watch",watchOpts(context,{verification}));
@@ -360,7 +360,7 @@ test("Отметки другого владельца не скрывают с�
   assert.equal((await api()).data.tasks.length,1);
   sqlite("DROP TRIGGER fail_exclusions");
   await confirm(await inspect());
-  await save("feed",JSON.stringify({posts:[post(id,"@reader это новое сообщение")]}));
+  await save("feed",JSON.stringify({posts:[post(id,"@reader проверь договор")]}));
   const current=await preview(7,{rev:(await api()).data.rev});
   assert.equal(current.added,1);
   assert.equal(current.reviewed_skipped,undefined);
