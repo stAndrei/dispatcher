@@ -48,8 +48,8 @@ enum Action {
 // These relations are stored separately from the card. Read only identifiers,
 // not draft text, pending messages or agent answers. The live lock protects
 // registrations and writes. Do not take the registry lock inside Store::with.
-fn protected(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
-    let mut ids = protected_work(app, live, uid)?;
+pub(super) fn protected(app: &App, live: &Data, uid: Option<&str>) -> Result<HashSet<String>> {
+    let mut ids = protected_ids(app, live, uid)?;
     // Generated notes protect cards during bulk cleanup, but are not an
     // outstanding obligation when checking an actual answer.
     app.db.with(|db| {
@@ -61,6 +61,10 @@ fn protected(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
 }
 
 pub(super) fn protected_work(app: &App, live: &Data, uid: &str) -> Result<HashSet<String>> {
+    protected_ids(app, live, Some(uid))
+}
+
+fn protected_ids(app: &App, live: &Data, uid: Option<&str>) -> Result<HashSet<String>> {
     let mut ids: HashSet<String> = app.db.with(|db| {
         let mut ids: HashSet<String> = db.prepare(
             "SELECT task_id FROM outbox WHERE owner=?1
@@ -79,7 +83,7 @@ pub(super) fn protected_work(app: &App, live: &Data, uid: &str) -> Result<HashSe
         for name in drafts.query_map([&live.owner], |r| r.get::<_,String>(0))? {
             // Current keys are JSON arrays; older keys used colon separators.
             for id in name?.split(|c:char| !c.is_ascii_alphanumeric() && !"_-.".contains(c)) {
-                if id.starts_with("post-") {
+                if id.starts_with("post-") || id.starts_with("mail-") {
                     ids.insert(id.to_owned());
                 }
             }
@@ -87,7 +91,9 @@ pub(super) fn protected_work(app: &App, live: &Data, uid: &str) -> Result<HashSe
         Ok(ids)
     }).map_err(|_| upstream("Не удалось проверить связи и черновики в SQLite."))?;
     ids.extend(app.chats.reserved_ids());
-    ids.extend(reviewed::stored(app, uid)?);
+    if let Some(uid) = uid {
+        ids.extend(reviewed::stored(app, uid)?);
+    }
     let mut linked = HashSet::new();
     let mut seen = HashSet::new();
     for t in &live.tasks {
@@ -191,7 +197,7 @@ pub(crate) async fn command(State(app): State<App>, Json(raw): Json<Value>) -> R
             // initial import must not make the message inaccessible.
             (Action::Restore, "noise" | "review") => changes.push((i, "kept", 7)),
             (Action::Hide, "review")
-                if untouched(t) && !protected(&app, &live, &uid)?.contains(&t.id) =>
+                if untouched(t) && !protected(&app, &live, Some(&uid))?.contains(&t.id) =>
             {
                 changes.push((i, "noise", 5))
             }
@@ -211,7 +217,7 @@ pub(crate) async fn command(State(app): State<App>, Json(raw): Json<Value>) -> R
             profile,
         )
             .hash(&mut digest);
-        let skip = protected(&app, &live, &uid)?;
+        let skip = protected(&app, &live, Some(&uid))?;
         let (mut review, mut noise, mut kept) = (0, 0, 0);
         for (i, t) in live.tasks.iter().enumerate() {
             if t.status != 7

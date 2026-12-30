@@ -194,6 +194,8 @@ let filter = "all",
   grouped = false,
   custom = [],
   visibleCols = readPrefs("columns", ["owner", "due"]);
+const searches = {tasks:{}, hub:{}, inbox:{}};
+const searchList = () => tablePage() ? "tasks" : page;
 let dayPositions = {},
   chatDrafts = {},
   monthShift = 0,
@@ -312,6 +314,7 @@ function hydrate(result) {
   if (result.chat_selection) setChatSelection(result.chat_selection);
   if (busy === "switch" || data?.owner !== result.data.owner) {
     autopilotTasks.clear();
+    for (const list in searches) searches[list] = {};
     agent = undefined;
     readReplies.clear();
     resetHub();
@@ -357,7 +360,7 @@ function hydrate(result) {
       kind = Object.hasOwn(types, d.kind) ? d.kind : "work";
     return {
       ...t,
-      no: data.tasks.length - i,
+      no: t.no ?? data.tasks.length - i,
       s,
       kind,
       type: kind,
@@ -737,6 +740,55 @@ const distinct = (key) =>
   Array.from(new Set(tasks.map((t) => t[key])))
     .sort((a, b) => a.localeCompare(b, "ru"))
     .map((k) => [k, k]);
+const normalizeSearch = text => text.trim().toLowerCase().replaceAll("ё", "е");
+const tagKey = text => normalizeSearch(text).replace(/^#/, "");
+function searchBar() {
+  const {text = "", scope = "all", tag = "ALL"} = searches[searchList()];
+  const tags = new Map();
+  for (const t of tasks) {
+    const name = tagKey(t.tag);
+    if (!tags.has(name)) tags.set(name, name ? t.tag : "Без тега");
+  }
+  // An existing view may refer to a tag that has since disappeared.
+  if (tag !== "ALL" && !tags.has(tag)) tags.set(tag, tag || "Без тега");
+  const labels = [...tags].sort((a,b) => a[1].localeCompare(b[1], "ru"));
+  return `<div class="list-search" role="search" aria-label="Поиск в списке">
+    <input type="search" id="list-search" placeholder="Найти в списке" aria-label="Найти в списке" autocomplete="off" value="${esc(text)}">
+    <div class="row">
+      ${sel("search-scope", [["all","Везде"],["task","Задачи"],["topic","Темы"],["tag","Теги"]], scope, "Где искать")}
+      ${sel("search-tag", [["ALL","Все теги"], ...labels], tag, "Фильтр по тегу")}
+      ${ib("clear-search", "X", "Сбросить поиск и тег")}
+    </div></div>`;
+}
+function searchTasks(items, {text = "", scope = "all", tag = "ALL"}) {
+  const query = normalizeSearch(text);
+  if (!query && tag === "ALL") return items;
+  const taskScope = scope === "all" || scope === "task";
+  const terms = query.replace(/№\s*(\d+)/g, "№$1").split(/\s+/)
+    .map(term => /^№\d+$/.test(term) ? Number(term.slice(1)) : term);
+  return items.filter(t => {
+    if (tag !== "ALL" && tagKey(t.tag) !== tag) return false;
+    if (!query) return true;
+    const fields = [];
+    const mail = t.mail_headers || [];
+    if (taskScope) {
+      fields.push(key(t), t.code, t.title, t.step);
+      if (t.id.startsWith("tracker-")) fields.push(t.id.slice(8));
+      for (const h of mail) if (h.no) fields.push(key(h));
+    }
+    if (scope === "all" || scope === "topic") {
+      fields.push(t.title, t.details.project, t.project_id, ...mail.map(h => h.title));
+      if (t.details.meeting) fields.push(data.meetings.find(m => !m.hidden && m.id === t.details.meeting)?.title);
+    }
+    if (scope === "all" || scope === "tag") fields.push(t.tag, "#" + tagKey(t.tag));
+    if (scope === "all") fields.push(t.due, t.project, t.author_display, t.author, personName(t.owner),
+      t.excerpt, t.details.notes, t.details.status_note, ...mail.map(h => h.author));
+    const haystack = normalizeSearch(fields.join(" "));
+    return terms.every(term => typeof term === "number"
+      ? taskScope && (t.no === term || mail.some(h => h.no === term && term > 0))
+      : haystack.includes(term));
+  });
+}
 function tableData() {
   const items = tasks.filter(
     (t) =>
@@ -750,7 +802,7 @@ function tableData() {
             ? open(t) && t.due && t.due < day
             : t.due >= day && t.due <= shift(day, 6))),
   );
-  return items.sort(
+  return searchTasks(items, searches.tasks).sort(
     sort === "title"
       ? (x, y) => x.title.localeCompare(y.title, "ru")
       : sort === "due"
@@ -834,11 +886,12 @@ function workspace() {
   return (
     title(
       saved?.name || "Все задачи",
-      "Личный журнал · " + l.length + " из " + tasks.length,
+      `Личный журнал · <span id="task-count" aria-live="polite">${l.length}</span> из ${tasks.length}`,
       b("saveview", "Сохранить вид", "BookmarkPlus"),
     ) +
     `<div class="toolbar"><div class="seg">${views.map((v, i) => a(v, siteNames[v], ["List", "Columns3", "Network", "ChartGantt"][i], k === v ? "active" : "")).join("")}</div>
  <div class="row">${ib("search", "Search", "Поиск по журналу")}${["list", "tree"].includes(k) ? ib("cols", "Columns3", "Столбцы") : k === "board" ? b("group", grouped ? "Без групп" : "По проектам", "Layers2", "quiet") : ""}${saved ? ib("dropview", "X", "Удалить вид") : ""}</div></div>
+ ${searchBar()}
  <div class="filters row wrap">${sel("filter", [["all", "Все статусы"], ["open", "Открытые"], ...optionsStatus], filter, "По статусу")}${sel("owner", [["all", "Все исполнители"], ...distinct("owner").map(([name]) => [name, personName(name)])], owner, "Исполнитель")}${sel("project", [["all", "Все проекты"], ...distinct("project")], project, "Проект")}${sel(
    "period",
    [
@@ -858,15 +911,15 @@ function workspace() {
    ],
    sort,
    "Порядок",
- )}${b("clear", "Сбросить", "", "textbtn")}</div>` +
-    (l.length
-      ? k === "board"
-        ? board(l)
-        : k === "gantt"
-          ? gantt(l)
-          : table(l, k === "tree")
-      : placeholder("Нет совпадений"))
+ )}${b("clear", "Сбросить", "", "textbtn")}</div>
+ <div id="task-results" data-view="${esc(k)}">${taskResults(k, l)}</div>`
   );
+}
+function taskResults(view, list) {
+  if (!list.length) return placeholder("Нет совпадений");
+  if (view === "board") return board(list);
+  if (view === "gantt") return gantt(list);
+  return table(list, view === "tree");
 }
 
 function ref(t) {
@@ -1343,6 +1396,14 @@ async function showWorkspace(t, binding) {
   }
 }
 
+function mailTopic(t) {
+  if (!t.mail_headers?.length) return "";
+  const headers = [t, ...t.mail_headers].sort((a,b) => Date.parse(b.edited) - Date.parse(a.edited));
+  return `<details class="case-group" data-panel="mail-topic"><summary>Письма по теме · ${headers.length}</summary>
+    ${headers.map(h => `<div class="event"><bdi>${esc(h.author)}</bdi> · ${esc(h.excerpt)}${h.no ? " · " + key(h) : ""}
+      ${h.title !== t.title ? `<small>${esc(h.title)}</small>` : ""}</div>`).join("")}</details>`;
+}
+
 function card(t) {
   const d = t.details, meeting = data.meetings.find((m) => m.id === d.meeting && !m.hidden);
   const children = tasks.filter((x) => x.parent === t.id);
@@ -1373,6 +1434,7 @@ function card(t) {
  <div class="sheetbody" id="sheetbody">
  <h2>${esc(t.title)}</h2>
  ${inboxReason(t)}
+ ${mailTopic(t)}
  ${d.fields.priorityReason && t.tier ? hint("Приоритет · " + esc(d.fields.priorityReason), "Star") : ""}
  ${t.project_id ? `<details class="git-workspace" data-panel="git-workspace">
    <summary>${I("GitBranch")}Git · ${esc(t.project_id)}</summary><div id="task-workspace"></div></details>` : ""}
@@ -1400,7 +1462,7 @@ function card(t) {
 }
 function inboxAdvance(t) {
   if (page !== "inbox" || inboxHistory || t.s !== "inbox") return;
-  const items = getQueue("inbox");
+  const items = searchTasks(getQueue("inbox"), searches.inbox);
   if ((items.find((item) => item.id === part) || items[0])?.id !== t.id) return;
   const next = adjacent(items.map((item) => item.id), t.id), hash = location.hash;
   return () => {
@@ -1410,21 +1472,26 @@ function inboxAdvance(t) {
 }
 function inbox() {
   const pending = getQueue("inbox");
-  const items = inboxHistory ? tasks.filter((t) => t.source && t.s !== "inbox") : pending;
+  const {rows, reader} = inboxResults(pending);
   const tabs = `<nav class="seg" aria-label="Обращения">${a("inbox", "Новые · " + pending.length, "", inboxHistory ? "" : "active")}${a("inbox/history", "Разобранные", "", inboxHistory ? "active" : "")}</nav>`;
-  const t = items.find((t) => t.id === part) || items[0];
-  const description = t ? (t.excerpt || t.step).trim() : "";
   const review = mode === "live" ? b("triage", "Разбор переписки · " + triage.filter(t => t.chat_review === "review").length,
     "MessagesSquare", "smallbtn") : "";
   return `<div class="split"><section class="leftpane">${title("Входящие", "Обращения и решения")}
     <div class="inbox-tools padrow">${tabs}${review ? `<div class="row wrap">${review}${historyButton()}</div>` : ""}</div>
-    ${items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${esc(inboxRole(m)?.label || statuses[m.s][0])}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("")}</section>
- <section class="reader">${
-   t
-     ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${inboxReason(t)}${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
+    ${searchBar()}<div id="inbox-results">${rows}</div></section>
+ <section class="reader">${reader}</section></div>`;
+}
+function inboxResults(pending) {
+  const source = inboxHistory ? tasks.filter(t => (t.source || t.id.startsWith("mail-")) && t.s !== "inbox") : pending;
+  const items = searchTasks(source, searches.inbox);
+  const t = items.find(t => t.id === part) || items[0];
+  const description = t ? (t.excerpt || t.step).trim() : "";
+  const rows = items.map((m) => a((inboxHistory ? "inbox/history/" : "inbox/") + m.id, `${ava(m.author_display || m.author)}<span><b>${esc(m.author_display || personName(m.author))}</b><strong>${esc(m.title)}</strong><small>${key(m)} · ${esc(inboxRole(m)?.label || statuses[m.s][0])}${m.mail_headers?.length ? " · Писем " + (m.mail_headers.length + 1) : ""}</small></span>`, "", "mailrow " + (t === m ? "sel" : ""))).join("");
+  const reader = t
+     ? `<div class="row between">${badge(key(t))}${stat(t.s)}</div><h2>${esc(t.title)}</h2>${inboxReason(t)}${mailTopic(t)}${description && description !== t.title.trim() ? `<p class="brief">${esc(description)}</p>` : ""}<div class="row wrap padrow">${allLinks(t)}</div>
  ${link(openTask(t, "tasks"), "Открыть карточку", "ArrowUpRight")}<div class="row wrap padrow">${t.s === "inbox" ? b("accept:" + t.id, "Взять в работу", "Plus", "primary") + b("assign:" + t.id, "Делегировать", "UserRoundCheck") + b("skip:" + t.id, "Не моё", "CircleMinus") : ""}${t.source?.startsWith("https://") && open(t) ? b("bind:" + t.id, "Связать с делом", "Link2") : ""}</div>`
-     : placeholder(inboxHistory ? "Пока нет разобранных обращений" : "Нет новых обращений")
- }</section></div>`;
+     : placeholder(source.length ? "Нет совпадений" : inboxHistory ? "Пока нет разобранных обращений" : "Нет новых обращений");
+  return {rows, reader};
 }
 let peopleQuery = "";
 function indexPeople() {
@@ -1772,7 +1839,7 @@ function watchReply() {
 
 function hubRows() {
   const fresh = new Set(tasks.filter(unread).map(t => t.id));
-  return hubList(tasks, hubFilter, { ...queueContext(), chosen, key, team, unread:t => fresh.has(t.id) });
+  return hubList(tasks, hubFilter, { ...queueContext(), chosen, key, team, unread:t => fresh.has(t.id) }, searchTasks(tasks, searches.hub));
 }
 
 function hub() {
@@ -1786,6 +1853,7 @@ function hub() {
       </div>
       ${questions.length ? b("resolve-questions", "Ответить на вопросы карточек · " + questions.length, "MessageSquare", "textbtn") : ""}
       ${writing && notices.length ? b("reminders","Напоминания · "+notices.length,"Clock3","textbtn") : ""}
+      ${tasks.length ? searchBar() : ""}
       <div id="hub-rows">${hubRows()}</div>
       ${!tasks.length ? `<div class="welcome hub-start">
         <h2>Начните с одного дела</h2>
@@ -1940,7 +2008,7 @@ function restorePanels(panels) {
 }
 function render(keep = false) {
   const openingChat = !keep || scrollKey !== chosen;
-  const input = keep && scrollKey === chosen && document.activeElement.matches("#msg, #hub-input") ? document.activeElement : null;
+  const input = keep && scrollKey === chosen && document.activeElement.matches("#msg, #hub-input, #list-search") ? document.activeElement : null;
   const selection = input && [input.selectionStart, input.selectionEnd, input.selectionDirection];
   const enteringHub = page === "hub" && !chosen && !$("#hub-input");
   const hubFocus = keep && scrollKey === chosen && page === "hub" &&
@@ -2006,10 +2074,14 @@ function render(keep = false) {
     $("#hub-input")?.focus({ preventScroll: true });
   }
 }
+function mailDestination(id) {
+  if (!id.startsWith("mail-") || task(id)) return id;
+  return tasks.find(t => t.mail_headers?.some(h => h.id === id))?.id || id;
+}
 function route(keep = false, preview = "") {
   const [next, hashId = "", m = ""] = location.hash.slice(1).split("/");
-  const requestedId = preview || hashId;
   if (!data) return;
+  const requestedId = mailDestination(preview || hashId);
   const prior = page;
   if (isDay(prior) && $("#center"))
     dayPositions[prior] = { chosen, scroll: $("#center").scrollTop, expanded: !!$("#extra")?.open, groups: dayGroups() };
@@ -2022,11 +2094,12 @@ function route(keep = false, preview = "") {
   if (custom.some((v) => v.id === prior) && page === "tasks") clearFilters();
   if (saved && activeTab !== page) {
     ({ filter, sort, owner, project, period, grouped, visibleCols } = saved);
+    searches.tasks = {...saved.search};
   }
   activeTab = page;
   const id = isDay(page) && task(requestedId)?.snooze ? "" : requestedId;
   inboxHistory = page === "inbox" && id === "history";
-  part = inboxHistory ? m : id;
+  part = inboxHistory ? mailDestination(m) : id;
   if (page === "calendar") {
     calendarDay = /^\d{4}-\d\d-\d\d$/.test(id) && id >= "1900-01-01" && id <= "2200-12-31" &&
       Number.isFinite(Date.parse(id)) && shift(id, 0) === id ? id : day;
@@ -2159,13 +2232,7 @@ function saveEditor(t) {
 function lookup(text) {
   const q = text.trim().toLowerCase();
   const matches = q ? contacts.filter((p) => matchesPerson(p, q)).slice(0, 5) : [];
-  const items = tasks
-    .filter((t) =>
-      [key(t), t.code, t.title, t.due, t.project, t.author_display || t.author, personName(t.owner), t.step, t.excerpt, t.details.notes, t.details.status_note]
-        .join(" ")
-        .toLowerCase()
-        .includes(q),
-    )
+  const items = searchTasks(tasks, {text})
     .slice(0, 60)
     .map((t) => quickLink(t, "tasks", `${key(t)} · ${statuses[t.s][0]}`))
     .join("");
@@ -2174,9 +2241,24 @@ function lookup(text) {
     items || "<small>Ничего не найдено</small>";
 }
 function clearFilters() {
+  searches.tasks = {};
   owner = filter = project = period = "all";
   sort = "priority";
   grouped = false;
+}
+// Keep the search field, selection, drafts and any open card in place while typing.
+function updateSearch() {
+  if (page === "hub") return updateHubRows();
+  if (page === "inbox") {
+    const {rows, reader} = inboxResults(getQueue("inbox"));
+    $("#inbox-results").innerHTML = rows;
+    $(".reader").innerHTML = reader;
+    $(".reader").scrollTop = 0;
+  } else {
+    const items = tableData(), slot = $("#task-results");
+    $("#task-count").textContent = items.length;
+    slot.innerHTML = taskResults(slot.dataset.view, items);
+  }
 }
 function renderedTaskIds() {
   // Use the same order for keyboard navigation and completion, including groups and collapsed branches.
@@ -3409,7 +3491,7 @@ function handle(command, button) {
     case "search":
       modal(
         "Поиск по журналу",
-        '<input id="find" type="search" autofocus placeholder="Дело, человек или проект"><div id="found"></div>',
+        '<input id="find" type="search" autofocus placeholder="Дело, тег, тема или человек"><div id="found"></div>',
       );
       lookup("");
       return $("#find").focus();
@@ -3738,7 +3820,7 @@ function handle(command, button) {
       if (!name) return $("#viewname").focus();
       const id = "saved" + Date.now(),
         view = views.includes(page) ? page : custom.find((x) => x.id === page)?.view || "list";
-      custom.push({ name, id, view, owner, filter, sort, project, grouped, period, visibleCols });
+      custom.push({ name, id, view, owner, filter, sort, project, grouped, period, visibleCols, search:{...searches.tasks} });
       pref(mode + "-views", custom);
       dismiss();
       return go(id);
@@ -3765,6 +3847,11 @@ function handle(command, button) {
       dismiss();
       render(true);
       break;
+    case "clear-search":
+      searches[searchList()] = {};
+      $(".list-search").outerHTML = searchBar();
+      $("#list-search").focus();
+      return updateSearch();
     case "clear":
       clearFilters();
       render(true);
@@ -3854,6 +3941,10 @@ document.addEventListener("change", (e) => {
   }
   if (e.target.id === "date" && v && e.target.validity.valid) return go("calendar/" + v);
   if (!k || busy) return;
+  if (k === "search-scope" || k === "search-tag") {
+    searches[searchList()][k === "search-tag" ? "tag" : "scope"] = v;
+    return updateSearch();
+  }
   if (k === "sort_inbox") return updateAgent({sort_inbox:v === "agent"});
   if (k === "access" || k === "browser") return updateAgent({ [k]: v });
   if (k.startsWith("status-")) return changeStatus(task(k.slice(7)), v);
@@ -3875,6 +3966,10 @@ document.addEventListener("input", (e) => {
   }
   if (el.id === "hub-input" && allowActions()) drafts.work("route").write(el.value);
   if (el.id === "find") lookup(el.value);
+  if (el.id === "list-search") {
+    searches[searchList()].text = el.value;
+    return updateSearch();
+  }
   if (el.id === "find-person") {
     peopleQuery = el.value;
     const list = $("#people-list");
@@ -3898,6 +3993,7 @@ function moveSelection(step) {
 document.addEventListener("keydown", (e) => {
   if (busy || !data || $("#voice").open || e.isComposing || e.defaultPrevented) return;
   if (e.key === "Escape") {
+    if (e.target.id === "list-search") return;
     if (e.target.id === "hub-input") return e.target.blur();
     if ($("#modal").open) return;
     if (e.target.closest("#prompt-list, [data-do=suggestions]") && !$("#prompt-list").hidden) return showPrompts(false);
@@ -3920,6 +4016,8 @@ document.addEventListener("keydown", (e) => {
     if (!e.repeat) ask(cur());
     return;
   } else if (e.key === "Enter") {
+    if (e.target.id === "list-search")
+      return $("#task-results a.cell, #task-results .tile > a, #hub-rows a.hub-task, #inbox-results .mailrow")?.click();
     if (e.target.id === "who") return $('dialog [data-do^="assignok:"]')?.click();
     if (e.target.id === "find-person") return $("#people-list a")?.click();
     if (e.target.id === "find") return $("#found a")?.click();

@@ -323,10 +323,10 @@ impl Context {
         };
         let mut peers = Vec::new();
         let active = occupied(app, &data.owner)?;
-        for (n, other) in data.tasks.iter().rev().enumerate() {
+        for (number, other) in data.numbered().rev() {
             if links.contains(&other.id) && compatible(t, other) {
-                ctx.peers.insert(n + 1, other.id.clone());
-                peers.push(json!({"number":n+1,"busy":active.contains(&other.id)}));
+                ctx.peers.insert(number, other.id.clone());
+                peers.push(json!({"number":number,"busy":active.contains(&other.id)}));
             }
         }
         if peers.is_empty() {

@@ -776,10 +776,13 @@ async fn save(
         return Err(STALE);
     }
     let mut slot = runtime.job.lock().unwrap();
-    let chosen =
+    let mut chosen =
         get(&mut slot, app, &live, id, Some(generation))?.choose(app, &live, sources, keys)?;
     let (added, meetings) = (chosen.tasks.len(), chosen.meetings.len());
     let mut next = live.clone();
+    if sources.contains(&Source::Mail) {
+        super::mail_topics::group_import(app, &mut next, &mut chosen.tasks)?;
+    }
     next.tasks.splice(0..0, chosen.tasks);
     next.meetings.extend(chosen.meetings);
     if let Some(uid) = chosen.uid {

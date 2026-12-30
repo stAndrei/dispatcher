@@ -122,6 +122,67 @@ test("Почта и трекер записывают каждую страни�
   await missing("requests");
 });
 
+test("Письма одной темы с разных страниц попадают в одно дело. После закрытия видны только новые письма",async t => {
+  const {api,call,done,save,start,stop} = await setup(t);
+  const collect = async () => done(await call("collect",{days:7,sources:["mail"]}));
+  await save("mail-scenario","topic");
+  assert.equal(row(await collect(),"mail").state,"ready");
+  const {data} = await api();
+  assert.deepEqual(data.tasks.map(t=>t.id),["mail-latest"]);
+  const [card] = data.tasks;
+  assert.deepEqual([card.title,card.author,card.status],["Подготовить смету","Участник",7]);
+  assert.equal(card.mail_headers.length,1);
+  const [header] = card.mail_headers;
+  assert.deepEqual([header.id,header.title,header.author,header.star],
+    ["mail-reply","Re: подготовить СМЕТУ","Редактор",true]);
+  assert.match(header.excerpt,/^Получено .+ МСК$/);
+  assert.equal(Date.parse(card.edited)-Date.parse(header.edited),60000);
+  assert.doesNotMatch(JSON.stringify(data),/unrequested|untrusted/);
+  await stop();
+  await start();
+  const repeat = await collect();
+  const mailRow = row(repeat,"mail");
+  assert.deepEqual([mailRow.state,mailRow.added,mailRow.existing],["ready",0,2]);
+  assert.deepEqual((await api()).data,data);
+  await call("discard",ticket(repeat),204);
+  await api("live",{action:"move",id:card.id,status:3,rev:data.rev});
+  const [closed] = (await api()).data.tasks;
+  await save("mail-scenario","topic-next");
+  assert.equal(row(await collect(),"mail").state,"ready");
+  const {tasks} = (await api()).data;
+  assert.deepEqual(tasks.map(t=>[t.id,t.status]),[["mail-next",7],["mail-latest",3]]);
+  assert.deepEqual(tasks[1],closed);
+});
+
+test("Предпросмотр считает новые письма одной темы. Подтверждение пополняет ту же карточку",async t => {
+  const {api,call,done,begin,save,initial} = await setup(t);
+  const sources = ["mail"];
+  const preview = async (mode,previous,added,existing) => {
+    await save("mail-scenario",mode);
+    const job = await done(await begin(sources));
+    const mailRow = row(job,"mail");
+    assert.deepEqual([mailRow.state,mailRow.added,mailRow.existing],["ready",added,existing]);
+    assert.deepEqual((await api()).data,previous);
+    if (added) await call("import",{...ticket(job),sources,keys:[]});
+    return (await api()).data;
+  };
+  const first = await preview("topic",initial.data,2,0);
+  assert.deepEqual(first.tasks.map(t=>t.id),["mail-latest"]);
+  assert.deepEqual(first.tasks[0].mail_headers.map(h=>h.id),["mail-reply"]);
+  const next = await preview("topic-next",first,1,2);
+  assert.deepEqual(next.tasks.map(t=>t.id),["mail-latest"]);
+  assert.deepEqual(next.tasks[0].mail_headers.map(h=>h.id).sort(),["mail-next","mail-reply"]);
+  assert.deepEqual(await preview("topic-next",next,0,3),next);
+});
+
+test("Письма без темы не объединяются по общему заголовку-заглушке",async t => {
+  const {api,call,done,save} = await setup(t);
+  await save("mail-scenario","no-subject");
+  const ready = await done(await call("collect",{days:7,sources:["mail"]}));
+  assert.equal(row(ready,"mail").state,"ready");
+  assert.deepEqual((await api()).data.tasks.map(t=>t.id).sort(),["mail-earlier","mail-latest"]);
+});
+
 test("Остановка на второй странице трекера сохраняет первую. Повтор добавляет только остаток",async t => {
   const {api,call,done,save,read,missing,dir,sqlite} = await setup(t);
   await save("scenario","page");

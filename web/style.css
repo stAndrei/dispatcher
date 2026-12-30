@@ -1738,6 +1738,31 @@ summary::-webkit-details-marker {
 .filters select {
   max-width: 210px;
 }
+.list-search {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+#list-search {
+  flex: 1 1 165px;
+  min-width: 0;
+  padding: 8px 10px;
+  font-size: .9rem;
+}
+.list-search .row {
+  flex: 1 0 228px;
+  max-width: min(100%, 330px);
+  gap: 5px;
+}
+.list-search select {
+  flex: 1 1 100px;
+  min-width: 0;
+  padding-inline: 6px;
+}
+.list-search [data-select="search-tag"] {
+  flex-grow: 2;
+}
 .day-queue,
 .form-extra {
   border-top: 1px solid var(--line);

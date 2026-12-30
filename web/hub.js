@@ -143,7 +143,7 @@ export function orderedQueue(tasks, context) {
 }
 
 // Keep all questions in front, even when the active agents belong to different projects.
-export function hubList(tasks, filter, context) {
+export function hubList(tasks, filter, context, matches = tasks) {
   const { unread } = context;
   const notes = new Map(), resources = new Map(), byID = new Map(tasks.map(t => [t.id, t]));
   for (const m of context.team?.messages || []) if (!m.read) notes.set(m.to, (notes.get(m.to) || 0) + 1);
@@ -153,7 +153,7 @@ export function hubList(tasks, filter, context) {
   }
   const annotated = {...context, notes, resources};
   const all = [], counts = Object.fromEntries(Object.keys(filters).map(k => [k, 0]));
-  for (const t of tasks) {
+  for (const t of matches) {
     const entry = queueEntry(t, context);
     if (entry.hidden) continue;
     const {state, item} = entry;
@@ -178,7 +178,7 @@ export function hubList(tasks, filter, context) {
   return `<div class="hub-filters" role="group" aria-label="Состояние дела">${buttons}</div>` +
     (groups.map(({name, rows}) => `<section class="hub-group">
       <h3>${name === null ? "Нужен ответ" : esc(name)}<span class="count">${rows.length}</span></h3>
-      ${rows.join("")}</section>`).join("") || `<p class="hub-empty">${filter === "open"
+      ${rows.join("")}</section>`).join("") || `<p class="hub-empty">${matches.length < tasks.length ? "Нет совпадений" : filter === "open"
         ? "Открытых дел нет. Задайте вопрос или добавьте поручение." : "По этому фильтру дел нет."}</p>`);
 }
 

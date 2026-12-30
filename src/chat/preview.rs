@@ -101,11 +101,7 @@ async fn snapshot(app: &App, req: &Preview) -> Result<(Catalog, Selection)> {
     let mut projects = projects::names(app)?;
     projects.retain(|name| safe_label(name));
     let explicit = numbers(&req.text);
-    let indexed = data
-        .tasks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (data.tasks.len() - i, t));
+    let indexed = data.numbered();
     // Keep the same numbers as the UI even when filtering the catalog.
     let cards: Vec<_> = indexed
         .clone()

@@ -211,7 +211,9 @@ async fn filter(
         .await
         .tasks
         .iter()
-        .map(|t| t.id.clone())
+        .flat_map(|t| {
+            std::iter::once(t.id.clone()).chain(t.mail_headers.iter().map(|h| h.id.clone()))
+        })
         .collect();
     let (ids, inputs): (Vec<_>, Vec<_>) = tasks
         .iter()

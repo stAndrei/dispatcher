@@ -60,6 +60,20 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(name,"list_messages");
   assert.deepEqual(args,{since:args.since,limit:100,...(args.next ? {next:cursor} : {})});
   assert.ok(Number.isFinite(Date.parse(args.since)));
+  if (mode === "topic" || mode === "topic-next") {
+    const first = {...latest, importance:"Normal"};
+    const replyMail = {...latest, id:"reply", sender:"Редактор", subject:"  Re:   подготовить   СМЕТУ  ",
+      received_at:new Date(Date.parse(time)-60000).toISOString()};
+    const next = {...first, id:"next", sender:"Автор", subject:"RE: Подготовить смету"};
+    reply({structuredContent:args.next
+      ? {messages:[first,replyMail,...(mode === "topic-next" ? [next] : [])]}
+      : {messages:[first],next_cursor:cursor}});
+    continue;
+  }
+  if (mode === "no-subject") {
+    reply({structuredContent:{messages:[{...latest,subject:""},{...earlier,subject:"  "}]}});
+    continue;
+  }
   if (mode === "slow" && !args.next) await delay(800);
   const page = args.next ?
     {messages:[latest,earlier],partial:mode === "partial",next_cursor:mode === "cycle" ? cursor : null} :

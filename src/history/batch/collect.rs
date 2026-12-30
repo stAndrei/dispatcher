@@ -62,7 +62,11 @@ impl Reader {
         let count = selected.tasks.len() + selected.meetings.len();
         if count > 0 {
             let mut next = live.clone();
-            next.tasks.splice(0..0, selected.tasks.into_iter().cloned());
+            let mut tasks = selected.tasks.into_iter().cloned().collect();
+            if self.key == Source::Mail {
+                super::super::mail_topics::group_import(app, &mut next, &mut tasks)?;
+            }
+            next.tasks.splice(0..0, tasks);
             next.meetings.extend(selected.meetings.into_iter().cloned());
             match &page.data {
                 Some(Payload::Chat(b)) => commit_incoming(app, &mut live, next, &b.uid)?,

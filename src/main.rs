@@ -108,7 +108,22 @@ async fn protect(State(app): State<App>, req: Request<Body>, next: Next) -> Resp
     res
 }
 fn response(data: &Data, msg: &str) -> Json<Value> {
-    Json(json!({"data":data,"today":today().to_string(),"message":msg}))
+    let mut value = json!({"data":data,"today":today().to_string(),"message":msg});
+    if data
+        .tasks
+        .iter()
+        .any(|t| t.mail_headers.iter().any(|h| h.no.is_some()))
+    {
+        for (row, (no, _)) in value["data"]["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(data.numbered())
+        {
+            row["no"] = json!(no);
+        }
+    }
+    Json(value)
 }
 fn journal_key(app: &App) -> String {
     // Browser storage belongs to the port. A fresh installation can reuse it
@@ -852,6 +867,7 @@ async fn serve() -> io::Result<()> {
         dir,
         host: host.clone(),
     };
+    history::mail_topics::upgrade(&app).await?;
     macro_rules! asset {
         ($path:literal,$mime:literal) => {
             get(|| async {

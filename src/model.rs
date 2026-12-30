@@ -42,6 +42,10 @@ pub struct Details {
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Task {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mail_headers: Vec<crate::mail::RelatedHeader>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mail_subject_partial: bool,
     // Only the chat connector and the explicit review action set this.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub chat_review: String,
@@ -157,6 +161,26 @@ impl Task {
     }
 }
 impl Data {
+    // Former mail cards reserve their numbers. Never point a saved task number
+    // or an agent's explicit instruction at a different card after grouping.
+    pub fn numbered(&self) -> impl DoubleEndedIterator<Item = (usize, &Task)> + Clone {
+        let reserved: std::collections::HashSet<_> = self
+            .tasks
+            .iter()
+            .flat_map(|t| t.mail_headers.iter().filter_map(|h| h.no))
+            .collect();
+        let mut n = self.tasks.len() + reserved.len();
+        let mut numbers = Vec::with_capacity(self.tasks.len());
+        for t in &self.tasks {
+            while n > 0 && reserved.contains(&n) {
+                n -= 1;
+            }
+            numbers.push((n, t));
+            n -= 1;
+        }
+        numbers.into_iter()
+    }
+
     pub fn task(&mut self, id: &str) -> Result<&mut Task, &'static str> {
         self.tasks
             .iter_mut()

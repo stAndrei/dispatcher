@@ -23,6 +23,19 @@ const ACCOUNT: &str = "Учётная запись почты не совпад�
 const FORMAT: &str = "Почтовый клиент вернул неподдерживаемый формат заголовков.";
 const TIMEOUT: &str = "Истекло время ожидания почтового клиента.";
 const LIMIT: usize = 3000;
+pub(crate) const STEP: &str = "Открыть письмо в почтовом клиенте и решить, нужен ли ответ.";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+pub struct RelatedHeader {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub excerpt: String,
+    pub edited: String,
+    pub star: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no: Option<usize>,
+}
 
 #[derive(Default, Deserialize, PartialEq, Clone)]
 #[serde(rename_all = "lowercase")]
@@ -222,10 +235,14 @@ impl Scan {
                     edited: received.to_rfc3339(),
                     tag: "Почта".into(),
                     excerpt: format!("Получено {} МСК", received.format("%d.%m.%Y в %H:%M")),
-                    step: "Открыть письмо в почтовом клиенте и решить, нужен ли ответ.".into(),
+                    step: STEP.into(),
                     status: 7,
                     ..Default::default()
                 };
+                // Different addresses, links or long suffixes can have the
+                // same display title. Do not use that title for grouping.
+                t.mail_subject_partial =
+                    t.title != h.subject.split_whitespace().collect::<Vec<_>>().join(" ");
                 t.details.star = h.importance.eq_ignore_ascii_case("high");
                 t
             })

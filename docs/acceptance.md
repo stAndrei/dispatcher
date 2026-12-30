@@ -4,11 +4,11 @@
 
 | Раздел | Что должно сохраниться | Автоматические проверки |
 |---|---|---|
-| BASE | SQLite сохраняет карточки, историю, порядок и правки после перезапуска. Устаревшая запись не затирает новую. | `tests/storage.test.mjs` `tests/concurrent-dom.mjs` |
+| BASE | После объединения писем сохраняются старые номера и резервная копия. SQLite сохраняет карточки, историю, порядок и правки после перезапуска. Устаревшая запись не затирает новую. | `tests/storage.test.mjs` `tests/concurrent-dom.mjs` |
 | START | Первый запуск открывает мастер. Можно проверить источники, перенести историю, продолжить в демо и вернуться к настройке. | `tests/setup.test.mjs` `tests/welcome.test.mjs` `tests/welcome-dom.mjs` `tests/onboarding-dom.mjs` `tests/diagnostics.test.mjs` |
 | ARCHIVE | При переезде сверяются числа карточек, встреч, сообщений, связей и пропусков. Повтор не дублирует записи. | `tests/history.test.mjs` `tests/restore.test.mjs` |
-| FLOW | Срок отличается от отсрочки. Сохраняются черновики, быстрые действия, горячие клавиши и выбор следующего дела. | `tests/actions.test.mjs` `tests/router.test.mjs` `tests/tasks-dom.mjs` |
-| IMPORT | Прямой импорт записывает страницы сразу. Предпросмотр требует подтверждения. Сбой одного из четырёх источников не стирает остальные. | `tests/batch.test.mjs` `tests/batch-adapters.test.mjs` `tests/batch-ui.test.mjs` `tests/batch-dom.mjs` |
+| FLOW | Поиск по задачам, темам и тегам работает в трёх списках. Срок отличается от отсрочки. Сохраняются черновики, быстрые действия, горячие клавиши и выбор следующего дела. | `tests/actions.test.mjs` `tests/router.test.mjs` `tests/tasks-dom.mjs` `tests/search-dom.mjs` |
+| IMPORT | Письма одной темы пополняют одно входящее дело. Прямой импорт записывает страницы сразу. Предпросмотр требует подтверждения. Сбой одного из четырёх источников не стирает остальные. | `tests/batch.test.mjs` `tests/batch-adapters.test.mjs` `tests/batch-ui.test.mjs` `tests/batch-dom.mjs` |
 | INBOX | В очереди личные просьбы и обещания. Сомнения разбираются отдельно. Разные действия сохраняются раздельно, даты считаются от сообщения. Ошибки и тишина не закрывают дела. | `tests/obligations.test.mjs` `tests/incoming.test.mjs` `tests/decision.test.mjs` `tests/survey.test.mjs` `tests/triage.test.mjs` `tests/triage-dom.mjs` `tests/tracker.test.mjs` |
 | MONITOR | Расписание, напоминания и приоритеты учитывают выбор владельца. Неполный обход виден. Возобновление сохраняет обработанные страницы. | `tests/monitor.test.mjs` `tests/priorities.test.mjs` `tests/watch-resume.test.mjs` |
 | ADVICE | Подготовка и варианты помогают принять решение. Шаблон требует подтверждения. Личные итоги защищены. | `tests/advice.test.mjs` `tests/templates.test.mjs` `tests/recall.test.mjs` |

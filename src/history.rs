@@ -163,7 +163,7 @@ fn valid_source(url: &str) -> bool {
 // explicit link represents the whole post. Two independently extracted
 // actions may share the permalink but never the same identifier.
 struct Existing<'a> {
-    ids: HashSet<&'a str>,
+    ids: HashMap<&'a str, &'a str>,
     sources: HashMap<&'a str, &'a str>,
     whole: HashMap<&'a str, &'a str>,
 }
@@ -171,12 +171,15 @@ struct Existing<'a> {
 impl<'a> Existing<'a> {
     fn new(current: &'a Data, external: bool) -> Self {
         let mut index = Self {
-            ids: HashSet::new(),
+            ids: HashMap::new(),
             sources: HashMap::new(),
             whole: HashMap::new(),
         };
         for t in &current.tasks {
-            index.ids.insert(&t.id);
+            index.ids.insert(&t.id, &t.id);
+            for header in &t.mail_headers {
+                index.ids.insert(&header.id, &t.id);
+            }
             if !t.source.is_empty() {
                 index.sources.insert(&t.source, &t.id);
                 if incoming::post_key(&t.id) == t.id {
@@ -234,6 +237,9 @@ impl Archive {
         for task in &mut items.tasks {
             // Imported files cannot assign local review or sorting hints.
             task.chat_review.clear();
+            // An external archive cannot reserve local numbers or suppress
+            // future mail by supplying arbitrary message identifiers.
+            task.mail_headers.clear();
             task.auto_due = false;
             task.auto_star = false;
             // IDs are also client-side route segments and action arguments.
@@ -654,6 +660,7 @@ fn commit_incoming(app: &App, current: &mut Data, mut next: Data, uid: &str) -> 
     Ok(())
 }
 pub(crate) mod batch;
+pub(crate) mod mail_topics;
 mod relations;
 pub(crate) mod reminders;
 mod reviewed;

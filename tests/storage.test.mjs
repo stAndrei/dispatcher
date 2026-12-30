@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -49,6 +49,63 @@ test("Первый запуск переносит все пять JSON, вто�
   assert.deepEqual(state.interrupted,[]);
   assert.equal((await api("demo")).data.rev,14);
   assert.equal(sqlite("SELECT count(*) AS n FROM messages")[0].n,2);
+});
+
+test("Старые письма объединяются один раз с резервной копией. Номера, ручной шаг и черновик сохраняются", async t => {
+  const mail = (id,fields={}) => ({
+    id:"mail-"+id, title:"Заголовок "+id, author:"Участник "+id, tag:"Почта", status:7,
+    edited:"2026-03-02T13:00:00+03:00", excerpt:"Получено 02.03.2026 в 13:00 МСК",
+    step:"Открыть письмо в почтовом клиенте и решить, нужен ли ответ.", ...fields,
+  });
+  const main = mail("main",{title:"Сверить план",step:"Согласовать срок с редактором",events:["Моя правка"]});
+  const data = {owner:"actor",rev:12,tasks:[
+    mail("new"), {id:"work",title:"Подготовить макет",status:1}, main, mail("draft"),
+    mail("old"), mail("closed",{status:3}), mail("skip",{status:5}), {id:"note",title:main.title,status:7},
+  ]};
+  const {dir,api,start,stop,sqlite} = await journal(t,{data});
+  const key = JSON.stringify(["chat","mail-draft"]);
+  await api("live/drafts",{owner:data.owner,journal_key:(await api()).journal_key,
+    key,expected:"",value:"Уточнить детали"},204);
+  const demo = (await api("demo")).data;
+  await stop();
+  // Recreate the old SQLite state before the new server sees the matching subjects.
+  sqlite("DELETE FROM preferences WHERE name='mail-topics-v1'");
+  sqlite("UPDATE tasks SET body=json_set(body,'$.title',?) WHERE mode='live' AND id LIKE 'mail-%' AND id!='mail-main'",
+    "RE: Сверить план");
+  const rows = "SELECT id,position,body FROM tasks WHERE mode='live' ORDER BY position";
+  const before = sqlite(rows);
+  const backups = async () => (await readdir(dir)).filter(name=>/^before-mail-.*\.sqlite3$/.test(name));
+  await start();
+  const updated = (await api()).data;
+  assert.equal(updated.rev,data.rev+1);
+  assert.deepEqual(updated.tasks.map(t=>[t.id,t.no,t.status]),[
+    ["work",7,1],["mail-main",6,7],["mail-draft",5,7],["mail-closed",3,3],["mail-skip",2,5],["note",1,7],
+  ]);
+  const card = updated.tasks.find(t=>t.id===main.id);
+  assert.equal(card.step,main.step);
+  assert.deepEqual(card.events,main.events);
+  assert.deepEqual(card.mail_headers.map(h=>[h.id,h.no]).sort(),[["mail-new",8],["mail-old",4]]);
+  assert.deepEqual((await api("live/drafts")).drafts,{[key]:"Уточнить детали"});
+  assert.equal(sqlite("SELECT name FROM preferences WHERE name='mail-topics-v1'").length,1);
+  const files = await backups();
+  assert.equal(files.length,1);
+  const copy = new DatabaseSync(join(dir,files[0]),{readOnly:true});
+  try {
+    assert.equal(copy.prepare("PRAGMA integrity_check").get().integrity_check,"ok");
+    assert.deepEqual(copy.prepare(rows).all(),before);
+    assert.equal(copy.prepare("SELECT rev FROM journals WHERE mode='live'").get().rev,data.rev);
+  } finally { copy.close(); }
+  const saved = (await api("live",{action:"edit",rev:updated.rev,title:"Новое дело",step:"",due:"",tag:"",status:0})).data;
+  assert.equal(saved.tasks[0].no,9);
+  assert.deepEqual(saved.tasks.slice(1),updated.tasks);
+  await stop();
+  await start();
+  assert.deepEqual((await api()).data,saved);
+  assert.deepEqual((await api("demo")).data,demo);
+  assert.deepEqual((await api("live/drafts")).drafts,{[key]:"Уточнить детали"});
+  assert.deepEqual(await backups(),files);
+  assert.deepEqual(sqlite("PRAGMA foreign_key_check"),[]);
+  assert.equal(sqlite("PRAGMA integrity_check")[0].integrity_check,"ok");
 });
 
 test("Ошибка импорта откатывает все таблицы и сохраняет оригинал", async t => {
