@@ -54,9 +54,12 @@ async function server(t) {
     while (!job.approval && job.stage !== "finished") job = await api(`live/chat/${job.run}/${job.stage}`);
     return job;
   }
-  async function ask(text, reviewer = true, reviewer_harness = null) {
+  async function reviewer(name) {
+    return api("chat-selection", {...await api("chat-selection"), reviewer:name});
+  }
+  async function ask(text) {
     const data = { action: "ask", id: "a", text, rev: (await api("live")).data.rev,
-      background: true, workflow: { reviewer, reviewer_harness, autopilot: true } };
+      background: true, workflow: { autopilot: true } };
     return poll((await api("live", data, 202)).job);
   }
   async function respond(job, accept, answers) {
@@ -64,13 +67,14 @@ async function server(t) {
     await api(`live/chat/${job.run}/respond`, { id: job.approval.id, accept, answers }, 204);
     return poll({ ...job, approval: undefined });
   }
-  return { api, read, select, ask, respond };
+  return { api, read, select, reviewer, ask, respond };
 }
 
 test("O3 Claude сохраняет сессию и отдельно проверяет ответ в выбранном при запуске профиле", { timeout: 20000 }, async (t) => {
-  const { api, read, select, ask, respond } = await server(t);
+  const { api, read, select, reviewer, ask, respond } = await server(t);
   await select("o3_claude", "unknown", 400);
   await select("o3_claude", "sonnet");
+  await reviewer("o3_claude");
   const job = await ask("Начать");
   assert.equal(job.chat_selection.harness, "o3_claude");
   assert.notEqual(job.thread, "native-thread");
@@ -90,7 +94,8 @@ test("O3 Claude сохраняет сессию и отдельно провер
   assert.ok(done.result.delta.report.steps[0].done);
   assert.equal(done.result.delta.thread_harness, "o3_claude");
   await select("o3_claude", "sonnet");
-  const resumed = await respond(await ask("Продолжить", false), false);
+  await reviewer("off");
+  const resumed = await respond(await ask("Продолжить"), false);
   assert.equal(resumed.result?.delta.thread, job.thread, resumed.error);
   assert.equal(resumed.result.delta.report.review, "");
   assert.equal(await read("o3-calls"), "claude draft\nclaude critique\nclaude start\nclaude review\nclaude resume\n");
@@ -101,9 +106,10 @@ test("O3 Claude сохраняет сессию и отдельно провер
 });
 
 test("При смене запуска Codex не передаёт идентификатор сессии другому агенту", { timeout: 20000 }, async (t) => {
-  const { read, select, ask, respond } = await server(t);
+  const { read, select, reviewer, ask, respond } = await server(t);
   await select("o3_codex", "--help", 400);
   await select("o3_codex");
+  await reviewer("codex");
   const job = await ask("Проверить код");
   assert.equal(job.chat_selection.harness, "o3_codex");
   assert.match(job.activity,/Выполняю команду/);
@@ -112,27 +118,30 @@ test("При смене запуска Codex не передаёт иденти�
   assert.equal(job.approval?.kind, "command", job.error);
   assert.ok(!job.approval.auto_at);
   const done = await respond(job, true);
-  assert.equal(done.result?.delta.report.review, "Проверено в O3 Codex", done.error);
+  assert.equal(done.result?.delta.report.review, "Проверено в Codex", done.error);
   assert.equal(done.result.delta.thread_harness, "o3_codex");
   assert.equal(done.result.delta.report.steps[0].done, true);
-  const more = await respond(await ask("Продолжить", false), true);
+  await reviewer("off");
+  const more = await respond(await ask("Продолжить"), true);
   assert.equal(more.result?.delta.thread, job.thread, more.error);
   await select("codex");
-  const native = await respond(await ask("Повторно проверить", false), true);
+  const native = await respond(await ask("Повторно проверить"), true);
   assert.ok(native.result, native.error);
   assert.notEqual(native.result.delta.thread, done.result.delta.thread);
   assert.equal(native.result.delta.thread_harness, "codex");
-  assert.equal(await read("o3-calls"), "codex exec\ncodex exec\ncodex app-server\ncodex exec\ncodex app-server\nnative app-server\n");
+  assert.equal(await read("o3-calls"), "native exec\ncodex app-server\nnative exec\ncodex app-server\nnative app-server\n");
 });
 
 test("Исполнитель учитывает замечания другого агента и тот же проверяющий сверяет итог",async t=>{
-  const { read, select, ask, respond }=await server(t);
+  const { read, select, reviewer, ask, respond }=await server(t);
   await select("o3_codex","model-for-codex");
-  const job=await ask("Сравнить",true,"o3_claude");
+  await reviewer("o3_claude");
+  const job=await ask("Сравнить");
   assert.equal(job.workflow.plan_draft,"");
   assert.equal(job.workflow.plan_review,"Критика Claude");
   assert.equal(job.workflow.plan_review_failed,false);
   await select("codex");
+  await reviewer("off");
   const done=await respond(job,true);
   assert.equal(done.result.delta.report.review,"Проверено в Claude Code");
   assert.equal(done.result.delta.report.reviewer_harness,"o3_claude");
@@ -142,7 +151,8 @@ test("Исполнитель учитывает замечания другог�
 test("Смена вопроса O3 Claude удерживает уточнение и исключает ответ за человека", {timeout:15000}, async t => {
   const {api,read,select,ask,respond} = await server(t);
   await select("o3_claude","sonnet");
-  const command = await ask("Проверь документ",false);
+  const command = await ask("Проверь документ");
+  assert.equal(command.workflow.reviewer,false);
   assert.equal(command.approval.kind,"command");
   assert.equal(command.approval.auto_at,null);
   assert.equal(command.workflow.autopilot,true);

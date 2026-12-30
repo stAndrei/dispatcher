@@ -4,14 +4,6 @@ const names = {codex: "Codex", o3_codex: "O3 · Codex", o3_claude: "O3 · Claude
 export const harnessName = selection => names[selection?.harness] || "Codex";
 export const harnessOptions = (harness = "codex") => Object.entries(names).map(([id, label]) =>
   `<option value="${id}"${harness === id ? " selected" : ""}>${label}</option>`).join("");
-export const reviewerOptions = (harness, executor) =>
-  '<option value="">' + (executor === "o3_codex" ? "Выберите проверяющего" : "Как у исполнителя") +
-  '</option>' + ["codex", "o3_claude"].map(id =>
-    `<option value="${id}"${harness === id ? " selected" : ""}>${names[id]}</option>`).join("");
-export function reviewHint(executor, options) {
-  if (!options.reviewer || (options.reviewer_harness || executor) !== "o3_codex") return "";
-  return "Для проверки без записи выберите Codex или O3 · Claude либо снимите флажок «Второй агент».";
-}
 export const lastReport = t => Object.entries(t?.reports || {}).at(-1);
 export const hasSteps = t => lastReport(t)?.[1].steps?.some(s => !s.done);
 
@@ -19,11 +11,7 @@ export function workflowBar(selection, options, blocked, actions) {
   const disabled = blocked ? " disabled" : "";
   return `<div class="work-options">
     <select data-select="harness" aria-label="Запуск агента" title="Запуск для свободных дел"${disabled}>${harnessOptions(selection?.harness)}</select>
-    ${actions ? `<label title="Отдельная сессия оценит план и проверит результат">
-      <input id="second-agent" type="checkbox"${options.reviewer ? " checked" : ""}${disabled}>Второй агент</label>
-    <select id="reviewer-harness" aria-label="Запуск второго агента" title="Кто проверит план и результат"
-      ${options.reviewer ? disabled : "hidden disabled"}>${reviewerOptions(options.reviewer_harness, selection?.harness)}</select>
-    <label title="Через 10 секунд выберет отмеченный агентом вариант. Разрешения остаются за вами">
+    ${actions ? `<label title="Через 10 секунд выберет отмеченный агентом вариант. Разрешения остаются за вами">
       <input id="autopilot" type="checkbox"${options.autopilot ? " checked" : ""}${disabled}>Автопилот</label>` : ""}
   </div>`;
 }

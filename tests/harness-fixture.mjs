@@ -30,7 +30,7 @@ if (agent === "codex") {
     for await (const chunk of process.stdin) prompt += chunk;
     assert.match(prompt, /^(Предложи короткий план|Независимо проверь)/);
     const text = prompt.startsWith("Предложи короткий план") ? "План Codex" :
-      prompt.startsWith("Независимо проверь план") ? "Критика Codex" : "Проверено в O3 Codex";
+      prompt.startsWith("Независимо проверь план") ? "Критика Codex" : native ? "Проверено в Codex" : "Проверено в O3 Codex";
     send({ type: "thread.started", thread_id: randomUUID() });
     send({ type: "item.completed", item: { type: "agent_message", text } });
   } else {

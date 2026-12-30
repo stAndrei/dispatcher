@@ -217,17 +217,11 @@ struct CardAnswer {
     question: String,
     answer: String,
 }
-fn default_reviewer() -> bool {
-    chat::workflow::Options::default().reviewer
-}
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Action {
     Route {
         routes: Vec<chat::routing::Route>,
-        #[serde(default = "default_reviewer")]
-        reviewer: bool,
-        reviewer_harness: Option<chat::selection::Harness>,
         #[serde(default)]
         autopilot: bool,
     },
@@ -415,17 +409,12 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
     let mut d = cur.clone();
     let mut msg = "Сохранено".to_string();
     match req.action {
-        Action::Route {
-            routes,
-            reviewer,
-            reviewer_harness,
-            autopilot,
-        } => {
-            let selection = app
+        Action::Route { routes, autopilot } => {
+            let (selection, workflow) = app
                 .chat_selection
                 .lock()
                 .unwrap()
-                .snapshot(req.selection_version)?;
+                .launch(req.selection_version, autopilot)?;
             if mode != "live"
                 || app.agent.read_only()
                 || selection.provider != agent::Provider::Codex
@@ -434,19 +423,7 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                     "Выберите рабочий журнал, действия и запуск агента.",
                 ));
             }
-            return chat::routing::start(
-                app.clone(),
-                d,
-                cur,
-                routes,
-                chat::workflow::Options {
-                    reviewer,
-                    reviewer_harness,
-                    autopilot,
-                },
-                selection,
-            )
-            .await;
+            return chat::routing::start(app.clone(), d, cur, routes, workflow, selection).await;
         }
         Action::CompleteStep { id, index, step } => {
             let t = d.task(&id).map_err(invalid)?;
@@ -742,11 +719,11 @@ async fn apply_change(app: App, mode: String, req: Change) -> Result<Json<Value>
                 return Err(invalid("Обновите временный чат."));
             }
             let guard = app.chats.reserve(&mode, d.task(&id).map_err(invalid)?)?;
-            let selection = app
+            let (selection, workflow) = app
                 .chat_selection
                 .lock()
                 .unwrap()
-                .snapshot(req.selection_version)?;
+                .launch(req.selection_version, workflow.autopilot)?;
             drop(cur);
             return chat::start(
                 app,

@@ -58,7 +58,7 @@ export async function journal(t, options = {}) {
   }
   async function ask(text, status = 202) {
     const request = { action: "ask", id: "review", rev: (await api()).data.rev, background: true, text,
-      workflow: { reviewer: false, autopilot: false } };
+      workflow: { autopilot: false } };
     return (await api("live", request, status))?.job;
   }
   async function poll(job, approval = false) {
@@ -67,5 +67,6 @@ export async function journal(t, options = {}) {
     }
     return job;
   }
+  if (options.reviewer) await api("chat-selection", {...await api("chat-selection"), reviewer:options.reviewer});
   return { dir, port, sqlite, pending, read, save, data, stop, start, api, ask, poll };
 }

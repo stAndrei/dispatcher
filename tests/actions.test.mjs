@@ -100,7 +100,7 @@ test("Выбор запуска сохраняется до конца сесс�
     const bar = workflowBar({ harness }, { reviewer: true, autopilot: false }, true, true);
     assert.ok(bar.includes(`value="${harness}" selected`));
     assert.match(bar, /<select [^>]+ disabled>/);
-    assert.match(bar, /second-agent" type="checkbox" checked disabled/);
+    assert.doesNotMatch(bar, /second-agent|reviewer-harness|Второй агент/);
     assert.match(bar, /autopilot" type="checkbox" disabled/);
   }
   assert.doesNotMatch(workflowBar({}, {}, false, false), /second-agent|autopilot/);
@@ -287,15 +287,15 @@ test("Старые черновики удаляются из браузера �
   assert.ok(!reopened.unsaved());
 });
 
-test("Запуск второго агента и обе проверки видны в карточке, текст экранируется", () => {
+test("В карточке остаются обе рецензии без настроек второго агента, текст экранируется", () => {
   const report = {
     harness: "codex", reviewer: true, reviewer_harness: "o3_claude",
     plan_draft: "<script> собрать отчёт", plan_review: "<img> уточнить срок", plan_review_failed: false,
     review: "<script> нет отчёта", review_failed: true, steps: [], automatic: [],
   };
   const bar = workflowBar(report, report, false, true);
-  assert.match(bar, /id="reviewer-harness"[\s\S]*value="o3_claude" selected/);
-  assert.match(workflowBar(report, { reviewer: false }, false, true), /id="reviewer-harness"[^>]*hidden disabled/);
+  assert.doesNotMatch(bar, /second-agent|reviewer-harness|Второй агент/);
+  assert.doesNotMatch(workflowBar(report, { reviewer: false }, false, true), /second-agent|reviewer-harness/);
   const note = reviewNote(report, 1);
   assert.match(note, /Codex · предложение по плану/);
   assert.match(note, /собрать отчёт/);

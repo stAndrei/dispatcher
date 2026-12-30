@@ -6,23 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub reviewer: bool,
     #[serde(skip_serializing)]
     pub reviewer_harness: Option<Harness>,
     pub autopilot: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            reviewer: true,
-            reviewer_harness: None,
-            autopilot: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -102,7 +92,9 @@ impl Work {
             options,
             report: Report {
                 harness,
-                reviewer_harness: Some(options.reviewer_harness.unwrap_or(harness)),
+                reviewer_harness: options
+                    .reviewer
+                    .then_some(options.reviewer_harness.unwrap_or(harness)),
                 steps,
                 ..Default::default()
             },

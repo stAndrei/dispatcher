@@ -31,10 +31,12 @@ async function answer(ctx, pending) {
   return ctx.poll(pending);
 }
 
-test("Оставшийся шаг блокирует закрытие до подтверждения. Проверяющий включён по умолчанию", async t => {
-  const ctx = await journal(t);
+test("Оставшийся шаг блокирует закрытие до подтверждения. Проверяющий выбран в настройках", async t => {
+  const ctx = await journal(t, {reviewer:"codex"});
   const job = await start(ctx, "План");
   assert.ok(job.workflow.reviewer);
+  assert.equal(job.workflow.reviewer_harness, "codex");
+  await ctx.api("chat-selection", {...await ctx.api("chat-selection"), reviewer:"off"});
   assert.equal(job.approval.auto_at, null);
   const move = rev => ({action:"move", id:"review", status:3, rev});
   await ctx.api("live", move(0), 409);
@@ -83,7 +85,7 @@ test("Перехват выключает таймер. Разрешения и 
 });
 
 test("При ошибке второй сессии сохраняются ответ исполнителя и предупреждение", async t => {
-  const ctx = await journal(t);
+  const ctx = await journal(t, {reviewer:"codex"});
   const done = await answer(ctx, await start(ctx,"Ошибка проверки"));
   assert.equal(done.result.delta.message[1], "Ответ на Ошибка проверки");
   assert.ok(done.result.delta.report.review_failed);
@@ -92,7 +94,7 @@ test("При ошибке второй сессии сохраняются от�
 test("Видны выбор запуска, отметки, оставшееся время и прерванное поручение, данные экранируются", () => {
   const bar = workflowBar({harness:"o3_claude"}, {reviewer:true}, false, true);
   assert.match(bar,/o3_claude" selected/);
-  assert.match(bar,/second-agent" type="checkbox" checked/);
+  assert.doesNotMatch(bar,/second-agent|reviewer-harness|Второй агент/);
   assert.doesNotMatch(bar,/autopilot" type="checkbox" checked/);
   const report = {steps:[{text:"<img>",done:false}],automatic:["<img>"],review:"<script>"};
   const state = planPanel({reports:{0:report}},null,true);
@@ -105,7 +107,7 @@ test("Видны выбор запуска, отметки, оставшееся
 });
 
 test("Второй процесс не получает секреты из материалов поручения",async t=>{
-  const ctx=await journal(t,{data:{owner:"actor",tasks:[{id:"review",title:"Макет",details:{notes:"password"+"=test_marker"}}]}});
+  const ctx=await journal(t,{reviewer:"codex",data:{owner:"actor",tasks:[{id:"review",title:"Макет",details:{notes:"password"+"=test_marker"}}]}});
   const {job}=await ctx.api("live",{action:"ask",id:"review",text:"Помоги",background:true,rev:0},202);
   const done=await ctx.poll(job);
   assert.equal(done.result.delta.report.plan_review_failed,true);
@@ -114,7 +116,7 @@ test("Второй процесс не получает секреты из ма
 });
 
 test("Остановка проверки сохраняет результат исполнителя и снимает только проверку",async t=>{
-  const ctx=await journal(t);
+  const ctx=await journal(t,{reviewer:"codex"});
   let {job}=await ctx.api("live",{action:"ask",id:"review",text:"Отмена рецензии",background:true,rev:0},202);
   while(job.stage!=="finished" && !job.activity.includes("проверяет результат"))
     job=await ctx.api(`live/chat/${job.run}/${job.stage}`);
@@ -127,4 +129,32 @@ test("Остановка проверки сохраняет результат 
   await ctx.stop();await ctx.start();
   assert.deepEqual((await ctx.api()).data.tasks[0].messages,[["Отмена рецензии","Ответ на Отмена рецензии"]]);
   assert.deepEqual(ctx.pending(),[]);
+});
+
+test("Общий выбор сохраняется при смене модели и перезапуске. Старое окно не может его сбросить", async t => {
+  const {api, stop, start, poll, read} = await journal(t, {legacy:{
+    "chat-selection":{provider:"codex",model:"",effort:"",version:3},
+  }});
+  const ask = async workflow => {
+    const {data, chat_selection} = await api();
+    const {job} = await api("live", {action:"ask", id:"review", rev:data.rev,
+      selection_version:chat_selection.version, text:"Сверить ответ", background:true, workflow}, 202);
+    return (await poll(job)).result.delta.report;
+  };
+  const old = await api("chat-selection");
+  assert.equal((await ask({reviewer:true, reviewer_harness:"codex"})).review, "");
+  assert.equal(await read("trace"), "app-server\n");
+  await api("chat-selection", {...old, reviewer:"o3_codex"}, 422);
+  const saved = await api("chat-selection", {...old, reviewer:"codex"});
+  await api("chat-selection", {...old, reviewer:"off"}, 409);
+  await api("chat-selection", {...old, version:saved.version, effort:"medium"});
+  await stop();
+  await start();
+  const current = await api("chat-selection");
+  assert.equal(current.reviewer, "codex");
+  assert.equal(current.effort, "medium");
+  assert.equal((await ask()).review, "Проверил ответ независимо");
+  await api("chat-selection", {...current, reviewer:"off"});
+  assert.equal((await ask()).review, "");
+  assert.equal((await api()).data.tasks[0].reports[1].review, "Проверил ответ независимо");
 });

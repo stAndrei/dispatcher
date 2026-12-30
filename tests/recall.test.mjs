@@ -82,7 +82,7 @@ function controls(t, target = "task:ui") {
     ".route-title":{value:"Новая проверка"}, ".route-tag":{value:""},
     "#route-harness":{value:"codex"}, "#route-error":{isConnected:true},
     "#route-now":{setAttribute(){}}, "#route-later":{setAttribute(){}},
-    "#route-delay":{checked:false}, "#route-reviewer":{checked:true}, "#route-autopilot":{checked:false},
+    "#route-delay":{checked:false}, "#route-autopilot":{checked:false},
   };
   const querySelector = n => fields[n] ??= {};
   const row = { querySelector };
@@ -118,6 +118,7 @@ test("Двухчасовой запуск передаёт срок по Мос�
   assert.ok(requestKey);
   assert.equal(requestKey,sends[1].opts.key);
   assert.equal(sends[0].row.id,"");
+  assert.deepEqual(sends[0].opts,{at,key:requestKey,after_run:0,question:null,harness:"codex",autopilot:false});
 });
 
 test("Занятое дело сохраняет CLI и номер вопроса, устаревшее состояние требует нового нажатия", async t => {
@@ -257,19 +258,18 @@ test("В пакете с указанием времени есть отдель
   assert.deepEqual(launched.map(r=>r.autopilot),[false,true]);
 });
 
-test("O3 Codex ждёт выбора проверяющего без записи. Другое приложение не получает текст автоматически", async t=>{
+test("O3 · Codex запускается без выбора проверяющего. Общий ввод не задаёт второго агента", async t=>{
   const fields=controls(t,"new");
   fields["#route-harness"].value="o3_codex";
   const sends=[];
+  let html;
   routeDialog("Сверить список",cards,{
-    key,kickoff:"local",modal:()=>{},harness:"o3_codex",
+    key,kickoff:"local",modal:(_,body)=>{html=body;},harness:"o3_codex",
     send:(_,settings)=>sends.push(settings),
     schedule:()=>assert.fail("Не выбран срок"),
   });
-  await fields["#route-submit"].onclick();
-  assert.match(fields["#route-error"].textContent,/без записи/);
+  assert.doesNotMatch(html,/route-reviewer|Второй агент|Выберите проверяющего/);
   assert.deepEqual(sends,[]);
-  fields["#route-reviewer-harness"].value="o3_claude";
   await fields["#route-submit"].onclick();
-  assert.deepEqual(sends,[{harness:"o3_codex",reviewer:true,reviewer_harness:"o3_claude",autopilot:false}]);
+  assert.deepEqual(sends,[{harness:"o3_codex",autopilot:false}]);
 });

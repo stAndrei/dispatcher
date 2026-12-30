@@ -16,7 +16,7 @@ const respond = (ctx, job) => ctx.api(`live/chat/${job.run}/respond`, {
 }, 204);
 
 test("Перезапуск сохраняет этап, шаги и факт вопроса, но не его содержимое или право на ответ", async t => {
-  const ctx = await journal(t);
+  const ctx = await journal(t, {reviewer:"codex"});
   const job = await waitForPlan(ctx);
   assert.equal(job.approval.kind,"input");
   const before = await ctx.api();
@@ -58,7 +58,7 @@ test("Перезапуск сохраняет этап, шаги и факт в�
 });
 
 test("Обрыв во время проверки сохраняет ответ исполнителя отдельно от окончательного отчёта", async t => {
-  const ctx = await journal(t);
+  const ctx = await journal(t, {reviewer:"codex"});
   let {job} = await ctx.api("live", {
     action:"ask", id:"review", text:"Отмена рецензии", rev:0, background:true,
   },202);
@@ -80,7 +80,7 @@ test("Обрыв во время проверки сохраняет ответ 
 });
 
 test("В ленте различаются ответ, незавершённый план, остановка и сбой CLI", async t => {
-  const ctx = await journal(t);
+  const ctx = await journal(t, {reviewer:"codex"});
   const plan = await waitForPlan(ctx);
   await respond(ctx,plan);
   assert.ok((await ctx.poll(plan)).result);

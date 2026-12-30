@@ -1671,12 +1671,21 @@ summary::-webkit-details-marker {
 }
 .agent-actions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 6px;
   margin: 0 2px 8px;
 }
-.agent-actions > div:not([hidden]) {
-  display: contents;
+.agent-actions > [role="group"]:not([hidden]) {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.agent-actions .work-options {
+  padding: 0;
+  max-width: 100%;
 }
 .btn.agent-action {
   border-color: var(--chat-border);
@@ -3574,7 +3583,6 @@ body.busy button {
 #git-projects .row div { min-width: 0; overflow-wrap: anywhere }
 #git-projects .row button { flex: none }
 #git-projects small { display: block; margin-top: 3px }
-.route-review { align-items: center; margin: 15px 0 6px }
 .route-bound { color: var(--soft); overflow-wrap: anywhere }
 #route-error:empty { display: none }
 .work-plan details summary { cursor: pointer; color: var(--key); padding-block: 5px }

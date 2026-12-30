@@ -172,8 +172,7 @@ test("Форма отклоняет подмену адресата и повт�
     };
     return { querySelector: name => fields[name] };
   });
-  const controls = { "#route-reviewer": { checked: true }, "#route-autopilot": { checked: false },
-    "#route-harness": { value: "codex" } };
+  const controls = { "#route-autopilot": { checked: false }, "#route-harness": { value: "codex" } };
   const dialog = { querySelector: id => controls[id] ??= {}, querySelectorAll: () => cards };
   globalThis.document = { getElementById: () => dialog };
   try {
@@ -198,13 +197,13 @@ test("Форма отклоняет подмену адресата и повт�
       { id: "", text: "Сверить отчёт", title: "Новый отчёт", tag: "Зима", project_id: "" },
       { id: "archive", text: "Повторить № 102", title: "", tag: "", project_id: "" },
     ]);
-    assert.deepEqual(options, { harness: "codex", reviewer: true, reviewer_harness: null, autopilot: false });
+    assert.deepEqual(options, { harness: "codex", autopilot: false });
   } finally {
     delete globalThis.document;
   }
 });
 
-test("Подбор только сохраняет черновик. Запуск передаёт текст и выбранную проверку один раз", async () => {
+test("Подбор сохраняет черновик. Запуск передаёт текст, исполнителя и автопилот один раз", async () => {
   let draft, sent, body;
   const elements = {};
   const row = {
@@ -222,29 +221,29 @@ test("Подбор только сохраняет черновик. Запус�
     });
     assert.match(body, /id="route-harness"/);
     assert.match(body, /value="o3_claude" selected/);
+    assert.doesNotMatch(body, /route-reviewer|Второй агент/);
     elements["#route-harness"].value = "o3_codex";
     elements["#route-text"].value = "Сверь № 102";
     elements["#route-text"].oninput();
     assert.equal(draft, "Сверь № 102");
     elements["#route-find"].onclick();
     assert.match(body, /value="o3_codex" selected/);
-    assert.match(body, /id="route-reviewer" type="checkbox" checked/);
+    assert.doesNotMatch(body, /route-reviewer|Второй агент/);
     assert.match(body, /id="route-autopilot" type="checkbox">/);
     assert.equal(sent, undefined);
-    elements["#route-reviewer"].checked = false;
     elements["#route-autopilot"].checked = true;
     elements["#route-harness"].value = "codex";
     elements["#route-edit"].onclick();
     assert.match(body, /value="codex" selected/);
     elements["#route-find"].onclick();
-    assert.match(body, /id="route-reviewer" type="checkbox">/);
+    assert.doesNotMatch(body, /route-reviewer|Второй агент/);
     assert.match(body, /id="route-autopilot" type="checkbox" checked/);
     assert.equal(sent, undefined);
     elements["#route-harness"].value = "o3_claude";
     const launch = elements["#route-submit"].onclick;
     await Promise.all([launch(), launch()]);
     assert.deepEqual(sent, { routes: [{ id: "archive", title: "", tag: "", project_id: "", text: draft }],
-      options: { harness: "o3_claude", reviewer: false, reviewer_harness: null, autopilot: true } });
+      options: { harness: "o3_claude", autopilot: true } });
   } finally {
     delete globalThis.document;
   }
@@ -253,8 +252,7 @@ test("Подбор только сохраняет черновик. Запус�
 function mockRouting(t) {
   const fields = {
     "#route-text": { value: "Собери релиз", isConnected: true },
-    "#route-harness": { value: "o3_codex" }, "#route-reviewer": { checked: true },
-    "#route-reviewer-harness": { value: "o3_claude" }, "#route-autopilot": { checked: false },
+    "#route-harness": { value: "o3_codex" }, "#route-autopilot": { checked: false },
     ".route-target": { value: "new", reportValidity: () => true },
     ".route-title": { value: "Сборка" }, ".route-tag": { value: "Осень" },
     ".route-project": { value: "Портал" },
@@ -266,7 +264,7 @@ function mockRouting(t) {
   return fields;
 }
 
-test("ИИ только предлагает назначения. Пользователь подтверждает проект и выбирает проверяющего", async t => {
+test("ИИ предлагает назначения, но не выбирает второго агента. Пользователь подтверждает проект", async t => {
   const fields = mockRouting(t);
   const calls = [];
   const source = fields["#route-text"].value;
@@ -276,7 +274,8 @@ test("ИИ только предлагает назначения. Пользо�
     key, projects: ["Портал", "Сайт"], modal: (_, body) => { html = body; },
     preview: async (text, harness) => {
       calls.push([text, harness]);
-      return { routes: [{ text, id: "", project_id: "Портал", title: "<script>", tag: "Осень", reason: "<img>" }] };
+      return { routes: [{ text, id: "", project_id: "Портал", title: "<script>", tag: "Осень", reason: "<img>",
+        reviewer: true, reviewer_harness: "o3_claude" }] };
     },
     send: async (routes, options) => { sent = { routes, options }; },
   });
@@ -286,7 +285,7 @@ test("ИИ только предлагает назначения. Пользо�
   assert.deepEqual(calls, [[source,"o3_codex"]]);
   assert.equal(sent, undefined);
   assert.match(html, /value="Портал" selected/);
-  assert.doesNotMatch(html, /<img>|<script>/);
+  assert.doesNotMatch(html, /<img>|<script>|route-reviewer|Второй агент/);
   fields[".route-project"].value = "Другой";
   await fields["#route-submit"].onclick();
   assert.equal(sent, undefined);
@@ -294,17 +293,14 @@ test("ИИ только предлагает назначения. Пользо�
   fields[".route-project"].value = "Портал";
   await fields["#route-submit"].onclick();
   assert.deepEqual(sent.routes, [{ text: source, id: "", title: "Сборка", tag: "Осень", project_id: "Портал" }]);
-  assert.equal(sent.options.reviewer_harness, "o3_claude");
+  assert.deepEqual(sent.options, { harness: "o3_codex", autopilot: false });
   const select = fields[".route-target"];
   select.value = "task:report";
   select.onchange();
   assert.equal(fields[".route-bound"].textContent, "Git · Сайт");
-  fields["#route-reviewer"].checked = false;
-  fields["#route-reviewer"].onchange();
-  assert.ok(fields["#route-reviewer-harness"].disabled);
   await fields["#route-submit"].onclick();
   assert.deepEqual(sent.routes, [{ text: source, id: "report", title: "", tag: "", project_id: "" }]);
-  assert.equal(sent.options.reviewer_harness, null);
+  assert.deepEqual(sent.options, { harness: "o3_codex", autopilot: false });
 });
 
 test("После ошибки ИИ пользователь может продолжить локально с тем же текстом", async t => {

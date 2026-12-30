@@ -254,3 +254,21 @@ test("Чтение журнала и таймер не отклоняют акт
   await api("live/chat/"+job.run+"/stop",{},204);
   assert.ok((await poll(job)).cancelled);
 });
+
+test("Уточнение берёт проверяющего при постановке в очередь и сохраняет его после смены настроек", async t => {
+  const {api, send, next, ask, poll, wait} = await setup(t);
+  const job = await poll(await ask("Без рекомендации"), true);
+  const follow = {at:0, after_run:job.run, question:job.approval.id, workflow:{autopilot:false}};
+  const stale = await next(follow);
+  const saved = await api("chat-selection", {...await api("chat-selection"), reviewer:"codex"});
+  await send(stale, 409);
+  await send(await next(follow));
+  await api("chat-selection", {...saved, reviewer:"off"});
+  const state = await api();
+  assert.equal(state.job.workflow.reviewer, false);
+  assert.equal(state.queue[0].reviewer_harness, "codex");
+  await api("live/chat/"+job.run+"/respond", {id:job.approval.id, accept:true, answers:{type:"Сводка"}}, 204);
+  const done = await wait(s => s.data.tasks[0].messages.length === 2);
+  assert.equal(done.data.tasks[0].reports[0].review, "");
+  assert.equal(done.data.tasks[0].reports[1].review, "Проверил ответ независимо");
+});

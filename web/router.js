@@ -1,7 +1,7 @@
 import { b, esc } from "./actions.js";
 import { citation, journalAnswer, journalDialog, recentTargets, withRecent } from "./recall.js";
 import { moscowField, scheduleTime } from "./hub.js";
-import { harnessOptions, reviewerOptions, reviewHint } from "./workflow.js";
+import { harnessOptions } from "./workflow.js";
 
 // Match the user's request and visible card metadata. Only the user's
 // explicit choice of a quoted reference can add text to an assignment.
@@ -225,7 +225,7 @@ export function routeDialog(text, tasks, options) {
   const { modal, key, toast, send, onDraft, preview, projects = [], kickoff, schedule } = options;
   const recent = recentTargets(tasks, options.events);
   const cancel = b("dismiss", "Отмена", "", "quiet");
-  let harness = options.harness, reviewer = true, reviewerHarness = "", autopilot = false;
+  let harness = options.harness, autopilot = false;
   let reference = "", destination = null;
   const agent = () => `<label>Запуск агента<select id="route-harness">${harnessOptions(harness)}</select></label>`;
   const attachment = () => reference ? `<blockquote class="textblock route-ref">${esc(reference)}</blockquote>` : "";
@@ -338,12 +338,7 @@ export function routeDialog(text, tasks, options) {
       agent() + `<p>${byAgent ? "Проверьте, как ИИ разделил текст и выбрал дела. " : ""}После запуска выбор агента сохранится для новых поручений.</p>` +
       routes.map(route => routeItem(route, tasks, key, projects, batchMode)).join("") + attachment() +
       (schedule ? timing(at, batchMode) : "") +
-      `<div class="formpair route-review">
-        <label><input id="route-reviewer" type="checkbox"${reviewer ? " checked" : ""}> Второй агент</label>
-        <select id="route-reviewer-harness" aria-label="Запуск второго агента"${reviewer ? "" : " disabled"}>${reviewerOptions(reviewerHarness, harness)}</select>
-       </div>
-       <p>Второй агент оценит план и проверит результат. В проектах Git он получит фрагменты изменений в отслеживаемых файлах.</p>
-       <label><input id="route-autopilot" type="checkbox"${autopilot ? " checked" : ""}> Автопилот${batchMode ? " для всех поручений этого запуска" : ""}</label>
+      `<label><input id="route-autopilot" type="checkbox"${autopilot ? " checked" : ""}> Автопилот${batchMode ? " для всех поручений этого запуска" : ""}</label>
        <p>Автопилот выберет рекомендацию через 10 секунд. Разрешения на команды остаются за вами.</p>
        <p role="alert" id="route-error"></p>`,
       '<button type="button" id="route-edit" class="btn">Изменить текст</button>' +
@@ -352,8 +347,6 @@ export function routeDialog(text, tasks, options) {
     const rows = [...dialog.querySelectorAll(".route-item")];
     const submit = dialog.querySelector("#route-submit");
     const launcher = dialog.querySelector("#route-harness");
-    const review = dialog.querySelector("#route-reviewer");
-    const second = dialog.querySelector("#route-reviewer-harness");
     const auto = dialog.querySelector("#route-autopilot");
     const back = dialog.querySelector("#route-edit");
     const error = dialog.querySelector("#route-error");
@@ -364,16 +357,8 @@ export function routeDialog(text, tasks, options) {
       auto.checked = choices.every(item => item.checked);
       auto.indeterminate = !auto.checked && choices.some(item => item.checked);
     };
-    const syncReviewer = () => {
-      const label = second.options?.[0];
-      if (label) label.textContent = launcher.value === "o3_codex" ? "Выберите проверяющего" : "Как у исполнителя";
-    };
-    launcher.onchange = syncReviewer;
-    review.onchange = () => { second.disabled = !review.checked; };
     back.onclick = () => {
       if (!launcher.disabled) harness = launcher.value;
-      reviewer = review.checked;
-      reviewerHarness = second.value;
       autopilot = auto.checked;
       edit(value);
     };
@@ -394,8 +379,6 @@ export function routeDialog(text, tasks, options) {
       checkbox.onchange = () => { submit.disabled = !checkbox.checked; };
     }
     const queued = schedule && !batchMode ? scheduleControls(dialog, rows[0], submit, options, at) : null;
-    if (queued) rows[0].querySelector(".route-target").addEventListener("change", syncReviewer);
-    syncReviewer();
     submit.onclick = async () => {
       if (submit.disabled) return;
       const batch = [];
@@ -431,19 +414,12 @@ export function routeDialog(text, tasks, options) {
         error.textContent = e.message;
         return;
       }
-      const hint = reviewHint(launcher.value, {reviewer:review.checked, reviewer_harness:second.value});
-      if (hint) {
-        error.textContent = hint;
-        second.focus?.();
-        return;
-      }
       const locked = launcher.disabled;
-      submit.disabled = back.disabled = launcher.disabled = review.disabled = second.disabled = auto.disabled = true;
+      submit.disabled = back.disabled = launcher.disabled = auto.disabled = true;
       const form = dialog.querySelector(".modalbody");
       if (form) form.inert = true;
       try {
-        const settings = { harness: launcher.value, reviewer: review.checked,
-          reviewer_harness: review.checked && second.value || null, autopilot: auto.checked };
+        const settings = { harness: launcher.value, autopilot: auto.checked };
         if (delivery) await schedule(batch[0], { ...settings, ...delivery });
         else await send(batch, settings);
       } catch (e) {
@@ -451,9 +427,8 @@ export function routeDialog(text, tasks, options) {
         else toast(e.message);
       } finally {
         if (form) form.inert = false;
-        submit.disabled = back.disabled = review.disabled = auto.disabled = false;
+        submit.disabled = back.disabled = auto.disabled = false;
         launcher.disabled = locked;
-        second.disabled = !review.checked;
       }
     };
   }

@@ -102,12 +102,13 @@ test("Сбой посреди запуска пакета сохраняет к�
   assert.equal(await read("trace"), before);
 });
 
-test("В новом пакете проверка включена по умолчанию, автопилот выбирается явно", async t => {
+test("В новом пакете проверка выключена по умолчанию, автопилот выбирается явно", async t => {
   const { api, poll } = await journal(t);
   const {jobs} = await api("live", {action:"route", rev:0, routes:[existing], autopilot:true});
   const job = await poll(jobs[0], true);
   assert.equal(job.workflow.autopilot,true);
-  assert.equal(job.workflow.reviewer,true);
+  assert.equal(job.workflow.reviewer,false);
+  assert.equal(job.workflow.reviewer_harness,null);
   assert.equal(job.approval.kind,"command");
   assert.equal(job.approval.auto_at,null);
   await api(`live/chat/${job.run}/stop`, {}, 204);

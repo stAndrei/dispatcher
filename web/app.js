@@ -13,7 +13,7 @@ import { esc, I, b, ib, quickAgent, cardButtons, planButton, adjacent, isReview,
 import { decisionDialog, decisionSummary, decisionContext, questionsDialog } from "./decision.js";
 import { projectOptions, routeDialog } from "./router.js";
 import { annotate } from "./annotations.js";
-import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo, continuation, reviewHint } from "./workflow.js";
+import { harnessName, lastReport, hasSteps, workflowBar, etaText, planPanel, reviewNote, interruptions, workspaceInfo, continuation } from "./workflow.js";
 import { restoreLayout, measureTurn, draftsFor } from "./retro.js";
 import { closeVoice, openVoice } from "./voice.js";
 import { generalComposer, hubList, inboxRole, orderedQueue, timeline, queueCard, moscowField, scheduleTime, workflowSummary } from "./hub.js";
@@ -216,9 +216,8 @@ function activeSelection(t) {
 }
 const assistantName = (t = cur()) => harnessName(activeSelection(t) || chatSelection);
 const harness = (t = cur()) => (activeSelection(t) || chatSelection).harness || "codex";
-const workPreferences = new Map();
-const preferencesFor = t => workPreferences.get(t.id) || { reviewer: true, autopilot: false };
-const workOptions = t => agentJobs.get(t.id)?.workflow || preferencesFor(t);
+const autopilotTasks = new Set();
+const workOptions = t => agentJobs.get(t.id)?.workflow || { autopilot: autopilotTasks.has(t.id) };
 let interrupted = [];
 const needsRecovery = t => !readOnly() && interrupted.some(record => record.id === t.id);
 let pinnedProjects = [], evidenceProfiles = 0;
@@ -312,7 +311,7 @@ function hydrate(result) {
   if (result.journal_key) journalKey = result.journal_key;
   if (result.chat_selection) setChatSelection(result.chat_selection);
   if (busy === "switch" || data?.owner !== result.data.owner) {
-    workPreferences.clear();
+    autopilotTasks.clear();
     agent = undefined;
     readReplies.clear();
     resetHub();
@@ -430,7 +429,7 @@ function setAgent(next) {
     historySources = historySources?.map(({connected, message, paused, ...profile}) => profile);
   }
   agent = next;
-  if (previous && previous.access !== next.settings.access) workPreferences.clear();
+  if (previous && previous.access !== next.settings.access) autopilotTasks.clear();
 }
 async function updateAgent(patch) {
   if (busy || !agent || mode !== "live") return;
@@ -1137,6 +1136,7 @@ function readyPrompts(t) {
 function promptActions(t, ready, show) {
   return `<div class="agent-actions">
     ${quickAgent(open(t), allowActions(), !!ready)}
+    ${workflowBar(activeSelection(t) || chatSelection, workOptions(t), !!occupied(t), allowActions())}
     ${ready}
     <div id="prompt-list" role="group" aria-label="Подсказки для дела" ${show ? "" : "hidden"}>
       ${prompts(t).map(([label], i) => b("suggest:" + i, esc(label), "", "agent-action")).join("")}
@@ -1157,7 +1157,6 @@ function composer(t) {
         b("follow-up", "После ответа", "Clock3", "smallbtn") : ""}
     </div>` : ""}
     ${promptActions(t, ready, show)}
-    ${workflowBar(activeSelection(t) || chatSelection, workOptions(t), !!occupied(t), allowActions())}
     <div class="composebox">
       <textarea id="msg" rows="1" maxlength="3000" aria-label="Задание ${assistantName()}" placeholder="${readOnly() ? "Что хотите уточнить?" : "Что нужно сделать?"}">${esc(chatDrafts[t.id] || "")}</textarea>
       <div class="composebottom">
@@ -1665,6 +1664,8 @@ function health() {
       ${workflowBar(chatSelection, {}, false, false)}
       <div class="row wrap settings-model">${pickerButton("model", "Выбрать модель", "")}${pickerButton("effort", "Уровень рассуждения", "")}</div>
       <p>Установите выбранный инструмент и выполните вход в терминале. Уже начатые поручения продолжат работу с прежними настройками.</p>
+      <label class="row wrap between">Второй агент ${sel("reviewer", [["off","Выключен"],["codex","Codex"],["o3_claude","O3 · Claude"]], chatSelection.reviewer || "off", "Второй агент")}</label>
+      <p>Проверяет план и результат новых поручений во всех чатах. Получает текст поручения и фрагменты изменений Git. Проверка расходует лимит агента. Поручения в очереди сохраняют прежний выбор.</p>
       ${mode === "live" ? diagnosticButton() : ""}
     </section>
     ${agent ? `<section class="box background"><h2>Доступ</h2>
@@ -1728,9 +1729,10 @@ function guide() {
       <p>Фильтр «Ждут меня» собирает вопросы агента и открытые вопросы карточек. «Непрочитанные» показывает результаты до просмотра в переписке.</p>
       <p>В карточке напишите уточнение и выберите «После ответа» или «По времени». Вопросы агента требуют отдельного ответа. Отложенные запуски проверяются при работающем Диспетчере. В карточке можно перенести или отменить запуск.</p>
       <p>«Подобрать локально» работает на этом компьютере. «Подобрать с ИИ» отправляет агенту текст и краткий список дел и проектов. Проверьте предложенные карточки перед запуском.</p>
-      <p>Если ваш O3 · Codex работает только с правом записи в рабочую папку, используйте локальный подбор и выберите Codex или O3 · Claude для проверки. Проверяющий оценит условия и риски перед запуском, а затем сверит результат.</p>
+      <p>Если ваш O3 · Codex работает только с правом записи в рабочую папку, используйте локальный подбор.</p>
       <p>В настройках добавьте проект Git. Выберите его при создании дела, чтобы работать в отдельной копии репозитория.</p>
-      <p>Второй агент оценивает план и проверяет результат. Например, поручите работу Codex, а проверку — O3 · Claude. Для проверки второй агент получит отрывки изменений в отслеживаемых файлах Git. Автопилот выбирает рекомендацию через 10 секунд. Чтобы перехватить управление, нажмите в карточке во время отсчёта. Разрешения на команды остаются за вами.</p>
+      <p>По умолчанию второй агент выключен. Для проверки плана и результата во всех чатах выберите Codex или O3 · Claude в «Настройки → Запуск агента → Второй агент».</p>
+      <p>Автопилот выбирает рекомендацию через 10 секунд. Чтобы перехватить управление, нажмите в карточке во время отсчёта. Разрешения на команды остаются за вами.</p>
       <p>В карточке откройте «Замечания» под ответом. Нажмите строку и добавьте комментарий. Кнопка «Позже» сохраняет черновик.</p>
       <p>Если связь прервалась, проверьте результат перед повторным запуском. Незаконченные шаги доступны в карточке.</p>
       ${routeBtn("health","Настройки","Radio")} ${b("shortcuts","Горячие клавиши","Keyboard")}
@@ -2433,11 +2435,8 @@ function scheduleDialog(t, action) {
   const after = job?.run || 0, question = job?.approval?.id ?? null;
   const queueKey = item?.key || crypto.randomUUID(), revision = data.rev, version = chatSelection.version;
   const agentVersion = agent.settings.version;
-  const workflow = after ? {
-    reviewer: job.workflow?.reviewer ?? true, reviewer_harness: job.workflow?.reviewer_harness || null,
-    autopilot: false,
-  } : preferencesFor(t);
-  if (!item && !after && !isReview(text) && requireReviewer(t)) return;
+  const autopilot = !after && autopilotTasks.has(t.id);
+  const reviewer = chatSelection.reviewer || "off";
   const now = () => Math.floor(Date.now() / 1000);
   const inHours = n => moscowField(Math.ceil((now() + n * 3600) / 60) * 60);
   const held = item?.state === "held";
@@ -2452,7 +2451,7 @@ function scheduleDialog(t, action) {
       </label>
       <div class="row wrap">${[1,2,24].map(h => `<button type="button" class="btn smallbtn" data-hours="${h}">Через ${h} ч</button>`).join("")}</div>
       <small>Если Диспетчер закрыт, проверка срока пройдёт при следующем запуске.</small>` : ""}
-    ${!item ? `<p>${assistantName(t)} · ${workflowSummary({...workflow, harness:harness(t)})}</p>` : ""}
+    ${!item ? `<p>${assistantName(t)} · ${workflowSummary({reviewer:reviewer !== "off", reviewer_harness:reviewer, autopilot})}</p>` : ""}
     ${!remove && (item ? item.after_run : after) ? "<p>Уточнение пойдёт отдельным сообщением после текущего хода. На открытый вопрос ответьте отдельно в карточке.</p>" : ""}
     ${remove ? "<p>Текст исчезнет из очереди. Уже выполняемое поручение продолжит работу.</p>" : ""}
     <p id="schedule-error" class="failure" role="alert"></p>`,
@@ -2476,11 +2475,11 @@ function scheduleDialog(t, action) {
       const result = await changeQueue(item ? {
         action: remove ? "cancel" : "reschedule", key:queueKey, version:item.version, ...(remove ? {} : {at}),
       } : {
-        action:"add", id:t.id, key:queueKey, rev:revision, text, at, after_run:after, question, workflow, ...(waitResource ? {wait_resource:true} : {}),
+        action:"add", id:t.id, key:queueKey, rev:revision, text, at, after_run:after, question, workflow:{autopilot}, ...(waitResource ? {wait_resource:true} : {}),
         selection_version:version, agent_version:agentVersion,
       });
       if (!item && chatDrafts[t.id]?.trim() === text) delete chatDrafts[t.id];
-      workPreferences.delete(t.id);
+      autopilotTasks.delete(t.id);
       dismiss();
       render(true);
       $("#work-state")?.scrollIntoView({block:"nearest"});
@@ -2526,7 +2525,7 @@ function routeWork(projects, projectVersion, kickoff) {
       if (stale()) throw Error("Журнал изменился. Проверьте поручения заново.");
       return result;
     },
-    async schedule(row, {harness:launcher, reviewer, reviewer_harness, autopilot, key:queueKey, at, after_run, question}) {
+    async schedule(row, {harness:launcher, autopilot, key:queueKey, at, after_run, question}) {
       if (busy || stale() || uncertain || !allowActions()) throw Error("Обновите журнал и проверьте назначение.");
       const switching = !after_run && launcher !== harness(null);
       busy = "queue";
@@ -2538,7 +2537,7 @@ function routeWork(projects, projectVersion, kickoff) {
         const result = await changeQueue({
           ...row, action:"add", key:queueKey, at, after_run, question:question ?? null, rev:revision,
           selection_version:version, project_version:projectVersion, agent_version:agentVersion,
-          workflow:{reviewer, reviewer_harness, autopilot},
+          workflow:{autopilot},
         });
         uncertain = true;
         draft.write("");
@@ -2551,7 +2550,7 @@ function routeWork(projects, projectVersion, kickoff) {
         throw error;
       } finally { busy = ""; }
     },
-    async send(routes, {harness:launcher, reviewer, reviewer_harness, autopilot}) {
+    async send(routes, {harness:launcher, autopilot}) {
       if (busy || uncertain || stale())
         throw Error("Обновите журнал и проверьте поручения.");
       if (routes.some(r => r.id && occupied(task(r.id)))) throw Error("В одном из дел уже идёт работа.");
@@ -2565,7 +2564,7 @@ function routeWork(projects, projectVersion, kickoff) {
         }
         requested = true;
         const result = await fetchJournal({
-          action: "route", routes, reviewer, reviewer_harness, autopilot, project_version: projectVersion,
+          action: "route", routes, autopilot, project_version: projectVersion,
         });
         uncertain = true;
         // Another task can commit while the launcher is resolving the selected model.
@@ -2776,22 +2775,13 @@ function updateAgentControls() {
   }
   const repair = $(".repair-tools");
   if (cur() && $(".work-options")) {
-    const options = workOptions(cur());
     const select = $('[data-select="harness"]');
     select.value = harness();
     select.disabled = blocked;
-    const second = $("#reviewer-harness");
-    if (second) {
-      second.hidden = !options.reviewer;
-      second.disabled = blocked || !options.reviewer;
-      second.value = options.reviewer_harness || "";
-    }
-    for (const [id, key] of [["second-agent", "reviewer"], ["autopilot", "autopilot"]]) {
-      const el = $("#" + id);
-      if (el) {
-        el.disabled = blocked;
-        el.checked = options[key];
-      }
+    const autopilot = $("#autopilot");
+    if (autopilot) {
+      autopilot.disabled = blocked;
+      autopilot.checked = workOptions(cur()).autopilot;
     }
   }
   if (repair) {
@@ -3091,22 +3081,9 @@ function finishJob(job) {
   }).catch(() => toast(notice));
 }
 
-function requireReviewer(t) {
-  const message = reviewHint(harness(t), preferencesFor(t));
-  if (message) {
-    toast(message);
-    $("#reviewer-harness")?.focus();
-  }
-  return message;
-}
-
 async function sendChat(t, text, resumed, { keepDraft = false, voice = false, changes_version, accepted } = {}) {
   const id = t.id;
   const verify = isReview(text);
-  if (!resumed && !verify && allowActions()) {
-    const error = requireReviewer(t);
-    if (error) return {error};
-  }
   const job = { action: "ask", id, text, index: t.messages.length, stage: "sending", chat_selection: selectionSnapshot(t), ...resumed };
   const metric = !resumed && allowActions() ? measureTurn(verify ? "verify" : voice ? "voice" : text === doTask ? "preset" : "typed") : null;
   agentJobs.set(id, job);
@@ -3125,15 +3102,15 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
   try {
     if (!resumed) {
       const recent = readOnly() ? (readReplies.get(id) || []).slice(-4).map(pair => pair.map(text => text.slice(0,8000))) : undefined;
-      const accepting = fetchJournal({ action: "ask", id, text, recent, background: true, voice, changes_version, workflow: preferencesFor(t) });
+      const accepting = fetchJournal({ action: "ask", id, text, recent, background: true, voice, changes_version, workflow: {autopilot: autopilotTasks.has(id)} });
       scrollChat();
       Object.assign(job, (await accepting).job);
       accepted?.();
       if (chosen === id) fillModels();
       updateAgentControls();
     }
-    // These checkboxes apply only to the run the server just accepted.
-    workPreferences.delete(id);
+    // Autopilot applies only to the run the server just accepted.
+    autopilotTasks.delete(id);
     while (!job.result && !job.error && !job.cancelled) {
       const approvalChanged = approvalId !== job.approval?.id;
       const updated = JSON.stringify(job.workflow);
@@ -3859,15 +3836,15 @@ document.addEventListener("change", (e) => {
     if (harness(t) !== v) void saveChatSelection(t, defaultSelection(v));
     return;
   }
-  if (["second-agent", "reviewer-harness", "autopilot"].includes(e.target.id) && t && !occupied(t)) {
-    const reviewer = $("#second-agent").checked;
-    const second = $("#reviewer-harness");
-    second.hidden = second.disabled = !reviewer;
-    workPreferences.set(t.id, {
-      reviewer, reviewer_harness: reviewer && second.value || null, autopilot: $("#autopilot").checked,
-    });
-    if (e.target.id === "autopilot" && e.target.checked)
+  if (k === "reviewer" && !busy) {
+    if ((chatSelection.reviewer || "off") !== v) void saveChatSelection(null, {...chatSelection, reviewer:v});
+    return;
+  }
+  if (e.target.id === "autopilot" && t && !occupied(t)) {
+    if (e.target.checked) {
+      autopilotTasks.add(t.id);
       toast("Автопилот выберет рекомендацию через 10 секунд. Разрешения останутся за вами.");
+    } else autopilotTasks.delete(t.id);
     return;
   }
   if (e.target.id === "single-keys") {

@@ -93,8 +93,9 @@ async function project(t) {
 }
 
 async function run(ctx, reviewer = false) {
+  if (reviewer) await ctx.api("chat-selection", {...await ctx.api("chat-selection"), reviewer:"codex"});
   const { jobs, routed } = await ctx.api("live", {
-    action: "route", rev: 0, reviewer,
+    action: "route", rev: 0,
     routes: [{ id: "", title: "Правки", tag: "", text: reviewer ? "Исправь текст" : "Сверить", project_id: "Проект" }],
   });
   const job = await ctx.poll(jobs[0]);

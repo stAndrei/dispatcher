@@ -67,7 +67,7 @@ for (const assignment of ["rev=rev+1", "request=json_set(request,'$.chat_selecti
 }
 
 test("При изменении цели во время рецензии старый ответ не становится результатом", async t => {
-  const { api, poll, sqlite } = await journal(t);
+  const { api, poll, sqlite } = await journal(t, {reviewer:"codex"});
   let {job} = await api("live", {action:"ask", id:"review", rev:0, text:"Отмена рецензии", background:true}, 202);
   while (job.stage !== "finished" && !job.activity.includes("проверяет результат"))
     job = await api(`live/chat/${job.run}/${job.stage}`);
@@ -110,7 +110,7 @@ test("Повтор прерванного поручения в новом ок�
 });
 
 test("Проверка исполнителя повторяется при записи ответа вместе с транзакцией журнала", async t => {
-  const { api, poll, sqlite } = await journal(t);
+  const { api, poll, sqlite } = await journal(t, {reviewer:"codex"});
   sqlite(`CREATE TRIGGER change_executor AFTER INSERT ON task_events WHEN NEW.kind='reviewing'
     BEGIN UPDATE pending SET request=json_set(request,'$.chat_selection.harness','o3_claude')
     WHERE run=NEW.run; END`);
@@ -139,7 +139,7 @@ test("Правка цели сразу удерживает отложенный
 });
 
 test("Правка удаляет ответ рецензии даже при сбое записи финального события", async t => {
-  const { api, poll, sqlite, stop, start } = await journal(t);
+  const { api, poll, sqlite, stop, start } = await journal(t, {reviewer:"codex"});
   let {job} = await api("live", {action:"ask", id:"review", rev:0, text:"Отмена рецензии", background:true}, 202);
   while (job.stage !== "finished" && !job.activity.includes("проверяет результат"))
     job = await api(`live/chat/${job.run}/${job.stage}`);

@@ -412,6 +412,12 @@ pub async fn change(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
     if matches!(task.status, 3 | 5) {
         task.record(1);
     }
+    // A follow-up keeps the active executor, but its reviewer is chosen when queued.
+    let (selection, workflow) = app
+        .chat_selection
+        .lock()
+        .unwrap()
+        .launch(Some(selection_version), workflow.autopilot)?;
     let (selection, last_question) = if after_run != 0 {
         let source = app
             .chats
@@ -425,13 +431,7 @@ pub async fn change(State(app): State<App>, Json(raw): Json<Value>) -> Result<Js
         if question.is_some() || app.chats.busy("live", task) {
             return Err(conflict(CHANGED));
         }
-        (
-            app.chat_selection
-                .lock()
-                .unwrap()
-                .snapshot(Some(selection_version))?,
-            0,
-        )
+        (selection, 0)
     };
     let plan = Plan {
         text,

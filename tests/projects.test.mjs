@@ -204,7 +204,7 @@ test("Метка и текст поручения не дают агенту д�
 });
 
 test("Рецензент получает проверяемый diff, новые и чувствительные файлы остаются локально",async t=>{
-  const ctx=await journal(t);
+  const ctx=await journal(t,{reviewer:"codex"});
   const path=await sample(ctx.dir);
   await writeFile(join(path,"hidden.txt"),"original");
   git(path,"add","hidden.txt");
@@ -220,7 +220,7 @@ test("Рецензент получает проверяемый diff, новы�
 });
 
 test("Десять параллельных дел в двух проектах. Каждый вопрос, ответ и рабочая копия принадлежат одному делу", {timeout:30000}, async t=>{
-  const ctx=await journal(t,{data:{owner:"actor",tasks:[]}});
+  const ctx=await journal(t,{reviewer:"codex",data:{owner:"actor",tasks:[]}});
   const {dir,api,poll,stop,start,sqlite}=ctx;
   const paths=[];
   for(const project of ["Сайт","Витрина"]){

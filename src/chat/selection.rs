@@ -1,3 +1,4 @@
+use super::workflow::Options;
 use crate::{App, Result, agent::Provider, invalid, upstream};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,21 @@ pub struct Selection {
     pub effort: String,
 }
 
+// Only these two launchers support independent, tool-free reviews.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reviewer {
+    Off,
+    Codex,
+    O3Claude,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Preference {
     #[serde(flatten)]
     pub selection: Selection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewer: Option<Reviewer>,
     pub version: u64,
 }
 
@@ -38,10 +50,26 @@ impl Preference {
         if version.is_some_and(|v| v != self.version) {
             return Err((
                 StatusCode::CONFLICT,
-                "Модель изменилась в другом окне. Обновите журнал.",
+                "Настройки агента изменились в другом окне. Обновите журнал.",
             ));
         }
         Ok(self.selection.clone())
+    }
+
+    pub fn launch(&self, version: Option<u64>, autopilot: bool) -> Result<(Selection, Options)> {
+        let selection = self.snapshot(version)?;
+        // Ignore per-chat flags from older windows, including their old default of "on".
+        let reviewer_harness = match self.reviewer {
+            None | Some(Reviewer::Off) => None,
+            Some(Reviewer::Codex) => Some(Harness::Codex),
+            Some(Reviewer::O3Claude) => Some(Harness::O3Claude),
+        };
+        let options = Options {
+            reviewer: reviewer_harness.is_some(),
+            reviewer_harness,
+            autopilot,
+        };
+        Ok((selection, options))
     }
 }
 
@@ -81,10 +109,12 @@ pub async fn update(
     }
     let mut current = app.chat_selection.lock().unwrap();
     current.snapshot(Some(next.version))?;
+    // Model and launcher updates do not edit the reviewer.
+    next.reviewer = next.reviewer.or(current.reviewer);
     next.version += 1;
     app.db
         .set_preference("chat-selection", &next)
-        .map_err(|_| upstream("Не удалось сохранить модель чата."))?;
+        .map_err(|_| upstream("Не удалось сохранить настройки запуска."))?;
     *current = next.clone();
     Ok(Json(next))
 }
