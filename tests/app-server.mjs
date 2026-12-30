@@ -61,6 +61,11 @@ if (process.argv[2] === "exec") {
     const turnId = randomUUID(), itemId = randomUUID();
     const event = {threadId, turnId, itemId};
     reply({turn:{id:turnId,status:"inProgress"}});
+    if (question === "Завершить в фоне") {
+      const {existsSync} = await import("node:fs");
+      const {setTimeout:wait} = await import("node:timers/promises");
+      for (let i=0; i<400 && !existsSync(join(process.env.DISPATCHER_DATA, "finish")); i++) await wait(50);
+    }
     const workflow = ["План", "Рекомендация", "Перехват", "Ошибка проверки", "Без рекомендации"].includes(question);
     if (workflow) {
       notify("turn/plan/updated", { ...event, turnId:randomUUID(), plan:[{step:"Чужое",status:"pending"}] });

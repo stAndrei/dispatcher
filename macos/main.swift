@@ -14,7 +14,7 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     private var server: DispatcherServer?
     private var voice: VoiceBridge?
-    private var checkingExit = false
+    private var exitCheck: UUID?
     private let calendarLink = "standrei-dispatcher://calendar"
     private var pendingCalendar = false
     private var pageReady = false
@@ -80,13 +80,13 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
         do {
             let process = try DispatcherServer()
             server = process
-            try await process.waitUntilReady()
-            let voice = VoiceBridge(home: process.home)
+            let home = try await process.waitUntilReady()
+            let voice = VoiceBridge(home: home)
             self.voice = voice
             view.configuration.userContentController.add(voice, name: "dispatcherVoice")
-            view.load(URLRequest(url: process.home, cachePolicy: .reloadIgnoringLocalCacheData))
+            view.load(URLRequest(url: home, cachePolicy: .reloadIgnoringLocalCacheData))
         } catch {
-            server?.cancelStartup()
+            server = nil
             let alert = NSAlert()
             alert.messageText = "Не удалось запустить Dispatcher"
             alert.informativeText = "Проверьте, что журнал не занят и доступен для записи.\n\(error.localizedDescription)"
@@ -112,49 +112,42 @@ final class Dispatcher: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNav
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if checkingExit { return .terminateLater }
-        checkingExit = true
+        guard pageReady else { return .terminateNow }
+        if exitCheck != nil { return .terminateLater }
+        let check = UUID()
+        exitCheck = check
+        // Give the page a chance to save drafts. Neither a busy agent nor
+        // an unresponsive web process can keep the application open.
+        view.callAsyncJavaScript("return await window.dispatcherPrepareExit?.()",
+                                 arguments: [:], in: nil, in: .page) { result in
+            let state = try? result.get() as? String
+            self.finishExit(sender, check, unsaved: state != "ready")
+        }
         Task {
-            let allowed = await prepareExit()
-            checkingExit = false
-            sender.reply(toApplicationShouldTerminate: allowed)
+            try? await Task.sleep(for: .seconds(2))
+            finishExit(sender, check, unsaved: true)
         }
         return .terminateLater
     }
 
-    private func stayOpen(_ message: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Dispatcher продолжает работу"
-        alert.informativeText = message
-        alert.addButton(withTitle: "Вернуться")
-        alert.runModal()
-        return false
-    }
-
-    private func prepareExit() async -> Bool {
-        if view.url != nil {
-            let state = try? await view.evaluateJavaScript("window.dispatcherExitState?.()") as? String
-            if state == "busy" { return stayOpen("Дождитесь завершения операции и снова закройте окно.") }
-            if state == "unsaved" {
-                let alert = NSAlert()
-                alert.messageText = "Выйти без сохранения изменений?"
-                alert.informativeText = "Несохранённые правки будут потеряны."
-                alert.addButton(withTitle: "Вернуться")
-                alert.addButton(withTitle: "Выйти без сохранения")
-                guard alert.runModal() == .alertSecondButtonReturn else { return false }
-            }
-        }
-        do {
-            if let message = try await server?.shutdown() { return stayOpen(message) }
-            return true
-        } catch {
-            return stayOpen("Не удалось подтвердить остановку сервера. Повторите выход.")
+    private func finishExit(_ sender: NSApplication, _ check: UUID, unsaved: Bool) {
+        guard exitCheck == check else { return }
+        exitCheck = nil
+        if unsaved {
+            let alert = NSAlert()
+            alert.messageText = "Выйти без сохранения изменений?"
+            alert.informativeText = "Несохранённые правки будут потеряны."
+            alert.addButton(withTitle: "Вернуться")
+            alert.addButton(withTitle: "Выйти без сохранения")
+            sender.reply(toApplicationShouldTerminate: alert.runModal() == .alertSecondButtonReturn)
+        } else {
+            sender.reply(toApplicationShouldTerminate: true)
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         voice?.cancel()
-        server?.cancelStartup()
+        server = nil
     }
 
     private func hideVoice() {

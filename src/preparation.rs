@@ -257,7 +257,7 @@ async fn prepare(
 pub(crate) async fn run(app: App) {
     loop {
         tokio::time::sleep(Duration::from_secs(45)).await;
-        if app.agent.read_only() || app.chats.has_live() || app.chats.closing() {
+        if app.agent.read_only() || app.chats.has_live() || app.background_paused() {
             continue;
         }
         let Ok(mut board) = load(&app) else { continue };

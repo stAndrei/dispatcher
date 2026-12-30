@@ -2960,6 +2960,9 @@ function approvalPanel(request, job) {
       ${request.can_always ? b("approve-always:" + request.id, "Разрешить всегда") : ""}
       ${b("approve:" + request.id, accept, "", "primary")}
     </div>`;
+  const fields = [...panel.querySelectorAll("input, select")];
+  const initial = fields.map(field => field.value);
+  panel.edited = () => fields.some((field, i) => field.value !== initial[i]);
   // Never carry a reply over to a replacement question. Browser-only text
   // survives navigation between cases. Passwords and tool forms never do.
   if (request.kind === "input") panel.retain = () => {
@@ -3173,6 +3176,7 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
   agentErrors.delete(id);
   if (!resumed) {
     if (!keepDraft) {
+      job.pendingDraft = chatDrafts[id];
       delete chatDrafts[id];
       $("#msg").value = "";
       sizePrompt();
@@ -3187,6 +3191,8 @@ async function sendChat(t, text, resumed, { keepDraft = false, voice = false, ch
       const accepting = fetchJournal({ action: "ask", id, text, recent, background: true, voice, changes_version, workflow: {autopilot: autopilotTasks.has(id)} });
       scrollChat();
       Object.assign(job, (await accepting).job);
+      if (job.pendingDraft && job.pendingDraft === chatDrafts[id]) delete chatDrafts[id];
+      delete job.pendingDraft;
       accepted?.();
       if (chosen === id) fillModels();
       updateAgentControls();
@@ -4057,13 +4063,45 @@ document.addEventListener("drop", (e) => {
   changeStatus(task(drag), lane.dataset.lane);
   drag = "";
 });
-// AppKit asks before closing the window. Keep private text inside the page.
+// Keep form contents and approval answers inside the page. An active turn or
+// another API call alone is not a reason to keep the desktop window open.
+function unsavedInput() {
+  return dirty || $("#modal[open][data-edited]") || unsavedDrafts() ||
+    [...agentJobs.values()].some(({panel}) => panel && !panel.sent && !panel.sending && panel.edited());
+}
+const returnCard = () => allowActions() && journalKey && data?.owner && drafts?.loaded
+  ? drafts.work("return", journalKey) : null;
+window.dispatcherPrepareExit = async () => {
+  // Closing between Enter and the acknowledgement must not lose the prompt.
+  // A newer follow-up wins. Never submit a draft on the user's behalf.
+  if (allowActions()) {
+    for (const job of agentJobs.values()) {
+      if (job.pendingDraft && !chatDrafts[job.id]) chatDrafts[job.id] = job.pendingDraft;
+    }
+  }
+  const bookmark = returnCard();
+  if (bookmark) {
+    const job = agentJobs.get(chosen);
+    const chat = !!job || $("#dialogue")?.open;
+    const pending = job?.pendingDraft && job.pendingDraft === chatDrafts[chosen] ? job.index : undefined;
+    bookmark.write(cur() && (chat || chatDrafts[chosen]) ? {id:chosen, page, chat, pending} : null);
+  }
+  if (bookmark || unsavedDrafts()) {
+    let timer;
+    try {
+      await Promise.race([
+        Promise.all([...sessions.values()].map(store => store.flush())),
+        new Promise(resolve => { timer = setTimeout(resolve, 750); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+  return unsavedInput() ? "unsaved" : "ready";
+};
+// Older desktop clients use the synchronous preflight.
 window.dispatcherExitState = () => {
   if (busy || $("#modal[open] #welcome[data-saving]")) return "busy";
   if (drafts?.unsaved()) void drafts.flush();
-  if (dirty || $("#modal[open][data-edited]") || unsavedDrafts())
-    return "unsaved";
-  return "ready";
+  return unsavedInput() ? "unsaved" : "ready";
 };
 window.addEventListener("beforeunload", (e) => {
   if (drafts?.unsaved()) void drafts.flush();
@@ -4145,7 +4183,18 @@ async function startJournal() {
 }
 startJournal()
   .then(() => {
+    const bookmark = !location.hash && !firstRun ? returnCard() : null;
+    const card = bookmark?.read();
+    if (card && task(card.id)) {
+      bookmark.write(null);
+      // The server may have completed the turn after the window disappeared.
+      if (Number.isSafeInteger(card.pending) && chatDrafts[card.id] &&
+          task(card.id).messages[card.pending]?.[0] === chatDrafts[card.id].trim()) delete chatDrafts[card.id];
+      const section = Object.hasOwn(sections, card.page) || views.includes(card.page) ? card.page : "hub";
+      history.replaceState(null, "", "#" + section + "/" + card.id);
+    }
     route();
+    if (card?.chat && cur()?.id === card.id && $("#dialogue") && !$("#dialogue").open) scrollChat();
     if ((firstRun || location.hash === "#import") && !$("#modal").open) {
       showWelcome(location.hash === "#import" || historyLabel ? "history" : "agent");
     }

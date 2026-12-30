@@ -26,6 +26,9 @@ export async function draftsFor({ journal, mode, owner, permanent, tasks, reques
   const saved = new Map(), values = new Map();
   const key = (...parts) => JSON.stringify(parts);
   const chatKey = id => key("chat", id);
+  // The desktop bookmark uses the same owner checks as drafts, but failure
+  // to restore a card is not a loss of user input.
+  const bookmark = key("work", "return", journal);
   const warning = () => warn("Черновик остался в этом окне. Не удалось сохранить его в SQLite.");
   async function snapshot() {
     const res = await request(endpoint);
@@ -104,7 +107,7 @@ export async function draftsFor({ journal, mode, owner, permanent, tasks, reques
       clearTimeout(entry.timer);
       active.delete(id);
     } catch {
-      warning();
+      if (id !== bookmark) warning();
     } finally {
       entry.inFlight = null;
     }
@@ -138,7 +141,7 @@ export async function draftsFor({ journal, mode, owner, permanent, tasks, reques
     }),
     work(...parts) {
       const id = key("work", ...parts);
-      migrate(id, "dispatcher-local-work:" + key(journal, mode, scope, ...parts));
+      if (id !== bookmark) migrate(id, "dispatcher-local-work:" + key(journal, mode, scope, ...parts));
       return {
         read() {
           try { return JSON.parse(values.get(id) || "null"); }
@@ -147,7 +150,7 @@ export async function draftsFor({ journal, mode, owner, permanent, tasks, reques
         write(value) { write(id, value ? JSON.stringify(value) : ""); },
       };
     },
-    unsaved: () => permanent ? active.size > 0 : values.size > 0,
+    unsaved: () => permanent ? [...active.keys()].some(id => id !== bookmark) : values.size > 0,
     flush: () => Promise.all(Array.from(active, ([id, entry]) => flushOne(id, entry))),
   };
 }

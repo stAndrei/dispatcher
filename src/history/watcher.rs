@@ -612,8 +612,8 @@ pub(crate) async fn watch(app: App) {
             _ = app.history.polling.changed.notified() => continue,
             _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
         }
-        if app.chats.closing() {
-            return;
+        if app.background_paused() {
+            continue;
         }
         if !app.agent.read_only()
             && Watch::load(&app).is_ok_and(|cfg| cfg.work(Utc::now()).is_some())

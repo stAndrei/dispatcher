@@ -535,7 +535,7 @@ async fn tick(app: &App, limit: usize) -> Result<()> {
         return Ok(());
     }
     let mut data = app.live.lock().await;
-    if app.chats.closing() {
+    if app.background_paused() {
         return Ok(());
     }
     app.refresh("live", &mut data)?;

@@ -1,78 +1,94 @@
-//! Only the desktop app with access to this journal can request a clean shutdown.
-use crate::{App, Result};
+//! The window holds an exclusive flock for its lifetime. Closing it (even
+//! abruptly) releases the lock without having to stop a running CLI or wait
+//! for a reply from the server. The journal has its own, longer-lived lock.
+use crate::{App, history};
 use axum::{
     Router,
-    extract::State,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
 use std::{
-    fs::File,
+    fs::{File, TryLockError},
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
     sync::Arc,
 };
-use tokio::{
-    sync::Notify,
-    time::{Duration, Instant, timeout_at},
-};
+use tokio::time::{Duration, sleep};
+
+const WINDOW: &str = "dispatcher.window";
+
+// Use a separate descriptor for each probe. It must not release the shared
+// lock which protects the final shutdown against a simultaneous reopen.
+pub fn detached(dir: &Path) -> bool {
+    match File::open(dir.join(WINDOW)) {
+        Ok(file) => !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)),
+        Err(_) => true,
+    }
+}
 
 pub fn attach(
     router: Router<App>,
     mut lock: &File,
     path: &Path,
-) -> io::Result<(Router<App>, impl Future<Output = ()> + 'static)> {
-    // Rotate the instance identifier under the exclusive journal lock. Never
-    // expose it in the web UI, even to another tab on the same port.
+    port: u16,
+    desktop: bool,
+) -> io::Result<(Router<App>, Option<Arc<File>>)> {
     let meta = path.symlink_metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.ino() != lock.metadata()?.ino() {
         return Err(io::Error::other("Проверьте файл блокировки журнала."));
     }
+    lock.set_len(0)?;
+    if !desktop {
+        return Ok((router, None));
+    }
+    let window = File::open(path.with_file_name(WINDOW))?;
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let instance = format!("{:032x}", u128::from_ne_bytes(bytes));
-    lock.set_len(0)?;
-    lock.write_all(instance.as_bytes())?;
-
-    let stop = Arc::new(Notify::new());
-    let shutdown = stop.clone().notified_owned();
+    // A stale port or a reused PID is insufficient. The client compares this
+    // per-launch identity locally and never sends it to an unverified server.
+    let identity = serde_json::json!({
+        "app": "dispatcher", "pid": std::process::id(),
+        "port": port,
+        "instance": format!("{:032x}", u128::from_ne_bytes(bytes))
+    });
+    lock.write_all(identity.to_string().as_bytes())?;
     let router = router.route(
-        "/api/desktop/shutdown",
-        post(
-            move |State(app): State<App>, headers: HeaderMap| async move {
-                if headers.contains_key("origin")
-                    || headers
-                        .get("x-dispatcher-instance")
-                        .is_none_or(|v| v != instance.as_str())
-                {
-                    return Err((StatusCode::FORBIDDEN, "Сервер запущен другим экземпляром."));
-                }
-                close(&app, Instant::now() + Duration::from_secs(1)).await?;
-                stop.notify_one();
-                Ok(StatusCode::NO_CONTENT)
-            },
-        ),
+        "/api/desktop/identity",
+        post(move |headers: HeaderMap| async move {
+            if headers.contains_key("origin") {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Ok(axum::Json(identity))
+        }),
     );
-    Ok((router, shutdown))
+    Ok((router, Some(Arc::new(window))))
 }
 
-async fn close(app: &App, deadline: Instant) -> Result<()> {
-    // A refresh also holds the journal lock. Give short reads time to finish
-    // within the desktop client's 4 s timeout.
-    let busy = |message| (StatusCode::CONFLICT, message);
-    let journal = busy("Диспетчер обновляет журнал. Повторите выход через несколько секунд.");
-    let _live = timeout_at(deadline, app.live.lock())
-        .await
-        .map_err(|_| journal)?;
-    let _demo = timeout_at(deadline, app.demo.lock())
-        .await
-        .map_err(|_| journal)?;
-    if app.chats.close_if_idle() {
-        Ok(())
-    } else {
-        Err(busy(
-            "Есть активное поручение. Дождитесь ответа или остановите запрос.",
-        ))
+pub async fn shutdown(app: App, window: Option<Arc<File>>) {
+    let Some(window) = window else {
+        return std::future::pending().await;
+    };
+    let mut was_open = true;
+    loop {
+        sleep(Duration::from_millis(300)).await;
+        if window.try_lock_shared().is_err() {
+            was_open = true;
+            continue;
+        }
+        // Never delay a reopen to wait for a write. Either the window wins
+        // the race or we retain the lock until the journal is available.
+        if let Ok(_live) = app.live.try_lock()
+            && let Ok(_demo) = app.demo.try_lock()
+        {
+            if was_open {
+                history::batch::settings_changed(&app);
+                was_open = false;
+            }
+            if app.chats.close_if_idle() {
+                return;
+            }
+        }
+        let _ = window.unlock();
     }
 }

@@ -50,6 +50,8 @@ fn upstream(s: &'static str) -> Error {
 }
 #[derive(Clone)]
 struct App {
+    #[cfg(target_os = "macos")]
+    desktop: bool,
     db: Arc<storage::Store>,
     history: Arc<history::Cache>,
     demo: Arc<Mutex<Data>>,
@@ -61,6 +63,14 @@ struct App {
     agent: Arc<agent::Agent>,
 }
 impl App {
+    fn background_paused(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.desktop && macos::detached(&self.dir) {
+            return true;
+        }
+        self.chats.closing()
+    }
+
     fn data(&self, mode: &str) -> Result<&Mutex<Data>> {
         match mode {
             "demo" => Ok(&self.demo),
@@ -857,6 +867,8 @@ async fn serve() -> io::Result<()> {
         .map_err(|_| io::Error::other("Журнал уже открыт другим процессом"))?;
     let db = Arc::new(storage::Store::open(&dir)?);
     let app = App {
+        #[cfg(target_os = "macos")]
+        desktop: env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop")),
         history: Arc::default(),
         demo: Arc::new(Mutex::new(db.load("demo")?)),
         live: Arc::new(Mutex::new(db.load("live")?)),
@@ -957,7 +969,15 @@ async fn serve() -> io::Result<()> {
 
         .route("/api/{mode}", get(read).post(change));
     #[cfg(target_os = "macos")]
-    let (router, shutdown) = macos::attach(router, &lock, &lock_path)?;
+    let (router, window) = macos::attach(
+        router,
+        &lock,
+        &lock_path,
+        listener.local_addr()?.port(),
+        app.desktop,
+    )?;
+    #[cfg(target_os = "macos")]
+    let shutdown = macos::shutdown(app.clone(), window.clone());
     #[cfg(windows)]
     platform::initialize().await;
     #[cfg(windows)]
@@ -973,5 +993,9 @@ async fn serve() -> io::Result<()> {
     let server = axum::serve(listener, router);
     #[cfg(any(windows, target_os = "macos"))]
     let server = server.with_graceful_shutdown(shutdown);
-    server.await
+    let result = server.await;
+    drop(lock);
+    #[cfg(target_os = "macos")]
+    drop(window);
+    result
 }

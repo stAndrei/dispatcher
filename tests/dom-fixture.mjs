@@ -14,7 +14,7 @@ const $ = selector => document.querySelector(selector);
 
 // Each simulated window needs a fresh app module, even across journals.
 let attempt = 0;
-export async function runDOM(tasks, scenario) {
+export async function runDOM(tasks, scenario, {expectedTrace} = {}) {
   const cleanup = [], errors = [], posts = [];
   let dom;
   const virtualConsole = new VirtualConsole();
@@ -57,7 +57,13 @@ export async function runDOM(tasks, scenario) {
         else signal.addEventListener("abort", () => controller.abort(), {once:true});
         signal = controller.signal;
       }
-      return nativeFetch(url, {...options, signal, redirect:"error"});
+      // A long poll from a closed window must not update its replacement.
+      const owner = !options.body && url.pathname.includes("/chat/") && dom?.window;
+      try {
+        return await nativeFetch(url, {...options, signal, redirect:"error"});
+      } finally {
+        if (owner && !owner.document) await new Promise(() => {});
+      }
     };
 
     // Node imports the local JS modules. Check that the server under test
@@ -72,9 +78,10 @@ export async function runDOM(tasks, scenario) {
       if (name === "index.html") markup = text;
     }
 
-    async function launch({demo = false, readOnly = false} = {}) {
+    // A different server port starts with empty localStorage.
+    async function launch({demo = false, readOnly = false, reopen = false, hash = reopen ? "" : "#hub"} = {}) {
       dom?.window.close();
-      dom = new JSDOM(markup, {url:base + "/#hub", pretendToBeVisual:true, virtualConsole});
+      dom = new JSDOM(markup, {url:base + "/" + hash, pretendToBeVisual:true, virtualConsole});
       const {window} = dom;
       if (demo) window.localStorage.setItem("dispatcher-local-journal", JSON.stringify("demo"));
       for (const key of ["document","window","location","history","navigator","localStorage",
@@ -102,7 +109,7 @@ export async function runDOM(tasks, scenario) {
       globalThis.setInterval = window.setInterval.bind(window);
       try { await import("../web/app.js?session=" + ++attempt); }
       finally { globalThis.setInterval = original; }
-      await active(readOnly ? ".hub-read" : "#hub-input");
+      await active(readOnly ? ".hub-read" : reopen ? "#hub-input, #msg" : "#hub-input");
     }
     async function profile(name, data) {
       const root = join(server.dir, ".config", "dispatcher");
@@ -113,7 +120,8 @@ export async function runDOM(tasks, scenario) {
     assert.deepEqual(errors, []);
     assert.equal(server.sqlite("PRAGMA integrity_check")[0].integrity_check, "ok");
     assert.deepEqual(server.sqlite("PRAGMA foreign_key_check"), []);
-    await assert.rejects(server.read("trace"), {code:"ENOENT"});
+    if (expectedTrace) assert.equal(await server.read("trace"), expectedTrace);
+    else await assert.rejects(server.read("trace"), {code:"ENOENT"});
   } finally {
     dom?.window.close();
     for (const fn of cleanup.reverse()) await fn();
